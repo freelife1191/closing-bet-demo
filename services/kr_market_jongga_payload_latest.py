@@ -21,11 +21,12 @@ from services.kr_market_data_cache_core import (
     load_csv_file as _load_cached_csv_file,
 )
 from services.kr_market_jongga_payload_helpers import (
+    _collect_result_files,
     build_no_jongga_data_payload,
     find_recent_valid_jongga_payload,
     has_non_empty_signals,
-    write_json_to_path,
 )
+from services.result_publication import result_publication_lock
 
 
 def _parse_payload_date(payload: dict[str, Any]) -> date | None:
@@ -218,7 +219,29 @@ def build_jongga_latest_payload(
 ) -> dict[str, Any]:
     """종가베팅 최신 조회 payload를 구성한다."""
     current_time = now or datetime.now()
-    data = load_json_file("jongga_v2_latest.json")
+    with result_publication_lock(data_dir):
+        data = load_json_file("jongga_v2_latest.json")
+        latest_date = _parse_payload_date(data) if isinstance(data, dict) else None
+        for path in _collect_result_files(data_dir):
+            filename = os.path.basename(path)
+            token = filename.removeprefix("jongga_v2_results_").removesuffix(".json")
+            try:
+                candidate_date = datetime.strptime(token, "%Y%m%d").date()
+            except ValueError:
+                continue
+            if candidate_date > current_time.date() or (latest_date and candidate_date <= latest_date):
+                continue
+            try:
+                candidate = load_json_file(filename)
+            except Exception as error:
+                logger.warning("Failed to load dated Jongga result %s: %s", filename, error)
+                continue
+            if not isinstance(candidate, dict) or _parse_payload_date(candidate) != candidate_date:
+                continue
+            if not isinstance(candidate.get("signals"), list):
+                continue
+            data = {**candidate, "publication_recovery": True}
+            break
 
     if isinstance(data, dict) and data:
         if _is_latest_payload_stale(data, current_time):
@@ -271,8 +294,7 @@ def build_jongga_latest_payload(
         load_latest_price_map=load_latest_price_map,
     )
 
-    if recalculate_jongga_grades(data):
-        write_json_to_path(get_data_path("jongga_v2_latest.json"), data, logger)
+    recalculate_jongga_grades(data)
 
     sort_jongga_signals(data["signals"])
     normalize_jongga_signals_for_frontend(data["signals"])

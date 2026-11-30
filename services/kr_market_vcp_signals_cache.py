@@ -15,6 +15,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any
 
+from services.kr_market_data_cache_core import file_signature as _file_signature
 from services.sqlite_utils import (
     build_sqlite_pragmas,
     connect_sqlite,
@@ -88,14 +89,6 @@ def _get_vcp_signals_memory_cache_entry(
                 return copy.deepcopy(cached[1])
             _VCP_SIGNALS_MEMORY_CACHE.pop(digest, None)
     return None
-
-
-def _file_signature(path: str) -> tuple[int, int] | None:
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return None
-    return int(stat.st_mtime_ns), int(stat.st_size)
 
 
 def _resolve_cache_db_path(data_dir: str) -> str:

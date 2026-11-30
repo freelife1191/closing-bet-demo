@@ -6,7 +6,9 @@ Signal Tracker AI 분석 헬퍼.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -55,6 +57,15 @@ AI_PROMPT_NUMERIC_FIELDS = (
 )
 
 
+def resolve_ai_prompt_price(signal_date: Any, current_price: Any, entry_price: Any) -> float | None:
+    """과거 시그널은 이후 갱신된 현재가 대신 당시 진입가만 사용한다."""
+    parsed_date = pd.to_datetime(signal_date, errors="coerce")
+    if pd.notna(parsed_date) and parsed_date.date() < datetime.now(ZoneInfo("Asia/Seoul")).date():
+        return safe_optional_float(entry_price)
+    price = safe_optional_float(current_price)
+    return price if price is not None else safe_optional_float(entry_price)
+
+
 def build_ai_batch_payload(signals_df: pd.DataFrame) -> list[dict[str, Any]]:
     """AI 배치 분석 입력 payload를 생성.
 
@@ -67,9 +78,13 @@ def build_ai_batch_payload(signals_df: pd.DataFrame) -> list[dict[str, Any]]:
             "name": getattr(row, "name", None),
         }
 
-        current_price = safe_optional_float(getattr(row, "current_price", None))
-        if current_price is None:
-            current_price = safe_optional_float(getattr(row, "entry_price", None))
+        signal_date = getattr(row, "signal_date", None)
+        if signal_date is not None and pd.notna(signal_date):
+            item["signal_date"] = str(signal_date)
+
+        current_price = resolve_ai_prompt_price(
+            signal_date, getattr(row, "current_price", None), getattr(row, "entry_price", None),
+        )
         if current_price is not None:
             item["current_price"] = current_price
 

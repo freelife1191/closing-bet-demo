@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, time as datetime_time
 from typing import TextIO
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -31,6 +32,11 @@ from services.scheduler_jobs import (
     run_market_gate_sync,
 )
 from services.scheduler_loop import compute_scheduler_sleep_seconds
+from services.scheduler_runtime_status_service import (
+    get_scheduler_runtime_status, manual_work_running as _manual_work_running, set_scheduler_runtime_status,
+    today_result_exists as _today_result_exists,
+)
+from services.selection_input_quality import KST
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +46,7 @@ _last_lock_error_errno: int | None = None
 _scheduler_retry_thread: threading.Thread | None = None
 _scheduler_retry_thread_lock = threading.Lock()
 _scheduler_loop_started = False
+_catchup_checked_date = None
 
 
 def _is_schedule_available() -> bool:
@@ -199,6 +206,49 @@ def _ensure_paper_trading_sync() -> None:
         logger.exception("[Scheduler] Paper trading price sync start failed; continuing scheduled jobs")
 
 
+def _catch_up_closing(closing_time: str, *, now: datetime | None = None) -> None:
+    current = now or datetime.now(KST)
+    today = current.date().isoformat()
+    scheduled = datetime_time.fromisoformat(closing_time)
+    status = get_scheduler_runtime_status()
+    if current.time().replace(tzinfo=None) < scheduled:
+        if status.get("catchup_armed_date") != today:
+            set_scheduler_runtime_status(catchup_armed_date=today)
+        return
+    if status.get("catchup_armed_date") != today:
+        set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "not_armed"})
+        return
+    if status.get("closing_run", {}).get("trade_date") == today:
+        return
+    if _manual_work_running():
+        set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "manual_running"})
+        return
+    if _today_result_exists(today):
+        set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "existing_result"})
+        return
+    logger.info("[Scheduler] 오늘 누락된 장 마감 작업을 보충합니다.")
+    run_daily_closing_analysis(catchup=True, expected_trade_date=today)
+
+
+def _retry_manual_block(now: datetime, next_check: float, monotonic_now: float) -> float:
+    """수동 작업으로 보류된 당일 분석만 분당 한 번 다시 확인한다."""
+    if monotonic_now < next_check:
+        return next_check
+    next_check = monotonic_now + 60
+    status = get_scheduler_runtime_status()
+    today = now.date().isoformat()
+    blocked = status.get("closing_blocked", {})
+    if (
+        status.get("catchup_armed_date") == today
+        and blocked.get("trade_date") == today
+        and blocked.get("reason") == "manual_running"
+        and status.get("closing_run", {}).get("trade_date") != today
+    ):
+        closing_time = _resolve_daily_schedule_time("CLOSING_SCHEDULE_TIME", "17:00")
+        _catch_up_closing(closing_time, now=now)
+    return next_check
+
+
 def _bootstrap_scheduler_after_lock_acquired() -> None:
     global _scheduler_loop_started
     scheduler_timezone = _apply_scheduler_timezone()
@@ -305,9 +355,24 @@ def _run_scheduler_tick() -> None:
 
 
 def _scheduler_loop() -> None:
+    global _catchup_checked_date
     if not _is_schedule_available():
         return
+    next_manual_check = 0.0
     while True:
+        now = datetime.now(KST)
+        today = now.date()
+        if _catchup_checked_date != today:
+            _catchup_checked_date = today
+            try:
+                _catch_up_closing(_resolve_daily_schedule_time("CLOSING_SCHEDULE_TIME", "17:00"))
+            except Exception:
+                logger.exception("[Scheduler] 장 마감 보충 판정 실패")
+        try:
+            next_manual_check = _retry_manual_block(now, next_manual_check, time.monotonic())
+        except Exception:
+            next_manual_check = time.monotonic() + 60
+            logger.exception("[Scheduler] 수동 작업 보류 상태 재확인 실패")
         _run_scheduler_tick()
 
 

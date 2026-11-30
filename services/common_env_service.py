@@ -12,9 +12,14 @@ import fcntl
 import os
 import re
 from contextlib import contextmanager
+from io import StringIO
 from typing import Any, Iterator
 
+from dotenv import dotenv_values
+
+from engine.openai_profiles import AI_SETTING_CHOICES
 from services.kr_market_data_cache_core import atomic_write_text
+from services.result_publication import result_file_guard
 
 
 @contextmanager
@@ -74,16 +79,17 @@ def _env_file_lock(env_path: str) -> Iterator[None]:
     `data/signals_log.csv` 도 이 잠금을 `signals_log_lock` 이라는 이름으로 쓴다([VCP-035]).
     그쪽 잠금 파일은 `data/*.lock` 에 걸리고, 보유 시간은 CSV 크기에 비례한다.
     VCP AI JSON 도 `data/kr_ai_analysis.json.lock` 으로 쓴다(`_write_ai_analysis_files`, [VCP-052]).
-    이 잠금을 쥔 채 `signals_log_lock` 을 부르지 않는다.
+    결과 파일은 공통 게시 잠금이 이 파일별 잠금보다 먼저 획득된다.
     """
     lock_path = f"{env_path}.lock"
     os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(lock_fd)
+    with result_file_guard(env_path):
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)
 
 
 def _read_env_lines(env_path: str) -> list[str]:
@@ -121,7 +127,7 @@ def _read_env_lines(env_path: str) -> list[str]:
 # 흘렸고 그 안에 ADMIN_EMAILS 가 있었다. 화면에 필드를 더할 때 이 목록에도 더한다.
 EDITABLE_ENV_KEYS = frozenset(
     {
-        "AI_PROVIDER",
+        *AI_SETTING_CHOICES,
         "DISCORD_WEBHOOK_URL",
         "EMAIL_RECIPIENTS",
         "GOOGLE_SEARCH_ENGINE_ID",
@@ -140,7 +146,7 @@ EDITABLE_ENV_KEYS = frozenset(
 # 실제로 마스킹되고 있었다. SMTP_HOST 는 smtp.gmail.com 같은 공개 주소이고, 아래
 # MASK_KEEP_EDGES_MIN 을 올리면 짧아서 전부 가려지는 탓에 관리자가 어느 서버로
 # 보내는지 화면에서 확인할 수 없게 된다.
-PLAIN_ENV_KEYS = frozenset({"AI_PROVIDER", "SMTP_HOST", "SMTP_PORT"})
+PLAIN_ENV_KEYS = frozenset({*AI_SETTING_CHOICES, "SMTP_HOST", "SMTP_PORT"})
 
 # 이 길이 이하의 값은 앞뒤를 남기지 않고 전부 가린다. 종전 기준은 8 이었는데, 그러면
 # 16자인 Google 앱 비밀번호가 절반을 그대로 흘렸다. SMTP_HOST 와 SMTP_USER 가 같은
@@ -186,7 +192,9 @@ def _mask_env_value(key: str, value: str) -> str:
 
 def read_masked_env_vars(env_path: str) -> dict[str, str]:
     env_vars: dict[str, str] = {}
-    for raw_line in _read_env_lines(env_path):
+    lines = _read_env_lines(env_path)
+    ai_values = dotenv_values(stream=StringIO("".join(lines)), interpolate=False)
+    for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -197,6 +205,10 @@ def read_masked_env_vars(env_path: str) -> dict[str, str]:
             continue
         if key not in EDITABLE_ENV_KEYS:
             continue
+        if key in AI_SETTING_CHOICES:
+            value = ai_values.get(key) or ""
+            if not value:
+                continue
         env_vars[key] = _mask_env_value(key, value)
 
     return env_vars
@@ -231,6 +243,16 @@ def update_env_file(
 
     with _env_file_lock(env_path):
         lines = _read_env_lines(env_path)
+        saved = dotenv_values(stream=StringIO("".join(lines)), interpolate=False)
+        for key, value in tuple(data.items()):
+            if key in AI_SETTING_CHOICES and value and value not in AI_SETTING_CHOICES[key]:
+                data.pop(key)
+                if value == saved.get(key):
+                    result["preserved"].append(key)
+                else:
+                    result["rejected"][key] = "invalid_value"
+        if not data:
+            return result
 
         updated_keys: set[str] = set()
         new_lines: list[str] = []
@@ -239,7 +261,7 @@ def update_env_file(
         # os.environ 을 다시 읽는 경로가 워커마다 다르게 동작한다.
         applied: dict[str, str] = {}
         removed: list[str] = []
-        preserved: set[str] = set()
+        preserved: set[str] = set(result["preserved"])
 
         for original_line in lines:
             line_stripped = original_line.strip()

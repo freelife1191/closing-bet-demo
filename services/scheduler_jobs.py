@@ -11,13 +11,20 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Callable
 
 from engine.market_schedule import MarketSchedule
 from services.common_update_status_service import _status_file_lock
 from services.kr_market_jongga_runtime_service import read_v2_status_uncached, write_v2_status
-from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+from services.scheduler_runtime_status_service import (
+    closing_entry_lock,
+    get_scheduler_runtime_status,
+    manual_work_running,
+    set_scheduler_runtime_status,
+    today_result_exists,
+)
 from services.selection_input_quality import KST, SelectionInputQuality, require_selection_inputs
 
 logger = logging.getLogger(__name__)
@@ -116,9 +123,14 @@ def run_jongga_v2_analysis(
         set_scheduler_runtime_status(jongga_scheduling_running=False)
 
 
-def run_daily_closing_analysis(test_mode: bool = False) -> None:
+def run_daily_closing_analysis(
+    test_mode: bool = False, *, catchup: bool = False, expected_trade_date: str | None = None,
+) -> None:
     """장 마감 후 전체 데이터 수집 및 분석."""
     now = datetime.now(KST)
+    if catchup and expected_trade_date != now.date().isoformat():
+        logger.warning("[Scheduler] 보충 대상일이 지나 실행을 건너뜁니다.")
+        return
 
     if not test_mode and not MarketSchedule.is_market_open(now.date()):
         set_scheduler_runtime_status(
@@ -135,27 +147,61 @@ def run_daily_closing_analysis(test_mode: bool = False) -> None:
     # ponytail: 이 워커에서 중단된 수동 업데이트가 아직 돌면 그 감시 스레드가 1초 안에 값을 다시 켜 체인도 멈춘다. 수동 작업이 끝나면 풀린다 [INFRA-097]
     import engine.shared as shared_state
 
+    closing_run = {
+        "trade_date": now.date().isoformat(),
+        "status": "running",
+        "stage": "prices",
+        "started_at": now.isoformat(),
+        "failed_steps": [],
+    }
+
+    def record_stage(stage: str) -> None:
+        closing_run["stage"] = stage
+        set_scheduler_runtime_status(closing_run={**closing_run, "failed_steps": list(closing_run["failed_steps"])})
+
+    with nullcontext() if test_mode else closing_entry_lock():
+        if not test_mode:
+            if catchup and datetime.now(KST).date().isoformat() != expected_trade_date:
+                logger.warning("[Scheduler] 잠금 대기 중 보충 대상일이 지나 실행을 건너뜁니다.")
+                return
+            previous = get_scheduler_runtime_status().get("closing_run", {})
+            if previous.get("trade_date") == now.date().isoformat():
+                logger.warning("[Scheduler] 오늘 장 마감 분석의 실행 기록이 있어 중복 실행을 건너뜁니다.")
+                return
+            if manual_work_running():
+                set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "manual_running"})
+                logger.warning("[Scheduler] 수동 작업이 진행 중이어서 장 마감 실행을 보류합니다.")
+                return
+            if catchup and today_result_exists(now.date().isoformat()):
+                set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "existing_result"})
+                logger.warning("[Scheduler] 당일 결과가 있어 보충 실행을 보류합니다.")
+                return
+        set_scheduler_runtime_status(
+            data_scheduling_running=True,
+            vcp_scheduling_running=False,
+            jongga_scheduling_running=False,
+            closing_run=closing_run,
+            closing_blocked={},
+        )
     if shared_state.STOP_REQUESTED:
         logger.warning("[Scheduler] 남아 있던 사용자 중단 요청을 해제하고 정기 분석을 시작합니다.")
         shared_state.STOP_REQUESTED = False
-
-    set_scheduler_runtime_status(
-        data_scheduling_running=True,
-        vcp_scheduling_running=False,
-        jongga_scheduling_running=False,
-    )
     logger.info(">>> [Scheduler] 장 마감 정기 분석 시작")
     try:
+        record_stage("prices")
         init_data_functions = _load_init_data_functions()
 
         logger.info("[Scheduler] 일별 주가 데이터 수집...")
         prices_ok = init_data_functions["create_daily_prices"]()
         if prices_ok is False:
+            closing_run["failed_steps"].append("prices")
             logger.error("[Scheduler] 일별 주가 데이터 수집 실패 감지")
 
+        record_stage("supply")
         logger.info("[Scheduler] 기관/외인 수급 데이터 수집...")
         inst_ok = init_data_functions["create_institutional_trend"]()
         if inst_ok is False:
+            closing_run["failed_steps"].append("supply")
             logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
 
         failed_inputs = [
@@ -169,23 +215,31 @@ def run_daily_closing_analysis(test_mode: bool = False) -> None:
             )
             return
 
+        record_stage("quality")
         input_quality = require_selection_inputs("data", now.date().isoformat())
+        closing_run["input_quality"] = input_quality.report_metadata()
+        record_stage("vcp")
         set_scheduler_runtime_status(vcp_scheduling_running=True)
         logger.info("[Scheduler] VCP 시그널 분석...")
         vcp_ok = init_data_functions["create_signals_log"](
             target_date=input_quality.trade_date, run_ai=True, eligible_tickers=input_quality.eligible_tickers,
+            input_quality=closing_run["input_quality"],
         )
         if vcp_ok is False:
+            closing_run["failed_steps"].append("vcp")
             logger.error("[Scheduler] VCP 시그널 분석 실패 감지")
         set_scheduler_runtime_status(vcp_scheduling_running=False)
 
         logger.info(">>> [Scheduler] Chaining: 데이터 수집·VCP 단계 처리 후 AI 종가베팅 분석 즉시 시작")
+        record_stage("jongga")
         jongga_ok = run_jongga_v2_analysis(test_mode=test_mode, send_notification=False, selection=input_quality)
 
         if jongga_ok:
+            record_stage("notification")
             init_data_functions["send_jongga_notification"]()
             logger.info("<<< [Scheduler] 종가베팅 알림 처리 종료")
         else:
+            closing_run["failed_steps"].append("jongga")
             logger.error("[Scheduler] 종가베팅 결과 생성 실패로 최종 알림 발송을 건너뜁니다.")
 
         failed_steps = [
@@ -204,8 +258,15 @@ def run_daily_closing_analysis(test_mode: bool = False) -> None:
         else:
             logger.info("<<< [Scheduler] 장 마감 정기 분석 및 종가베팅 완료")
     except Exception as e:
+        if closing_run["stage"] not in closing_run["failed_steps"]:
+            closing_run["failed_steps"].append(closing_run["stage"])
         logger.error(f"[Scheduler] 장 마감 정기 분석 실패: {e}")
     finally:
+        closing_run["status"] = "failed" if closing_run["failed_steps"] else "success"
+        closing_run["finished_at"] = datetime.now(KST).isoformat()
+        if closing_run["status"] == "success":
+            closing_run["stage"] = "complete"
+        set_scheduler_runtime_status(closing_run=closing_run)
         set_scheduler_runtime_status(
             data_scheduling_running=False,
             vcp_scheduling_running=False,

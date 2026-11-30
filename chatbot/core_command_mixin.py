@@ -20,6 +20,7 @@ from .command_service import (
     render_model_command_help as _render_model_command_help_impl,
 )
 from .runtime_setup_service import resolve_active_client as _resolve_active_client_impl
+from .openai_chat import AISettingsSnapshot
 from .session_access import (
     ensure_session_access as _ensure_session_access_impl,
     is_ephemeral_command as _is_ephemeral_command_impl,
@@ -32,8 +33,17 @@ logger = logging.getLogger(__name__)
 class CoreCommandMixin:
     """`KRStockChatbot`의 명령/세션 관련 동작을 담당하는 믹스인."""
 
-    def _resolve_active_client(self, api_key: Optional[str]) -> Tuple[Optional[Any], Optional[str]]:
+    def _resolve_active_client(self, api_key: Optional[str], ai_settings: Optional[AISettingsSnapshot] = None) -> Tuple[Optional[Any], Optional[str]]:
         """요청별 활성 클라이언트 선택 (사용자 키 우선)."""
+        from engine.openai_profiles import read_ai_settings
+
+        settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            key = settings.get('OPENAI_API_KEY', '').strip()
+            if not key:
+                return None, '⚠️ OpenAI API 키가 설정되지 않았습니다.'
+            from openai import OpenAI
+            return OpenAI(api_key=key, max_retries=0), None
         return _resolve_active_client_impl(
             current_client=self.client,
             api_key=api_key,
@@ -111,10 +121,11 @@ class CoreCommandMixin:
         files: Optional[list],
         api_key: Optional[str],
         owner_id: Optional[str],
+        ai_settings: Optional[AISettingsSnapshot] = None,
     ) -> Tuple[Optional[Any], str, Optional[str], Optional[str], Optional[str]]:
         """채팅 공통 사전 처리 래퍼."""
         return _prepare_chat_request_impl(
-            resolve_active_client=self._resolve_active_client,
+            resolve_active_client=(lambda key: self._resolve_active_client(key, ai_settings)) if ai_settings is not None else self._resolve_active_client,
             ensure_session_access_fn=self._ensure_session_access,
             execute_command=self._execute_command,
             user_message=user_message,

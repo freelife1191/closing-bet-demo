@@ -422,6 +422,7 @@ export default function KRMarketOverview() {
         setSignalsData(signalsResult.value);
       } else {
         console.error('Failed to load Signals:', signalsResult.reason);
+        setSignalsData(null);
       }
 
       // Status 데이터 처리
@@ -998,7 +999,8 @@ export default function KRMarketOverview() {
           const signalTheme = getSignalCountTheme(signalCount);
           // [VCP-026] 오늘 스캔 전에는 백엔드가 최신 저장분을 경고와 함께 내려준다. 그 건수가
           // 「오늘」 로 읽히지 않게 기준일을 밝힌다.
-          const fallbackDate = signalsData?.stale_warning ? signalsData.signals?.[0]?.signal_date : undefined;
+          const fallbackDate = signalsData?.stale_warning ? signalsData.signal_date || signalsData.signals?.[0]?.signal_date : undefined;
+          const noResult = signalsData?.source === 'no_data' && !signalsData.signal_date && !signalCount;
           return (
             <div className={`p-5 rounded-2xl bg-[#1c1c1e] border border-white/10 relative group transition-all ${signalTheme.border}`}>
               <div className={`absolute top-0 right-0 w-20 h-20 rounded-full blur-[25px] -translate-y-1/2 translate-x-1/2 ${signalTheme.glow}`}></div>
@@ -1011,10 +1013,10 @@ export default function KRMarketOverview() {
                 </div>
               </div>
               <div className={`text-3xl font-black text-white transition-colors ${signalTheme.text}`}>
-                {loading ? '--' : signalCount}
+                {loading || !signalsData || signalsData.error || noResult ? '--' : signalCount}
               </div>
               <div className="mt-2 text-xs text-gray-500">
-                {fallbackDate ? `최신 저장분(${fallbackDate}) 기준` : 'VCP + 외국인 순매수'}
+                {!signalsData || signalsData.error ? '시그널 조회 실패' : noResult ? '시그널 실행 결과 없음' : fallbackDate ? `최신 저장분(${fallbackDate}) 기준` : signalsData.signal_date ? `${signalsData.signal_date} 기준` : 'VCP + 외국인 순매수'}
               </div>
             </div>
           );

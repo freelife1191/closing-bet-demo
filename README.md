@@ -105,10 +105,16 @@ ZAI_MODEL=glm-5.3-flash
 # === 챗봇/사전 분석용 모델 ===
 GEMINI_MODEL=gemini-3.7-flash                      # 챗봇 / 대량 사전 분석
 CHATBOT_AVAILABLE_MODELS=gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.6-flash
+CHATBOT_AI_PROVIDER=gemini
+CHATBOT_OPENAI_MODEL=gpt-6-luna
+CHATBOT_OPENAI_REASONING_EFFORT=low
+VCP_CONSULT_OPENAI_MODEL=gpt-6.2-sol
+VCP_CONSULT_OPENAI_REASONING_EFFORT=medium
 
 # === 종가베팅(Phase3) 분석 모델 ===
 AI_PROVIDER=gemini                  # 관리자 설정의 종가베팅 리포트 공급자. openai 또는 gemini
-OPENAI_MODEL=gpt-6.1-terra           # AI_PROVIDER=openai 선택 시 OPENAI_API_KEY 사용
+OPENAI_MODEL=gpt-6.2-sol             # AI_PROVIDER=openai 선택 시 OPENAI_API_KEY 사용
+OPENAI_REASONING_EFFORT=medium
 ANALYSIS_GEMINI_MODEL=gemini-3.7-flash
 ANALYSIS_LLM_CONCURRENCY=1
 ANALYSIS_LLM_CHUNK_SIZE=2
@@ -119,8 +125,10 @@ ANALYSIS_LLM_REQUEST_DELAY=4         # API 호출 간 대기(초). 429 방지용
 VCP_AI_PROVIDERS=gemini,gpt,zai      # 활성·폴백 허용 provider (gemini/gpt/zai 조합)
 VCP_SECOND_PROVIDER=gpt              # 보조모델. gpt 만 지원 (perplexity 는 [VCP-046] 에서 제거, 경고와 함께 gpt 로 실행)
 VCP_GEMINI_MODEL=gemini-3.7-flash
-VCP_GPT_MODEL=gpt-5.6-luna           # GPT 분석용 모델
-VCP_GPT_FALLBACK_MODEL=gpt-5.4-nano  # 429/503 시 전환 모델
+VCP_GPT_MODEL=gpt-6.2-sol
+VCP_GPT_REASONING_EFFORT=low
+VCP_GPT_FALLBACK_MODEL=gpt-6-luna    # 429/503 시 전환 모델
+VCP_GPT_FALLBACK_REASONING_EFFORT=low
 VCP_ZAI_FALLBACK_ENABLED=true        # Z.ai 폴백 클라이언트 활성화 (호출 조건·허용 provider는 별도)
 VCP_ZAI_API_TIMEOUT=180
 
@@ -569,7 +577,7 @@ frontend/src/app/
 ### 1. Multi-Model AI Engine Architecture
 
 서로 다른 특성을 가진 모델을 역할별로 분리해 운용합니다.  
-VCP 분석은 **Gemini + GPT** 조합으로 실행되고, 결과는 모델별 필드로 분리 저장됩니다. 종가베팅 리포트는 관리자 설정으로 Gemini 또는 OpenAI를 선택합니다. 저장된 설정은 다음 분석 작업부터 적용되며, 진행 중인 분석의 공급자와 모델은 바뀌지 않습니다.
+VCP 분석의 기본 조합은 **Gemini + GPT**입니다. 관리자 시스템 설정에서 GPT 단독 실행과 대체 공급자 허용 여부도 선택할 수 있습니다. 종가베팅 리포트와 채팅·VCP 상담의 공급자를 별도로 설정할 수 있으며, GPT 모델과 추론 강도는 기능별로 저장합니다. 진행 중인 작업은 시작할 때 읽은 설정으로 마무리하고 다음 작업이나 채팅 턴에 변경값을 적용합니다. GPT를 상담 공급자로 선택한 경우 추천 질문 조회에는 기본 목록을 사용합니다.
 
 | 모델           | 역할                           | 사용 시나리오                                                 | 장점                                                              |
 | -------------- | ------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------- |

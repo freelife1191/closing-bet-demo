@@ -32,6 +32,18 @@ def test_market_schedule_fallback_holidays_cover_known_2026_cases(monkeypatch):
         assert MarketSchedule.is_market_open(day) is False, day
 
 
+def test_market_schedule_2027_holidays_are_shared_with_selection(monkeypatch):
+    from services.selection_input_quality import selection_supply_window
+
+    monkeypatch.setattr(MarketSchedule, "_lookup_pykrx_market_open", classmethod(lambda cls, _date: None))
+    for day in (date(2027, 2, 8), date(2027, 2, 9), date(2027, 5, 3), date(2027, 7, 19), date(2027, 12, 31)):
+        assert MarketSchedule.is_market_open(day) is False
+        assert not selection_supply_window(day.isoformat())
+    assert selection_supply_window("2027-02-10") == {
+        "2027-02-02", "2027-02-03", "2027-02-04", "2027-02-05", "2027-02-10",
+    }
+
+
 def test_market_schedule_prefers_pykrx_when_available(monkeypatch, tmp_path):
     monkeypatch.setattr(MarketSchedule, "_lookup_pykrx_market_open", classmethod(lambda cls, _d: True))
     monkeypatch.setattr(

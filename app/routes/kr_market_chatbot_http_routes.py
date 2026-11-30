@@ -127,6 +127,11 @@ def _register_chatbot_stream_route(
         try:
             from chatbot import get_chatbot
             from engine.config import app_config
+            from engine.openai_profiles import read_ai_settings
+            from chatbot.openai_chat import AISettingsSnapshot
+
+            ai_settings = AISettingsSnapshot(read_ai_settings())
+            chatbot_provider = ai_settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
 
             context = resolve_chatbot_usage_context(
                 user_api_key_header=None,  # Vertex 전환 후 사용자별 API 키 미지원
@@ -138,7 +143,8 @@ def _register_chatbot_stream_route(
             accept_header = (request.headers.get("Accept") or "").lower()
             content_type = (request.content_type or "").lower()
             legacy_sync_mode = (
-                "text/event-stream" not in accept_header
+                chatbot_provider != 'openai'
+                and "text/event-stream" not in accept_header
                 and "application/json" in content_type
                 and not user_api_key
                 and not usage_key
@@ -159,7 +165,7 @@ def _register_chatbot_stream_route(
                     usage_key=usage_key,
                     max_free_usage=max_free_usage,
                     get_user_usage_fn=get_user_usage_fn,
-                    server_key_available=bool(
+                    server_key_available=bool(ai_settings.get('OPENAI_API_KEY')) if chatbot_provider == 'openai' else bool(
                         (app_config.GOOGLE_GENAI_USE_VERTEXAI and app_config.GOOGLE_CLOUD_PROJECT)
                         or app_config.ZAI_API_KEY
                     ),
@@ -182,10 +188,10 @@ def _register_chatbot_stream_route(
             bot = get_chatbot()
 
             if legacy_sync_mode:
-                legacy_response = bot.chat(
-                    payload["message"],
-                    model_name=payload["model_name"],
-                )
+                if chatbot_provider == 'openai':
+                    legacy_response = bot.chat(payload['message'], model=payload['model_name'], ai_settings=ai_settings)
+                else:
+                    legacy_response = bot.chat(payload['message'], model_name=payload['model_name'])
                 if isinstance(legacy_response, dict):
                     response_payload: dict[str, Any] = {
                         "response": legacy_response.get("response", ""),
@@ -225,6 +231,7 @@ def _register_chatbot_stream_route(
                         logger=logger,
                         increment_user_usage_fn=increment_user_usage_fn,
                         log_activity_fn=_log_activity,
+                        ai_settings=ai_settings if chatbot_provider == 'openai' else None,
                     )
                 ),
                 content_type="text/event-stream",
@@ -263,8 +270,14 @@ def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
     def kr_chatbot_models():
         def _handler():
             from chatbot import get_chatbot
+            from engine.openai_profiles import read_ai_settings, resolve_openai_profile
+            from chatbot.openai_chat import AISettingsSnapshot
 
             bot = get_chatbot()
+            settings = AISettingsSnapshot(read_ai_settings())
+            if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+                model = resolve_openai_profile('chat', settings).model
+                return jsonify({'models': [model], 'current': model})
             models = bot.get_available_models()
             current = bot.current_model_name
             return jsonify({"models": models, "current": current})

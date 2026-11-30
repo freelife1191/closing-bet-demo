@@ -19,6 +19,7 @@ import pandas as pd
 
 from services.file_row_count_cache import get_cached_file_row_count
 from services import kr_market_data_cache_sqlite_payload as sqlite_payload_cache
+from services.result_publication import is_result_filename, result_file_guard
 
 
 FILE_CACHE_LOCK = threading.Lock()
@@ -88,7 +89,8 @@ def file_signature(filepath: str) -> tuple[int, int] | None:
         stat = os.stat(filepath)
     except OSError:
         return None
-    return int(stat.st_mtime_ns), int(stat.st_size)
+    timestamp = stat.st_ctime_ns if is_result_filename(os.path.basename(filepath)) else stat.st_mtime_ns
+    return int(timestamp), int(stat.st_size)
 
 
 def _annotate_csv_cache_metadata(
@@ -152,6 +154,13 @@ def atomic_write_text(
     """텍스트 파일을 원자적으로 저장한다."""
     target_dir = os.path.dirname(file_path) or "."
     os.makedirs(target_dir, exist_ok=True)
+    with result_file_guard(file_path):
+        _atomic_write_text(file_path, content, target_dir=target_dir, invalidate_fn=invalidate_fn)
+
+
+def _atomic_write_text(
+    file_path: str, content: str, *, target_dir: str, invalidate_fn: Callable[[str], None],
+) -> None:
     tmp_path = ""
 
     try:
@@ -247,7 +256,8 @@ def _load_json_payload_from_path(
 
 def load_json_payload_from_path(filepath: str, *, deep_copy: bool = True) -> Any:
     """절대경로 JSON 파일을 시그니처 기반으로 캐시 로드한다."""
-    return _load_json_payload_from_path(filepath, deep_copy=deep_copy)
+    with result_file_guard(filepath):
+        return _load_json_payload_from_path(filepath, deep_copy=deep_copy)
 
 
 def _load_json_payload_from_sqlite(
@@ -353,7 +363,7 @@ def load_json_file(
     deep_copy: bool = True,
 ) -> dict[str, Any]:
     filepath = _normalize_cache_path(os.path.join(data_dir, filename))
-    loaded = _load_json_payload_from_path(filepath, deep_copy=deep_copy)
+    loaded = load_json_payload_from_path(filepath, deep_copy=deep_copy)
     if isinstance(loaded, dict):
         return loaded
     return {}
@@ -374,6 +384,17 @@ def load_csv_file(
     deep_copy=False: 읽기 전용 경로에서 복사 비용을 줄이기 위해 얕은 복사 반환
     """
     filepath = _normalize_cache_path(os.path.join(data_dir, filename))
+    with result_file_guard(filepath):
+        return _load_csv_file(
+            filepath, deep_copy=deep_copy, usecols=usecols,
+            signature=None if is_result_filename(os.path.basename(filepath)) else signature,
+        )
+
+
+def _load_csv_file(
+    filepath: str, *, deep_copy: bool, usecols: list[str] | tuple[str, ...] | None,
+    signature: tuple[int, int] | None,
+) -> pd.DataFrame:
     normalized_usecols = tuple(str(col) for col in usecols) if usecols is not None else None
     cache_key = (filepath, normalized_usecols)
     file_sig = signature if signature is not None else file_signature(filepath)

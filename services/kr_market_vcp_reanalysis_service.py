@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import os
 from datetime import datetime
 from typing import Any, Callable, Iterable
@@ -15,6 +16,13 @@ from typing import Any, Callable, Iterable
 import pandas as pd
 
 from engine.config import app_config
+from engine.ticker_utils import normalize_ticker
+from engine.pandas_utils_safe import sanitize_for_json
+from numpy_json_encoder import NumpyEncoder
+from services.result_publication import commit_result_files, result_publication_lock
+from services.vcp_publication import (
+    validate_vcp_ai_publication, vcp_ai_publication_fingerprints, vcp_publication_fingerprint,
+)
 from engine.vcp_ai_orchestration_helpers import (
     VCP_AI_RECOMMENDATION_FIELDS,
     VCP_AI_WRITTEN_FIELDS,
@@ -127,6 +135,7 @@ def load_vcp_ai_cache_map(
     load_json_payload_from_path_fn: Callable[[str], Any] | None = None,
     ticker_filter: set[str] | None = None,
     required_recommendation_keys: set[str] | None = None,
+    gpt_profile: tuple[str, str | None] | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
     """
     VCP AI 캐시 파일들을 읽어 ticker 기준 추천 맵을 구성한다.
@@ -214,6 +223,9 @@ def load_vcp_ai_cache_map(
             ticker_entry = ai_data_map.setdefault(ticker, {})
             for key in recommendation_keys:
                 value = item.get(key)
+                if key == _GPT_RECOMMENDATION_FIELD and gpt_profile is not None and isinstance(value, dict):
+                    if (value.get("model"), value.get("reasoning_effort")) != gpt_profile:
+                        continue
                 if isinstance(value, dict) and value and not isinstance(ticker_entry.get(key), dict):
                     ticker_entry[key] = value
             if (
@@ -238,6 +250,7 @@ def collect_missing_vcp_ai_rows(
     scoped_df: pd.DataFrame,
     ai_data_map: dict[str, dict[str, Any]],
     second_recommendation_key: str | None,
+    require_gemini: bool = True,
 ) -> list[tuple[int, dict[str, Any]]]:
     """
     Gemini/Second AI 추천이 누락된 행을 수집한다.
@@ -254,7 +267,7 @@ def collect_missing_vcp_ai_rows(
         ticker = str(row_dict.get("ticker", "")).zfill(6)
         ai_item = ai_data_map.get(ticker, {})
 
-        gemini_missing = not isinstance(ai_item.get("gemini_recommendation"), dict)
+        gemini_missing = require_gemini and not isinstance(ai_item.get("gemini_recommendation"), dict)
         second_missing = bool(second_recommendation_key) and not isinstance(
             ai_item.get(second_recommendation_key), dict
         )
@@ -315,6 +328,8 @@ def _merge_reanalysis_updates_into_full_signals_frame(
     for column in _VCP_REANALYSIS_UPDATED_COLUMNS:
         if column not in updated_signals_df.columns:
             continue
+        if column in {"ai_action", "ai_reason"}:
+            merged[column] = merged[column].astype(object)
         merged.loc[target_index, column] = updated_signals_df.loc[target_index, column].to_numpy()
     return merged
 
@@ -524,6 +539,103 @@ def build_vcp_reanalysis_cancelled_payload(
     }
 
 
+def _reanalysis_input_fingerprint(frame: pd.DataFrame, target_date: str, columns: list[str]) -> tuple[str, ...]:
+    """AI가 읽은 판정과 기술 지표를 비교한다. 실시간 가격과 생명주기 상태는 제외한다."""
+    records = frame.reindex(columns=columns).to_dict("records")
+    fingerprints = [vcp_publication_fingerprint(records, target_date)]
+    for field in ("entry_price", "vcp_score", "contraction_ratio", "foreign_5d", "inst_5d", "foreign_1d", "inst_1d", "is_vcp"):
+        if field in columns:
+            projected = [
+                {"signal_date": row.get("signal_date"), "ticker": row.get("ticker"),
+                 "score": row.get(field), "ai_action": field}
+                for row in records
+            ]
+            fingerprints.append(vcp_publication_fingerprint(projected, target_date))
+    return tuple(fingerprints)
+
+
+def _commit_reanalysis_publication(
+    *, signals_path: str, signals_df: pd.DataFrame, target_indexes: list[Any],
+    target_date: str, ai_results: dict[str, Any], updated_recommendations: dict[str, Any],
+    load_csv_file: Callable[..., Any] | None, logger: logging.Logger,
+    expected_fingerprint: tuple[str, ...], fingerprint_columns: list[str],
+) -> int | None:
+    """지문이 있는 게시 결과는 CSV·메타데이터·AI 캐시를 함께 갱신한다."""
+    from app.routes.kr_market_vcp_signal_helpers import _is_vcp_ai_analysis_failed
+    from services.common_update_ai_analysis_service import _prepare_ai_analysis_files, _valid_recommendations
+
+    data_dir = os.path.dirname(signals_path) or "."
+    latest_path = os.path.join(data_dir, "vcp_signals_latest.json")
+    with result_publication_lock(data_dir):
+        with signals_log_lock(signals_path):
+            with signals_log_lock(latest_path):
+                if not os.path.isfile(signals_path):
+                    return None
+                latest = None
+                if os.path.isfile(latest_path):
+                    with open(latest_path, encoding="utf-8") as source:
+                        latest = json.load(source)
+                    if not isinstance(latest, dict) or not isinstance(latest.get("signals"), list):
+                        raise ValueError("VCP 게시 메타데이터 형식이 잘못되었습니다.")
+                loader = load_csv_file or (lambda _name, **_kwargs: pd.read_csv(signals_path, dtype={"ticker": str}))
+                merged = _merge_reanalysis_updates_into_full_signals_frame(
+                    updated_signals_df=signals_df, signals_path=signals_path,
+                    load_csv_file=loader, target_indexes=target_indexes,
+                )
+                merged["ticker"] = merged["ticker"].astype(str).str.zfill(6)
+                before = loader(os.path.basename(signals_path))
+                before_dates = before["signal_date"].astype(str).str.replace("-", "", regex=False)
+                current_scope = before.loc[before_dates == target_date.replace("-", "")]
+                if _reanalysis_input_fingerprint(current_scope, target_date, fingerprint_columns) != expected_fingerprint:
+                    raise ValueError("AI 분석 중 VCP 시그널이 변경되어 재분석 결과 저장을 중단했습니다.")
+                latest_date = str(latest.get("date") or "") if latest is not None else ""
+                if latest is not None:
+                    latest_before = before.loc[before_dates == latest_date.replace("-", "")]
+                    if "publication_ai_fingerprints" in latest:
+                        validate_vcp_ai_publication(data_dir, latest["publication_ai_fingerprints"])
+                    old_fingerprint = latest.get("publication_fingerprint")
+                    if old_fingerprint is None:
+                        csv_tickers = sorted(normalize_ticker(ticker) for ticker in latest_before["ticker"])
+                        json_tickers = sorted(normalize_ticker(row.get("ticker")) for row in latest["signals"] if isinstance(row, dict))
+                        if csv_tickers != json_tickers or len(json_tickers) != len(latest["signals"]):
+                            raise ValueError("VCP 게시 시그널 종목이 일치하지 않습니다.")
+                    elif (vcp_publication_fingerprint(latest_before.to_dict("records"), latest_date) != old_fingerprint
+                          or vcp_publication_fingerprint(latest["signals"], latest_date) != old_fingerprint):
+                        raise ValueError("VCP 게시 시그널 지문이 일치하지 않습니다.")
+                writes = {"signals_log.csv": "\ufeff" + merged.to_csv(index=False)}
+                if latest_date == target_date:
+                    day_rows = merged.loc[merged["signal_date"].astype(str).str.replace("-", "", regex=False) == latest_date.replace("-", "")].to_dict("records")
+                    latest["signals"] = day_rows
+                    latest["publication_fingerprint"] = vcp_publication_fingerprint(day_rows, latest_date)
+                    if isinstance(latest.get("ai_summary"), dict):
+                        latest["ai_summary"]["target_count"] = len(day_rows)
+                        latest["ai_summary"]["signals_with_recommendation"] = sum(not _is_vcp_ai_analysis_failed(row) for row in day_rows)
+                rows = {}
+                for ticker, payload in (ai_results or {}).items():
+                    key = normalize_ticker(ticker)
+                    if key and isinstance(payload, dict):
+                        rows[key] = {**payload, "ticker": key}
+                for ticker, recommendation in (updated_recommendations or {}).items():
+                    key = normalize_ticker(ticker)
+                    if key and isinstance(recommendation, dict) and recommendation:
+                        row = rows.setdefault(key, {"ticker": key})
+                        if "gemini_recommendation" not in _valid_recommendations(row):
+                            row["gemini_recommendation"] = recommendation
+                updates = {key: row for key, row in rows.items() if _valid_recommendations(row)}
+                with signals_log_lock(os.path.join(data_dir, "kr_ai_analysis.json")):
+                    if updates:
+                        writes.update(_prepare_ai_analysis_files(
+                            data_dir=data_dir, analysis_date=target_date,
+                            results={"signals": list(rows.values())}, updates=updates,
+                        ))
+                    if latest_date == target_date:
+                        latest["publication_ai_fingerprints"] = vcp_ai_publication_fingerprints(data_dir, latest_date, writes)
+                        writes["vcp_signals_latest.json"] = json.dumps(sanitize_for_json(latest), ensure_ascii=False, indent=2, cls=NumpyEncoder, allow_nan=False)
+                    commit_result_files(data_dir, writes)
+                logger.info("VCP 재분석 게시 완료: %s", target_date)
+                return len(updates)
+
+
 def execute_vcp_failed_ai_reanalysis(
     target_date: str | None,
     signals_df: pd.DataFrame,
@@ -558,6 +670,18 @@ def execute_vcp_failed_ai_reanalysis(
                 "message": f"해당 날짜({normalized_target_date})의 VCP 시그널 데이터가 없습니다.",
             }
 
+        fingerprint_columns = [
+            column for column in (
+                "signal_date", "ticker", "score", "ai_action", "ai_confidence", "ai_reason",
+                "entry_price", "vcp_score", "contraction_ratio", "foreign_5d", "inst_5d",
+                "foreign_1d", "inst_1d", "is_vcp",
+            )
+            if column in scoped_df.columns
+        ]
+        expected_fingerprint = _reanalysis_input_fingerprint(
+            scoped_df, normalized_target_date, fingerprint_columns,
+        )
+
         ticker_series = scoped_df["ticker"].astype(str).str.strip().str.zfill(6)
         scoped_tickers: set[str] = {
             ticker
@@ -574,13 +698,23 @@ def execute_vcp_failed_ai_reanalysis(
         # 캐시 판정이 실행 결과가 없는 칸을 기다려, 재분석을 부를 때마다 스코프 전체가
         # 다시 호출된다.
         analyzer = get_vcp_analyzer()
+        providers = getattr(analyzer, "providers", ["gemini"])
+        if "gpt" in providers and "gemini" not in providers and not analyzer.second_provider:
+            return 503, {
+                "status": "error",
+                "message": "GPT 분석을 사용할 수 없습니다. OpenAI 키와 VCP 제공자 설정을 확인하세요.",
+            }
         effective_second_provider = analyzer.second_provider
         second_recommendation_key = (
             resolve_vcp_second_recommendation_key(effective_second_provider)
             if effective_second_provider
             else None
         )
-        required_recommendation_keys = {_GEMINI_RECOMMENDATION_FIELD}
+        require_gemini = (
+            "gemini" in getattr(analyzer, "providers", ["gemini"])
+            and getattr(analyzer, "gemini_client", True) is not None
+        )
+        required_recommendation_keys = {_GEMINI_RECOMMENDATION_FIELD} if require_gemini else set()
         if second_recommendation_key:
             required_recommendation_keys.add(second_recommendation_key)
 
@@ -593,6 +727,8 @@ def execute_vcp_failed_ai_reanalysis(
                 logger=logger,
                 ticker_filter=scoped_tickers,
                 required_recommendation_keys=required_recommendation_keys,
+                gpt_profile=(analyzer.gpt_profile.model, analyzer.gpt_profile.effort)
+                if second_recommendation_key and hasattr(analyzer, "gpt_profile") else None,
             )
 
         if normalized_force_provider in {"gemini", "second"}:
@@ -604,6 +740,7 @@ def execute_vcp_failed_ai_reanalysis(
                     scoped_df=scoped_df,
                     ai_data_map=ai_data_map,
                     second_recommendation_key=second_recommendation_key,
+                    require_gemini=require_gemini,
                 )
                 target_rows = merge_vcp_reanalysis_target_rows(target_rows, missing_rows)
 
@@ -655,7 +792,7 @@ def execute_vcp_failed_ai_reanalysis(
             for idx, row in target_rows:
                 ticker = str(row.get("ticker", "")).zfill(6)
                 ai_item = ai_data_map.get(ticker, {})
-                has_cached_gemini = isinstance(ai_item.get("gemini_recommendation"), dict)
+                has_cached_gemini = not require_gemini or isinstance(ai_item.get("gemini_recommendation"), dict)
                 has_cached_second = not second_recommendation_key or isinstance(
                     ai_item.get(second_recommendation_key), dict
                 )
@@ -717,6 +854,9 @@ def execute_vcp_failed_ai_reanalysis(
             )
             cancelled = False
 
+        for column in ("ai_action", "ai_reason"):
+            if column in signals_df.columns:
+                signals_df[column] = signals_df[column].astype(object)
         updated_count, still_failed_count, updated_recommendations = _apply_vcp_reanalysis_updates(
             signals_df,
             apply_rows,
@@ -738,23 +878,25 @@ def execute_vcp_failed_ai_reanalysis(
         updated_count += second_only_success_count
         still_failed_count += second_only_failed_count
 
-        # 병합이 파일을 다시 읽으므로 재읽기·병합·교체가 한 잠금 안에 든다([VCP-035])
-        with signals_log_lock(signals_path):
-            write_vcp_signals_csv_atomic(
-                signals_df,
-                signals_path,
-                load_csv_file=load_csv_file_for_persist,
-                logger=logger,
-                target_indexes=[idx for idx, _ in apply_rows],
-            )
-        try:
-            cache_files_updated = update_cache_files(
-                normalized_target_date,
-                updated_recommendations,
-                ai_results,
-            )
-        except TypeError:
-            cache_files_updated = update_cache_files(normalized_target_date, updated_recommendations)
+        cache_files_updated = _commit_reanalysis_publication(
+            signals_path=signals_path, signals_df=signals_df,
+            target_indexes=[idx for idx, _ in apply_rows], target_date=normalized_target_date,
+            ai_results=ai_results, updated_recommendations=updated_recommendations,
+            load_csv_file=load_csv_file_for_persist, logger=logger,
+            expected_fingerprint=expected_fingerprint, fingerprint_columns=fingerprint_columns,
+        )
+        if cache_files_updated is None:
+            with signals_log_lock(signals_path):
+                write_vcp_signals_csv_atomic(
+                    signals_df, signals_path, load_csv_file=load_csv_file_for_persist,
+                    logger=logger, target_indexes=[idx for idx, _ in apply_rows],
+                )
+            try:
+                cache_files_updated = update_cache_files(
+                    normalized_target_date, updated_recommendations, ai_results,
+                )
+            except TypeError:
+                cache_files_updated = update_cache_files(normalized_target_date, updated_recommendations)
 
         if cancelled:
             return 200, build_vcp_reanalysis_cancelled_payload(

@@ -447,9 +447,10 @@ def test_vcp_prompt_numbers_match_the_values_the_screen_shows():
     assert f"- 수축 비율: {screen['contraction_ratio']}" in prompt
     assert f"- 종합 시그널 점수: {screen['score']}점" in prompt
     assert f"- VCP 패턴 보조 점수: {screen['vcp_score']}점" in prompt
+    assert "- 분석 기준일: 2026-05-05" in prompt
     # 자료에 없는 1일 수급은 0 이 아니라 N/A 로 나간다.
-    assert "- 외국인 1일(오늘) 순매수: N/A주" in prompt
-    assert "- 기관 1일(오늘) 순매수: N/A주" in prompt
+    assert "- 외국인 1일(기준일) 순매수: N/A주" in prompt
+    assert "- 기관 1일(기준일) 순매수: N/A주" in prompt
 
 
 def test_vcp_signal_keeps_the_fractional_part_of_vcp_score():
@@ -924,11 +925,14 @@ def test_route_service_jongga_latest_no_data_payload(tmp_path):
     assert result["date"] == "2026-02-21"
 
 
-def test_route_service_jongga_latest_updates_prices_and_writes_latest_file(tmp_path):
+def test_route_service_jongga_latest_keeps_published_file_when_calculating_display(tmp_path):
     latest_payload = {
         "date": "2026-02-21",
         "signals": [{"ticker": "000001", "entry_price": 10000, "grade": "A"}],
     }
+    latest_file = tmp_path / "jongga_v2_latest.json"
+    latest_file.write_text(json.dumps(latest_payload), encoding="utf-8")
+    before = latest_file.read_bytes()
     (tmp_path / "daily_prices.csv").write_text(
         "date,ticker,close\n2026-02-21,000001,10150\n",
         encoding="utf-8",
@@ -968,8 +972,8 @@ def test_route_service_jongga_latest_updates_prices_and_writes_latest_file(tmp_p
     assert flags["normalized"] is True
     assert result["signals"][0]["current_price"] == 10150.0
 
-    persisted = json.loads((tmp_path / "jongga_v2_latest.json").read_text(encoding="utf-8"))
-    assert persisted["recalculated"] is True
+    assert result["recalculated"] is True
+    assert latest_file.read_bytes() == before
 
 
 

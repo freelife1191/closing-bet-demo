@@ -45,6 +45,7 @@ from .storage import (
     HistoryManager as _BaseHistoryManager,
 )
 from .chat_handlers import handle_chat, handle_chat_stream
+from .openai_chat import AISettingsSnapshot
 from .core_command_mixin import CoreCommandMixin
 from .core_data_context_mixin import CoreDataContextMixin
 from .runtime_setup_service import (
@@ -202,6 +203,7 @@ class KRStockChatbot(CoreCommandMixin, CoreDataContextMixin):
         owner_id: str = None,
         model_name: str = None,
         as_dict: bool = False,
+        ai_settings: Optional[AISettingsSnapshot] = None,
     ) -> Any:
         """
         사용자 메시지 처리 및 응답 생성
@@ -236,6 +238,7 @@ class KRStockChatbot(CoreCommandMixin, CoreDataContextMixin):
             persona=persona,
             api_key=api_key,
             owner_id=owner_id,
+            ai_settings=ai_settings,
         )
         if isinstance(result, dict):
             session_from_result = result.get("session_id")
@@ -258,6 +261,7 @@ class KRStockChatbot(CoreCommandMixin, CoreDataContextMixin):
         api_key: str = None,
         owner_id: str = None,
         model_name: str = None,
+        ai_settings: Optional[AISettingsSnapshot] = None,
     ) -> Dict[str, Any]:
         """
         사용자 메시지 처리 및 응답 생성
@@ -283,6 +287,7 @@ class KRStockChatbot(CoreCommandMixin, CoreDataContextMixin):
             persona=persona,
             api_key=api_key,
             owner_id=owner_id,
+            ai_settings=ai_settings,
         )
 
     def get_welcome_message(self) -> str:

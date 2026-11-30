@@ -9,9 +9,11 @@ import time
 import asyncio
 import random
 import re
+import threading
 from typing import List, Dict, Optional
 
 from engine.config import app_config
+from engine.openai_profiles import read_ai_settings, resolve_openai_profile
 from engine.constants import LLM as LLM_THRESHOLD
 from engine.llm_analyzer_retry import build_gemini_retry_model_chain, build_model_chain
 from engine.vcp_ai_analyzer_helpers import (
@@ -80,19 +82,38 @@ def _restore_zai_prefill(response_text: str) -> str:
     return _ZAI_ASSISTANT_PREFILL + response_text
 
 
+_VCP_SETTING_KEYS = (
+    "VCP_AI_PROVIDERS", "VCP_SECOND_PROVIDER", "VCP_GPT_MODEL",
+    "VCP_GPT_REASONING_EFFORT", "VCP_GPT_FALLBACK_MODEL",
+    "VCP_GPT_FALLBACK_REASONING_EFFORT", "OPENAI_API_KEY",
+)
+
+
+class _VCPSettings(dict):
+    def __init__(self, values):
+        super().__init__((key, values[key]) for key in _VCP_SETTING_KEYS if key in values)
+
+    def __repr__(self) -> str:
+        return "<VCP settings>"
+
+
 class VCPMultiAIAnalyzer:
     """VCP 시그널 멀티 AI 분석기 (Gemini + GPT 동시 분석)"""
 
-    def __init__(self):
-        self.providers = drop_removed_providers(
-            normalize_provider_list(app_config.VCP_AI_PROVIDERS), logger
-        )
-        configured_second_provider = normalize_provider_name(app_config.VCP_SECOND_PROVIDER)
+    def __init__(self, settings: dict[str, str] | None = None):
+        settings = _VCPSettings(read_ai_settings() if settings is None else settings)
+        providers = settings.get("VCP_AI_PROVIDERS", "gemini,gpt").split(",")
+        self.providers = drop_removed_providers(normalize_provider_list(providers), logger)
+        configured_second_provider = normalize_provider_name(settings.get("VCP_SECOND_PROVIDER", "gpt"))
 
         logger.info(f"VCP MultiAI 분석기 초기화: {self.providers}")
 
+        self.gpt_profile = resolve_openai_profile("vcp", settings)
+        self.gpt_fallback_profile = resolve_openai_profile("vcp_fallback", settings)
         self.gemini_client = init_gemini_client(self.providers, app_config, logger)
-        self.gpt_client = init_gpt_client(self.providers, app_config, logger)
+        self.gpt_client = init_gpt_client(
+            self.providers, app_config, logger, api_key_override=settings.get("OPENAI_API_KEY", "")
+        )
         self.zai_client = init_zai_client(app_config, logger)
 
         # 폴백까지 반영한 확정값. 재분석 서비스가 캐시 키를 정할 때 이 값을 읽으므로,
@@ -127,7 +148,7 @@ class VCPMultiAIAnalyzer:
             "confidence must be an integer between 0 and 100. "
             "reason은 반드시 한국어 2문장 이상, 최소 90자 이상으로 작성하고 "
             "[핵심 투자 포인트], [리스크 요인], [종합 의견] 구조를 우선 사용하십시오. "
-            "수급 방향이 최근 5일과 오늘 사이에서 엇갈리면 오늘 변화를 더 중요하게 해석하십시오. "
+            "수급 방향이 최근 5일과 기준일 사이에서 엇갈리면 기준일 변화를 더 중요하게 해석하십시오. "
             "Return exactly one compact JSON object and nothing else."
         )
 
@@ -187,12 +208,13 @@ class VCPMultiAIAnalyzer:
         messages: list[dict[str, str]],
         timeout_value: float,
         max_tokens: int,
+        reasoning_effort: str | None = None,
     ) -> str:
         """OpenAI 호환 chat.completions 호출 후 텍스트를 추출한다."""
 
         def _call():
             normalized_model = str(model or "").strip().lower()
-            if normalized_model.startswith("gpt-5"):
+            if normalized_model.startswith(("gpt-5", "gpt-6")):
                 instructions = "\n\n".join(
                     message.get("content", "")
                     for message in messages
@@ -208,10 +230,12 @@ class VCPMultiAIAnalyzer:
                     "instructions": instructions,
                     "input": input_text,
                     "max_output_tokens": max_tokens,
-                    "reasoning": {"effort": "minimal"},
+                    "store": False,
                     "text": {"verbosity": "low"},
                     "timeout": timeout_value,
                 }
+                if reasoning_effort is not None:
+                    request_args["reasoning"] = {"effort": reasoning_effort}
             else:
                 request_args = {
                     "model": model,
@@ -226,7 +250,7 @@ class VCPMultiAIAnalyzer:
             response = None
             for _ in range(3):
                 try:
-                    if normalized_model.startswith("gpt-5"):
+                    if normalized_model.startswith(("gpt-5", "gpt-6")):
                         response = client.responses.create(**request_args)
                     else:
                         response = client.chat.completions.create(**request_args)
@@ -236,9 +260,6 @@ class VCPMultiAIAnalyzer:
                     lowered = str(error).lower()
                     if "text" in lowered and "verbosity" in lowered and "text" in request_args:
                         request_args.pop("text", None)
-                        continue
-                    if "reasoning" in lowered and "reasoning" in request_args:
-                        request_args.pop("reasoning", None)
                         continue
                     if "response_format" in lowered and "response_format" in request_args:
                         request_args.pop("response_format", None)
@@ -267,7 +288,7 @@ class VCPMultiAIAnalyzer:
             if response is None:
                 raise last_error or RuntimeError("OpenAI chat.completions 응답이 비어 있습니다.")
 
-            if normalized_model.startswith("gpt-5"):
+            if normalized_model.startswith(("gpt-5", "gpt-6")):
                 output_text = getattr(response, "output_text", None)
                 if isinstance(output_text, str) and output_text.strip():
                     return output_text
@@ -318,6 +339,7 @@ class VCPMultiAIAnalyzer:
         model: str,
         response_text: str,
         timeout_value: float,
+        reasoning_effort: str | None = None,
     ) -> Optional[Dict]:
         """비정형 GPT 응답을 JSON으로 보정 시도한다."""
         repair_input = str(response_text or "").strip()
@@ -343,6 +365,7 @@ class VCPMultiAIAnalyzer:
             messages=repair_messages,
             timeout_value=timeout_value,
             max_tokens=800,
+            reasoning_effort=reasoning_effort,
         )
         repaired_result = self._parse_json_response(str(repaired_text or ""))
         if not repaired_result:
@@ -350,6 +373,7 @@ class VCPMultiAIAnalyzer:
         if is_low_quality_recommendation(repaired_result):
             return None
         repaired_result["model"] = model
+        repaired_result["reasoning_effort"] = reasoning_effort
         return repaired_result
     
     async def _analyze_with_gemini(
@@ -470,8 +494,9 @@ class VCPMultiAIAnalyzer:
                 prompt=resolved_prompt,
                 reason="GPT quota exhausted (session cache)",
             )
-        primary_model = str(app_config.VCP_GPT_MODEL or "").strip()
-        fallback_model = str(app_config.VCP_GPT_FALLBACK_MODEL or "").strip()
+        primary_model = str(self.gpt_profile.model or "").strip()
+        fallback_model = str(self.gpt_fallback_profile.model or "").strip()
+        current_effort = self.gpt_profile.effort
         if not primary_model:
             logger.warning("[GPT] VCP_GPT_MODEL 이 비어 있어 GPT 분석을 건너뜁니다.")
             return await self._fallback_from_gpt(
@@ -502,6 +527,7 @@ class VCPMultiAIAnalyzer:
                     messages=messages,
                     timeout_value=attempt_timeout,
                     max_tokens=900,
+                    reasoning_effort=current_effort,
                 )
                 last_response_text = str(response_text or "")
                 elapsed = time.time() - start
@@ -519,12 +545,14 @@ class VCPMultiAIAnalyzer:
                     result = self._parse_json_response(last_response_text)
                     if result and not is_low_quality_recommendation(result):
                         result["model"] = current_model
+                        result["reasoning_effort"] = current_effort
                         return result
 
                     repaired_result = await self._repair_gpt_response(
                         model=current_model,
                         response_text=last_response_text,
                         timeout_value=attempt_timeout,
+                        reasoning_effort=current_effort,
                     )
                     if repaired_result:
                         logger.info(
@@ -576,6 +604,7 @@ class VCPMultiAIAnalyzer:
                         f"({current_model} -> {fallback_model})"
                     )
                     current_model = fallback_model
+                    current_effort = self.gpt_fallback_profile.effort
 
                 if not retryable:
                     logger.error(
@@ -1060,15 +1089,18 @@ class VCPMultiAIAnalyzer:
         return available
 
 
-# 싱글톤 인스턴스
+# 설정이 바뀌면 새 분석기부터 새 스냅샷을 사용한다.
 _vcp_analyzer = None
+_vcp_settings_key = None
+_vcp_analyzer_lock = threading.Lock()
+
 
 def get_vcp_analyzer() -> VCPMultiAIAnalyzer:
-    """VCP Analyzer 싱글톤 인스턴스 반환"""
-    # ponytail: 무잠금 싱글톤. __init__ 이 클라이언트 객체만 만들고 네트워크를 타지 않아
-    # 동시 초기화가 겹쳐도 가벼운 객체가 중복 생성되는 정도다. 실측으로 비용이 확인되면
-    # threading.Lock 기반 double-checked locking 을 넣는다.
-    global _vcp_analyzer
-    if _vcp_analyzer is None:
-        _vcp_analyzer = VCPMultiAIAnalyzer()
-    return _vcp_analyzer
+    """작업별로 일관된 설정 스냅샷을 가진 분석기를 반환한다."""
+    global _vcp_analyzer, _vcp_settings_key
+    with _vcp_analyzer_lock:
+        settings = _VCPSettings(read_ai_settings())
+        if _vcp_analyzer is None or _vcp_settings_key != settings:
+            _vcp_analyzer = VCPMultiAIAnalyzer(settings)
+            _vcp_settings_key = settings
+        return _vcp_analyzer

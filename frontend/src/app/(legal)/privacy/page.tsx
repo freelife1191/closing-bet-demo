@@ -221,7 +221,8 @@ export default function PrivacyPage() {
               <span className="text-gray-500">연락처: https://support.google.com/policies</span>
             </td>
             <td>
-              로그인 인증(이메일 주소, 이름, 프로필 사진). 그리고 AI 상담의 답변 생성을 위해
+              로그인 인증(이메일 주소, 이름, 프로필 사진). 그리고 운영자가 AI 상담에 Google을
+              선택한 경우 답변 생성을 위해
               Google Cloud Vertex AI 로 <strong className="text-gray-100">해당 대화방의 이전 대화
               전체와 이번 질문, 이용자가 저장한 메모리와 관심 종목 목록, 첨부한 파일</strong>을
               전송합니다.
@@ -239,8 +240,10 @@ export default function PrivacyPage() {
               <span className="text-gray-500">연락처: https://openai.com/policies</span>
             </td>
             <td>
-              VCP 시그널의 보조 분석을 위해 종목명과 시세 지표를 전송합니다. 이용자의 개인정보는
-              전송하지 않으며 AI 상담의 대화 내용도 전송하지 않습니다.
+              VCP 시그널의 보조 분석을 위해 종목명과 시세 지표를 전송합니다. 운영자가 AI 상담에
+              OpenAI를 선택한 경우 답변 생성을 위해 해당 대화방의 이전 대화와 이번 질문,
+              이용자가 저장한 메모리와 관심 종목 목록, 첨부한 파일을 전송합니다. 대화나 첨부
+              파일에 개인정보가 포함될 수 있습니다.
               <br />
               보유·이용 기간: 분석하는 동안 처리하며, 그 이후의 보관은 해당 사업자의 정책을
               따릅니다.

@@ -9,13 +9,45 @@ from services import common_update_ai_analysis_service as service
 GOOD = {'action': 'HOLD', 'confidence': 75, 'reason': '매출 공시와 수급의 추가 확인이 필요합니다.'}
 
 
+def test_standalone_ai_update_publishes_matching_fingerprints(tmp_path):
+    from services.vcp_publication import vcp_ai_publication_fingerprints
+
+    latest = tmp_path / 'vcp_signals_latest.json'
+    latest.write_text(json.dumps({'date': '2026-02-11', 'signals': []}), encoding='utf-8')
+    count = service._write_ai_analysis_files(
+        data_dir=str(tmp_path), analysis_date='2026-02-11',
+        results={'signals': [{'ticker': '005930', 'gemini_recommendation': GOOD}]},
+    )
+    assert count == 1
+    saved = json.loads(latest.read_text())
+    assert saved['publication_ai_fingerprints'] == vcp_ai_publication_fingerprints(str(tmp_path), '2026-02-11', {})
+    assert saved['publication_ai_fingerprints']
+
+
+def test_standalone_ai_update_refuses_existing_fingerprint_mismatch(tmp_path):
+    latest = tmp_path / 'vcp_signals_latest.json'
+    latest.write_text(json.dumps({
+        'date': '2026-02-11', 'signals': [],
+        'publication_ai_fingerprints': {'ai_analysis_results_20260211.json': '0' * 64},
+    }), encoding='utf-8')
+    ai_file = tmp_path / 'ai_analysis_results_20260211.json'
+    ai_file.write_text(json.dumps({'signal_date': '2026-02-11', 'signals': []}), encoding='utf-8')
+    before = latest.read_bytes(), ai_file.read_bytes()
+    with pytest.raises(ValueError):
+        service._write_ai_analysis_files(
+            data_dir=str(tmp_path), analysis_date='2026-02-11',
+            results={'signals': [{'ticker': '005930', 'gemini_recommendation': GOOD}]},
+        )
+    assert (latest.read_bytes(), ai_file.read_bytes()) == before
+
+
 def invoke(tmp_path, monkeypatch, *, results=None, date='2026-02-11', combined=False, empty=False):
     (tmp_path / 'signals_log.csv').write_text('signal_date,ticker,name,score,entry_price\n' + ('' if empty else '2026-02-11,005930,삼성전자,88,71000\n'))
     calls = []
     def run(analyzer, stocks):
         calls.append(stocks)
         return results
-    monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: object(), raising=False)
+    monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: SimpleNamespace(providers=['gemini'], gemini_client=object(), second_provider=None), raising=False)
     monkeypatch.setattr(service, 'run_async_analyzer_batch', run, raising=False)
     statuses = []
     outcome = service.run_ai_analysis_step(target_date=date, selected_items=['VCP Signals'] if combined else ['AI Analysis'], vcp_df=True if combined else None, update_item_status=lambda *args: statuses.append(args), shared_state=SimpleNamespace(STOP_REQUESTED=False), logger=logging.getLogger('test'), data_dir=str(tmp_path))
@@ -86,8 +118,9 @@ def test_real_vcp_engine_with_synthetic_model_transport(tmp_path, monkeypatch):
         return SimpleNamespace(text=json.dumps({'action': 'HOLD', 'confidence': 75, 'reason': '실측 검증용 합성 모델 응답입니다. 수급과 변동성 자료를 비교했으며 추가 거래량 확인이 필요합니다. 외부 모델은 호출하지 않았습니다.'}))
     monkeypatch.setenv('VCP_AI_PROVIDERS', 'gemini')
     monkeypatch.setenv('VCP_SECOND_PROVIDER', '')
+    monkeypatch.setattr(engine, 'read_ai_settings', lambda: {'VCP_AI_PROVIDERS': 'gemini', 'VCP_SECOND_PROVIDER': ''})
     monkeypatch.setattr(engine, 'init_gemini_client', lambda *args: SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
-    monkeypatch.setattr(engine, 'init_gpt_client', lambda *args: None)
+    monkeypatch.setattr(engine, 'init_gpt_client', lambda *args, **kwargs: None)
     monkeypatch.setattr(engine, 'init_zai_client', lambda *args: None)
     analyzer = engine.VCPMultiAIAnalyzer()
     monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: analyzer)

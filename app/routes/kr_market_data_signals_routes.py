@@ -19,7 +19,7 @@ from app.routes.route_guards import require_admin
 from app.routes.kr_market_signal_common import _format_signal_date
 from app.routes.kr_market_vcp_signal_helpers import _is_vcp_signal_row, _row_get
 from services.kr_market_csv_utils import load_csv_readonly
-from services.scheduler_runtime_status_service import get_scheduler_runtime_status
+from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
 
 
 _VCP_REANALYSIS_SIGNAL_USECOLS = [
@@ -204,6 +204,7 @@ def _register_vcp_run_route(
     *,
     logger: Any,
     vcp_status: dict[str, Any],
+    data_dir_getter: Callable[[], str],
     start_vcp_screener_run: Callable[..., tuple[int, dict[str, Any]]],
     run_vcp_background: Callable[[str | None, int | None], None],
 ) -> None:
@@ -219,11 +220,15 @@ def _register_vcp_run_route(
         """
         def _handler():
             req_data = request.get_json(silent=True) or {}
-            status_code, payload = start_vcp_screener_run(
-                req_data=req_data,
-                status_state=vcp_status,
-                background_runner=run_vcp_background,
-            )
+            data_dir = data_dir_getter()
+            with closing_entry_lock(data_dir):
+                if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                    return jsonify({"status": "error", "message": "Already running"}), 409
+                status_code, payload = start_vcp_screener_run(
+                    req_data=req_data,
+                    status_state=vcp_status,
+                    background_runner=run_vcp_background,
+                )
             return jsonify(payload), int(status_code)
 
         return _execute_json_route(
@@ -242,6 +247,7 @@ def _register_vcp_reanalyze_route(
     *,
     logger: Any,
     vcp_status: dict[str, Any],
+    data_dir_getter: Callable[[], str],
     load_csv_file: Callable[..., Any],
     get_data_path: Callable[[str], str],
     validate_vcp_reanalysis_source_frame: Callable[..., tuple[int | None, dict[str, Any] | None]],
@@ -298,37 +304,59 @@ def _register_vcp_reanalyze_route(
             force_label = force_provider_labels.get(str(force_provider or ""), "")
             start_prefix = f"{force_label} 강제 " if force_label else ""
 
-            # 재분석 계산에는 최소 컬럼만 로드해 I/O/메모리 비용을 줄이고,
-            # 저장 시에는 서비스에서 원본 전체 CSV에 업데이트 컬럼만 병합한다.
-            signals_df = load_csv_readonly(
-                load_csv_file,
-                "signals_log.csv",
-                usecols=_VCP_REANALYSIS_SIGNAL_USECOLS,
-            ).copy(deep=True)
-            error_code, error_payload = validate_vcp_reanalysis_source_frame(signals_df)
-            if error_payload is not None:
-                return jsonify(error_payload), int(error_code)
+            data_dir = data_dir_getter()
+            with closing_entry_lock(data_dir):
+                if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                    return jsonify({'status': 'error', 'message': '정기 분석이 진행 중입니다.'}), 409
+                if vcp_status.get('running'):
+                    return jsonify({'status': 'error', 'message': 'VCP 분석이 이미 진행 중입니다.'}), 409
+                _update_status(
+                    running=True,
+                    status='running',
+                    task_type='reanalysis_failed_ai',
+                    cancel_requested=False,
+                    progress=0,
+                    message=f'{start_prefix}실패 AI 재분석 시작...',
+                )
+
+            # 실행권을 잡은 뒤 원본을 읽어 정기 분석과 오래된 입력이 섞이지 않게 한다.
+            try:
+                signals_df = load_csv_readonly(
+                    load_csv_file,
+                    "signals_log.csv",
+                    usecols=_VCP_REANALYSIS_SIGNAL_USECOLS,
+                ).copy(deep=True)
+                error_code, error_payload = validate_vcp_reanalysis_source_frame(signals_df)
+                if error_payload is not None:
+                    _update_status(running=False, task_type=None, cancel_requested=False, status='error')
+                    return jsonify(error_payload), int(error_code)
+            except Exception:
+                _update_status(running=False, task_type=None, cancel_requested=False, status='error')
+                raise
 
             if not background_mode:
-                status_code, payload = execute_vcp_failed_ai_reanalysis(
-                    target_date=target_date,
-                    signals_df=signals_df,
-                    signals_path=get_data_path('signals_log.csv'),
-                    update_cache_files=update_vcp_ai_cache_files,
-                    logger=logger,
-                    force_provider=force_provider,
-                    load_csv_file_for_persist=load_csv_file,
-                )
+                try:
+                    status_code, payload = execute_vcp_failed_ai_reanalysis(
+                        target_date=target_date,
+                        signals_df=signals_df,
+                        signals_path=get_data_path('signals_log.csv'),
+                        update_cache_files=update_vcp_ai_cache_files,
+                        logger=logger,
+                        force_provider=force_provider,
+                        load_csv_file_for_persist=load_csv_file,
+                        should_stop=lambda: bool(vcp_status.get('cancel_requested')),
+                    )
+                    payload_status = str(payload.get('status', '')).lower()
+                    final_status = 'error' if status_code >= 400 or payload_status == 'error' else (
+                        'cancelled' if payload_status == 'cancelled' else 'success'
+                    )
+                    _update_status(status=final_status, message=str(payload.get('message', '')))
+                except Exception:
+                    _update_status(status='error', message='실패 AI 재분석 실패')
+                    raise
+                finally:
+                    _update_status(running=False, task_type=None, cancel_requested=False, last_run=datetime.now().isoformat())
                 return jsonify(payload), int(status_code)
-
-            _update_status(
-                running=True,
-                status='running',
-                task_type='reanalysis_failed_ai',
-                cancel_requested=False,
-                progress=0,
-                message=f'{start_prefix}실패 AI 재분석 시작...',
-            )
 
             def _should_stop() -> bool:
                 return bool(vcp_status.get('cancel_requested'))
@@ -389,7 +417,11 @@ def _register_vcp_reanalyze_route(
                         cancel_requested=False,
                     )
 
-            threading.Thread(target=_run_background_reanalysis, daemon=True).start()
+            try:
+                threading.Thread(target=_run_background_reanalysis, daemon=True).start()
+            except Exception:
+                _update_status(running=False, task_type=None, cancel_requested=False, status='error')
+                raise
             return jsonify({
                 'status': 'started',
                 'message': f'{start_prefix}실패 AI 재분석을 백그라운드에서 시작했습니다.',
@@ -572,6 +604,7 @@ def register_market_data_signal_routes(
         kr_bp,
         logger=logger,
         vcp_status=vcp_status,
+        data_dir_getter=deps["data_dir_getter"],
         start_vcp_screener_run=deps["start_vcp_screener_run"],
         run_vcp_background=_run_vcp_background,
     )
@@ -579,6 +612,7 @@ def register_market_data_signal_routes(
         kr_bp,
         logger=logger,
         vcp_status=vcp_status,
+        data_dir_getter=deps["data_dir_getter"],
         load_csv_file=load_csv_file,
         get_data_path=get_data_path,
         validate_vcp_reanalysis_source_frame=deps["validate_vcp_reanalysis_source_frame"],

@@ -33,6 +33,7 @@ from services.sqlite_utils import (
     sqlite_db_path_exists,
 )
 from services.sqlite_ready_gate import SqliteReadyGate
+from services.result_publication import result_publication_lock
 
 
 _JONGGA_PAYLOAD_SQLITE_READY_MAX_ENTRIES = 2_048
@@ -353,6 +354,13 @@ def load_jongga_result_payloads(
     jongga_v2_results 파일들을 최신순으로 캐시 로드한다.
     반환값: [(filepath, payload), ...]
     """
+    with result_publication_lock(data_dir):
+        return _load_jongga_result_payloads(data_dir, limit=limit, logger=logger)
+
+
+def _load_jongga_result_payloads(
+    data_dir: str, *, limit: int, logger: Any | None,
+) -> list[tuple[str, dict[str, Any]]]:
     files = _collect_jongga_result_files(data_dir, limit=limit)
     signature = _build_jongga_results_signature(files)
     signature_map: dict[str, tuple[int, int]] = {

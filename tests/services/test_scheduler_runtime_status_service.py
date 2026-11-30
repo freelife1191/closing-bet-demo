@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 
 
 sys.path.insert(
@@ -16,6 +17,46 @@ sys.path.insert(
 )
 
 import services.scheduler_runtime_status_service as runtime_status_service
+
+
+def test_closing_entry_lock_serializes_competing_threads(tmp_path):
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def compete():
+        entered.set()
+        with runtime_status_service.closing_entry_lock(str(tmp_path)):
+            finished.set()
+
+    with runtime_status_service.closing_entry_lock(str(tmp_path)):
+        thread = threading.Thread(target=compete)
+        thread.start()
+        assert entered.wait(1)
+        assert not finished.wait(0.05)
+    thread.join(1)
+    assert finished.is_set()
+
+
+def test_closing_run_survives_reset_and_marks_interrupted(tmp_path):
+    directory = str(tmp_path)
+    runtime_status_service.set_scheduler_runtime_status(
+        data_dir=directory,
+        data_scheduling_running=True,
+        closing_run={"trade_date": "2026-12-01", "status": "running", "stage": "prices"},
+    )
+    runtime_status_service.reset_scheduler_runtime_status(data_dir=directory)
+    status = runtime_status_service.get_scheduler_runtime_status(data_dir=directory)
+    assert status["is_data_scheduling_running"] is False
+    assert status["closing_run"]["status"] == "interrupted"
+    assert status["closing_run"]["stage"] == "prices"
+
+
+def test_closing_run_keeps_completed_result_on_reset(tmp_path):
+    directory = str(tmp_path)
+    run = {"trade_date": "2026-12-01", "status": "success", "stage": "complete"}
+    runtime_status_service.set_scheduler_runtime_status(data_dir=directory, closing_run=run)
+    runtime_status_service.reset_scheduler_runtime_status(data_dir=directory)
+    assert runtime_status_service.get_scheduler_runtime_status(data_dir=directory)["closing_run"] == run
 
 
 def test_get_scheduler_runtime_status_uses_deep_copy_false_loader(monkeypatch, tmp_path):

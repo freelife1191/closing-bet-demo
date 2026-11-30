@@ -10,6 +10,7 @@ import itertools
 import json
 import logging
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -41,6 +42,84 @@ def _open_market_scheduler(monkeypatch, create):
 
 def _v2_running() -> bool:
     return json.loads(Path(scheduler_jobs.V2_STATUS_FILE).read_text(encoding="utf-8"))["isRunning"]
+
+
+@pytest.mark.parametrize("failure", [None, "prices", "vcp", "notification"])
+def test_daily_analysis_records_outcome_and_stage(monkeypatch, failure):
+    updates = []
+    monkeypatch.setattr(scheduler_jobs, "set_scheduler_runtime_status", lambda **kw: updates.append(kw))
+    def notification():
+        if failure == "notification":
+            raise RuntimeError("notification error")
+
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: {
+        "create_daily_prices": lambda: failure != "prices",
+        "create_institutional_trend": lambda: True,
+        "create_signals_log": lambda **_: failure != "vcp",
+        "send_jongga_notification": notification,
+    })
+    monkeypatch.setattr(scheduler_jobs, "run_jongga_v2_analysis", lambda **_: True)
+    scheduler_jobs.run_daily_closing_analysis(test_mode=True)
+    records = [update["closing_run"] for update in updates if "closing_run" in update]
+    assert records[-1]["status"] == ("success" if failure is None else "failed")
+    assert records[-1]["finished_at"]
+    if failure:
+        assert failure in records[-1]["failed_steps"]
+
+
+def test_daily_failure_is_persisted_in_isolated_runtime_status(monkeypatch, tmp_path):
+    from services.scheduler_runtime_status_service import get_scheduler_runtime_status, set_scheduler_runtime_status
+
+    monkeypatch.setattr(
+        scheduler_jobs, "set_scheduler_runtime_status",
+        lambda **kwargs: set_scheduler_runtime_status(data_dir=str(tmp_path), **kwargs),
+    )
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: {
+        "create_daily_prices": lambda: True,
+        "create_institutional_trend": lambda: False,
+    })
+    scheduler_jobs.run_daily_closing_analysis(test_mode=True)
+    status = get_scheduler_runtime_status(data_dir=str(tmp_path))
+    assert status["closing_run"]["status"] == "failed"
+    assert status["closing_run"]["failed_steps"] == ["supply"]
+    assert status["is_data_scheduling_running"] is False
+
+
+def test_catchup_rechecks_manual_claim_under_entry_lock(monkeypatch, tmp_path):
+    from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
+    from services.selection_input_quality import KST
+    from datetime import datetime
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(scheduler_jobs.MarketSchedule, "is_market_open", lambda _: True)
+    calls = []
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: calls.append("started"))
+    with closing_entry_lock("data"):
+        thread = threading.Thread(
+            target=scheduler_jobs.run_daily_closing_analysis,
+            kwargs={"catchup": True, "expected_trade_date": datetime.now(KST).date().isoformat()},
+        )
+        thread.start()
+        (tmp_path / "data" / "vcp_status.json").write_text('{"running": true}', encoding="utf-8")
+    thread.join(2)
+    assert not thread.is_alive()
+    assert calls == []
+    assert get_scheduler_runtime_status()["closing_blocked"]["reason"] == "manual_running"
+
+
+def test_scheduled_closing_stops_when_manual_job_is_already_running(monkeypatch, tmp_path):
+    from services.scheduler_runtime_status_service import get_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "update_status.json").write_text('{"isRunning": true}', encoding="utf-8")
+    monkeypatch.setattr(scheduler_jobs.MarketSchedule, "is_market_open", lambda _: True)
+    calls = []
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: calls.append("started"))
+    scheduler_jobs.run_daily_closing_analysis()
+    assert calls == []
+    assert get_scheduler_runtime_status()["closing_blocked"]["reason"] == "manual_running"
 
 
 def test_daily_analysis_does_not_run_or_notify_when_saved_inputs_are_incomplete(monkeypatch):

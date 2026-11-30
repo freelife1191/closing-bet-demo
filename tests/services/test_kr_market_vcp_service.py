@@ -353,9 +353,9 @@ def test_execute_vcp_failed_ai_reanalysis_writes_signals_csv_atomically(monkeypa
 
     assert status_code == 200
     assert payload["updated_count"] == 1
-    assert write_calls["path"] == str(signals_path)
-    assert write_calls["content"].startswith("\ufeff")
-    assert "005930" in write_calls["content"]
+    content = signals_path.read_text(encoding="utf-8")
+    assert content.startswith("\ufeff")
+    assert "005930" in content
 
 
 def test_execute_vcp_failed_ai_reanalysis_preserves_full_csv_columns_with_partial_source(
@@ -462,10 +462,10 @@ def test_execute_vcp_failed_ai_reanalysis_preserves_full_csv_columns_with_partia
 
     assert status_code == 200
     assert payload["updated_count"] == 1
-    assert write_calls["path"] == str(signals_path)
-    assert loader_calls == ["signals_log.csv"]
-    assert "extra_note" in write_calls["content"]
-    assert "보존필드" in write_calls["content"]
+    content = signals_path.read_text(encoding="utf-8")
+    assert loader_calls and all(name == "signals_log.csv" for name in loader_calls)
+    assert "extra_note" in content
+    assert "보존필드" in content
 
 
 def test_execute_vcp_failed_ai_reanalysis_prefers_deep_copy_false_for_persist_loader(
@@ -572,7 +572,7 @@ def test_execute_vcp_failed_ai_reanalysis_prefers_deep_copy_false_for_persist_lo
 
     assert status_code == 200
     assert payload["updated_count"] == 1
-    assert write_calls["path"] == str(signals_path)
+    assert signals_path.is_file()
     assert persist_loader_calls
     assert persist_loader_calls[0][0] == "signals_log.csv"
     assert persist_loader_calls[0][1].get("deep_copy") is False
@@ -744,8 +744,9 @@ def test_execute_vcp_failed_ai_reanalysis_targets_missing_second_ai(monkeypatch,
     assert payload["failed_targets"] == 1
     assert payload["updated_count"] == 1
     assert payload["cache_files_updated"] == 1
-    assert captured["called"] == 1
-    assert isinstance(captured["ai_results"]["005930"]["gpt_recommendation"], dict)
+    assert captured["called"] == 0
+    stored = json.loads((tmp_path / "ai_analysis_results_20260221.json").read_text())
+    assert isinstance(stored["signals"][0]["gpt_recommendation"], dict)
     assert captured_stocks["items"]
     assert captured_stocks["items"][0].get("skip_gemini") is True
 

@@ -16,10 +16,8 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Callable
 
-from services.kr_market_data_cache_service import (
-    atomic_write_text,
-    load_json_payload_from_path,
-)
+from services.kr_market_data_cache_service import load_json_payload_from_path
+from services.result_publication import result_publication_lock
 from services.sqlite_utils import (
     build_sqlite_in_placeholders,
     build_sqlite_order_case_sql,
@@ -419,15 +417,20 @@ def load_json_from_path(file_path: str, logger: Any) -> dict[str, Any] | None:
         return None
 
 
-def write_json_to_path(file_path: str, payload: dict[str, Any], logger: Any) -> None:
-    try:
-        content = json.dumps(payload, ensure_ascii=False, indent=2)
-        atomic_write_text(file_path, content)
-    except Exception as error:
-        logger.warning(f"파일 저장 실패: {file_path} - {error}")
-
-
 def find_recent_valid_jongga_payload(
+    *,
+    data_dir: str,
+    recalculate_jongga_grades: Callable[[dict[str, Any]], bool],
+    logger: Any,
+) -> dict[str, Any] | None:
+    """이력 파일을 복구한 뒤 최근 결과를 조회한다."""
+    with result_publication_lock(data_dir):
+        return _find_recent_valid_jongga_payload(
+            data_dir=data_dir, recalculate_jongga_grades=recalculate_jongga_grades, logger=logger,
+        )
+
+
+def _find_recent_valid_jongga_payload(
     *,
     data_dir: str,
     recalculate_jongga_grades: Callable[[dict[str, Any]], bool],
@@ -465,8 +468,7 @@ def find_recent_valid_jongga_payload(
         if not has_non_empty_signals(candidate):
             continue
 
-        if recalculate_jongga_grades(candidate):
-            write_json_to_path(file_path, candidate, logger)
+        recalculate_jongga_grades(candidate)
 
         candidate["message"] = f"주말/휴일로 인해 {candidate.get('date', '')} 거래일 데이터를 표시합니다."
         logger.info(f"[Jongga V2] 최근 유효 데이터 사용: {file_path}")

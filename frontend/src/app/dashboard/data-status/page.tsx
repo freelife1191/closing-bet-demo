@@ -35,10 +35,29 @@ interface DataStatusResponse {
   files: FileStatus[];
   update_status: {
     isRunning: boolean;
-    lastRun: string;
+    lastRun: string | null;
     progress: string;
   };
+  closing_run?: {
+    trade_date?: string | null;
+    status?: 'running' | 'success' | 'failed' | 'interrupted';
+    stage?: string | null;
+    failed_steps?: string[];
+    input_quality?: {
+      expected_count: number;
+      price_count: number;
+      supply_count: number;
+    };
+  } | null;
 }
+
+const closingStatusLabels: Record<string, string> = {
+  running: '진행 중', success: '완료', failed: '실패', interrupted: '중단',
+};
+const CLOSING_STAGE_LABELS: Record<string, string> = {
+  prices: '가격 수집', supply: '수급 수집', quality: '입력 품질 검사',
+  vcp: 'VCP 분석', jongga: '종가베팅 분석', notification: '알림', complete: '완료',
+};
 
 interface UpdateItem {
   name: string;
@@ -501,7 +520,7 @@ export default function DataStatusPage() {
             시스템 상태
           </div>
           <h2 className="text-2xl md:text-3xl font-bold tracking-tighter text-white leading-tight mb-2">
-            데이터 <span className="text-transparent bg-clip-text bg-gradient-to-r from-emerald-400 to-cyan-400">상태</span>
+            데이터 상태
           </h2>
           <p className="text-gray-400 text-lg">데이터 파일 상태 및 업데이트 현황</p>
         </div>
@@ -619,6 +638,21 @@ export default function DataStatusPage() {
           )}
         </div>
       </div>
+
+      {data && (
+        <div className="rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-gray-300">
+          <p>장 마감 자동 분석 · {closingStatusLabels[data.closing_run?.status || ''] || '실행 기록 없음'}</p>
+          {data.closing_run?.trade_date && <p>기준일 {data.closing_run.trade_date}</p>}
+          {data.closing_run?.stage && <p>단계 {CLOSING_STAGE_LABELS[data.closing_run.stage] || data.closing_run.stage}</p>}
+          {!!data.closing_run?.failed_steps?.length && (
+            <p>실패 단계 {data.closing_run.failed_steps.map(step => CLOSING_STAGE_LABELS[step] || step).join(', ')}</p>
+          )}
+          {data.closing_run?.input_quality && (
+            <p>유효 종가 {data.closing_run.input_quality.price_count}/{data.closing_run.input_quality.expected_count}
+              {' · '}5거래일 수급 충족 {data.closing_run.input_quality.supply_count}/{data.closing_run.input_quality.expected_count}</p>
+          )}
+        </div>
+      )}
 
       {/* Data Files Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

@@ -39,6 +39,8 @@ def test_get_available_providers_lists_only_initialized_clients():
 
 def test_analyze_with_gpt_uses_to_thread(monkeypatch):
     analyzer = object.__new__(VCPMultiAIAnalyzer)
+    analyzer.gpt_profile = SimpleNamespace(model="gpt-6-luna", effort="low")
+    analyzer.gpt_fallback_profile = SimpleNamespace(model="gpt-6.2-sol", effort="low")
     quality_reason = (
         "VCP 점수와 외국인·기관 수급이 동시에 개선되어 단기 매수 우위 시나리오가 유효합니다. "
         "다만 전고점 저항 부근에서 거래량이 둔화될 가능성을 고려해 분할 매수와 손절 기준을 함께 운영하는 전략이 필요합니다."
@@ -765,6 +767,7 @@ def _build_analyzer_without_clients(monkeypatch, *, providers, second_provider, 
     import engine.vcp_ai_analyzer as analyzer_module
 
     monkeypatch.setenv("VCP_AI_PROVIDERS", providers)
+    monkeypatch.setattr(analyzer_module, "read_ai_settings", lambda: dict(os.environ))
     monkeypatch.setenv("VCP_SECOND_PROVIDER", second_provider)
 
     monkeypatch.setattr(analyzer_module, "init_gemini_client", lambda *a, **k: None)

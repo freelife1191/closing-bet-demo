@@ -22,7 +22,7 @@ from services.common_env_service import (
     resolve_env_path,
     update_env_file,
 )
-from services.scheduler_runtime_status_service import get_scheduler_runtime_status
+from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
 
 
 _ACTIVITY_LOGGER = None
@@ -137,21 +137,23 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
         target_date = data.get("target_date")
         force = data.get("force", False)
 
-        try:
-            current_status = ctx.load_update_status(deep_copy=False)
-        except TypeError:
-            current_status = ctx.load_update_status()
-        # [INFRA-099] start_update 는 이 워커에서 중단된 앞 실행이 아직 돌면 False 를 돌려준다
-        # [INFRA-100] 데이터 상태 화면은 409 만 중복으로 띄운다(launch_background_update_job 과 같은 코드)
-        if current_status.get("isRunning", False) or ctx.start_update(items_list) is False:
-            return jsonify({"status": "error", "message": "Already running"}), 409
+        data_dir = os.path.dirname(ctx.update_status_file) or "data"
+        with closing_entry_lock(data_dir):
+            if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                return jsonify({"status": "error", "message": "Already running"}), 409
+            try:
+                current_status = ctx.load_update_status(deep_copy=False)
+            except TypeError:
+                current_status = ctx.load_update_status()
+            if current_status.get("isRunning", False) or ctx.start_update(items_list) is False:
+                return jsonify({"status": "error", "message": "Already running"}), 409
 
-        thread = Thread(
-            target=ctx.run_background_update,
-            args=(target_date, items_list, force),
-            daemon=True,
-        )
-        thread.start()
+            thread = Thread(
+                target=ctx.run_background_update,
+                args=(target_date, items_list, force),
+                daemon=True,
+            )
+            thread.start()
         return jsonify({"status": "ok"})
 
     @common_bp.route("/system/update-item-status", methods=["POST"])
@@ -224,6 +226,9 @@ def _register_data_status_route(common_bp, ctx: CommonRouteContext) -> None:
             data_files_to_check=DATA_FILES_TO_CHECK,
             load_update_status=ctx.load_update_status,
             logger=ctx.logger,
+            scheduler_closing_run=get_scheduler_runtime_status(
+                data_dir=os.path.dirname(ctx.update_status_file) or "data"
+            ).get("closing_run"),
         )
         return jsonify(payload)
 

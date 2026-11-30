@@ -10,6 +10,7 @@ import os
 from typing import Any, Callable
 
 from services.kr_market_data_cache_service import load_json_payload_from_path
+from services.result_publication import result_publication_lock
 
 
 def build_jongga_history_payload(
@@ -24,20 +25,23 @@ def build_jongga_history_payload(
     history_filename = f"jongga_v2_results_{date_str}.json"
     history_path = os.path.join(data_dir, history_filename)
 
-    if os.path.exists(history_path):
-        data = load_json_file(history_filename)
-        if not isinstance(data, dict) or not data:
+    with result_publication_lock(data_dir):
+        exists = os.path.exists(history_path)
+        data = load_json_file(history_filename) if exists else None
+        latest_data = load_json_file("jongga_v2_latest.json") if not exists else None
+        if exists and (not isinstance(data, dict) or not data):
             try:
                 raw_data = load_json_payload_from_path(history_path)
                 data = raw_data if isinstance(raw_data, dict) else {}
             except Exception:
                 data = {} if not isinstance(data, dict) else data
+
+    if exists:
         if isinstance(data, dict) and "signals" in data:
             recalculate_jongga_grades(data)
             sort_jongga_signals(data["signals"])
         return 200, data if isinstance(data, dict) else {}
 
-    latest_data = load_json_file("jongga_v2_latest.json")
     if isinstance(latest_data, dict) and str(latest_data.get("date", ""))[:10] == target_date:
         if "signals" in latest_data:
             recalculate_jongga_grades(latest_data)

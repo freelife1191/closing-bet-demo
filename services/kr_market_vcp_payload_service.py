@@ -7,13 +7,18 @@ KR Market VCP Payload Service
 from __future__ import annotations
 
 import logging
+import os
+from functools import wraps
 from datetime import datetime
 from typing import Any, Callable
 
 import pandas as pd
 from engine.screening_runtime import resolve_vcp_signals_to_show
 
+from services.result_publication import result_publication_lock
+from services.vcp_publication import validate_vcp_ai_publication, vcp_publication_fingerprint
 from services.kr_market_csv_utils import load_csv_readonly as _load_csv_readonly
+from services.kr_market_data_cache_service import load_json_payload_from_path
 from services.kr_market_vcp_signals_cache import (
     build_vcp_signals_cache_signature,
     get_cached_vcp_signals,
@@ -21,6 +26,17 @@ from services.kr_market_vcp_signals_cache import (
 )
 
 
+
+def _with_publication_snapshot(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        data_dir = kwargs.get("data_dir", args[14] if len(args) > 14 else "data")
+        with result_publication_lock(data_dir):
+            return func(*args, **kwargs)
+    return wrapped
+
+
+@_with_publication_snapshot
 def build_vcp_signals_payload(
     req_date: str | None,
     load_csv_file: Callable[[str], pd.DataFrame],
@@ -51,6 +67,69 @@ def build_vcp_signals_payload(
     )
 
     try:
+        latest = load_json_payload_from_path(os.path.join(data_dir, "vcp_signals_latest.json"), deep_copy=False)
+    except Exception as error:
+        logger.warning("Failed to load latest VCP metadata: %s", error)
+        latest = None
+    latest_date = latest.get("date") if isinstance(latest, dict) else None
+    latest_signals = latest.get("signals") if isinstance(latest, dict) else None
+    selected_date = _resolve_single_signal_date(signals)
+    metadata_matches = (
+        isinstance(latest_date, str)
+        and isinstance(latest_signals, list)
+        and ((req_date and req_date == latest_date) or (not req_date and (not selected_date or latest_date >= selected_date)))
+    )
+    publication_conflict = bool(
+        (isinstance(latest_date, str) and (
+            (not isinstance(latest_signals, list)
+             and ((req_date and req_date == latest_date) or (not req_date and selected_date == latest_date)))
+            or (selected_date and selected_date > latest_date and (not req_date or req_date == selected_date))
+        ))
+        or (not latest_date and selected_date and (not req_date or req_date == selected_date)
+            and os.path.isfile(os.path.join(data_dir, "vcp_signals_latest.json")))
+    )
+    if metadata_matches:
+        try:
+            csv_rows = _load_csv_readonly(
+                load_csv_file, "signals_log.csv", usecols=["signal_date", "ticker", "score", "ai_action", "ai_confidence", "ai_reason"],
+            )
+            if not {"signal_date", "ticker"}.issubset(csv_rows.columns):
+                raise ValueError("VCP 시그널 CSV의 날짜 또는 종목 열이 없습니다.")
+            day_rows = csv_rows.loc[csv_rows["signal_date"] == latest_date, "ticker"]
+            csv_tickers = day_rows.dropna().astype(str).str.strip().str.zfill(6).tolist()
+            metadata_tickers = [
+                str(item.get("ticker") or "").strip().zfill(6)
+                for item in latest_signals if isinstance(item, dict)
+            ]
+            publication_conflict = (
+                len(csv_tickers) != len(set(csv_tickers))
+                or len(metadata_tickers) != len(latest_signals)
+                or len(metadata_tickers) != len(set(metadata_tickers))
+                or set(csv_tickers) != set(metadata_tickers)
+            )
+            fingerprint = latest.get("publication_fingerprint")
+            if "publication_ai_fingerprints" in latest:
+                validate_vcp_ai_publication(data_dir, latest["publication_ai_fingerprints"])
+            if fingerprint is not None:
+                day_frame = csv_rows.loc[csv_rows["signal_date"] == latest_date]
+                publication_conflict = publication_conflict or (
+                    not isinstance(fingerprint, str)
+                    or vcp_publication_fingerprint(day_frame.to_dict("records"), latest_date) != fingerprint
+                    or vcp_publication_fingerprint(latest_signals, latest_date) != fingerprint
+                )
+        except (OSError, ValueError, pd.errors.ParserError) as error:
+            logger.warning("VCP 게시 데이터 대조 실패: %s", error)
+            publication_conflict = True
+    if publication_conflict:
+        logger.warning("VCP 최신 메타데이터와 CSV 종목이 일치하지 않습니다.")
+        metadata_matches = False
+        stale_warning = "VCP 게시 메타데이터와 시그널 기록이 일치하지 않습니다. 저장 상태를 확인해 주세요."
+    if metadata_matches and not latest_signals:
+        signals = []
+        source = "vcp_signals_latest.json"
+        stale_warning = None
+
+    try:
         latest_price_map = load_latest_vcp_price_map()
         if latest_price_map:
             apply_latest_prices_to_jongga_signals(signals, latest_price_map)
@@ -62,18 +141,19 @@ def build_vcp_signals_payload(
             signals,
             limit=resolve_vcp_signals_to_show(default=20, minimum=0),
         )
-        try:
-            _merge_ai_into_vcp_signals(
-                signals=signals,
-                load_json_file=load_json_file,
-                build_ai_data_map=build_ai_data_map,
-                merge_legacy_ai_fields_into_map=merge_legacy_ai_fields_into_map,
-                merge_ai_data_into_vcp_signals=merge_ai_data_into_vcp_signals,
-                logger=logger,
-                current_time=current_time,
-            )
-        except Exception as e:
-            logger.warning(f"Failed to merge AI data into signals: {e}")
+        if not publication_conflict:
+            try:
+                _merge_ai_into_vcp_signals(
+                    signals=signals,
+                    load_json_file=load_json_file,
+                    build_ai_data_map=build_ai_data_map,
+                    merge_legacy_ai_fields_into_map=merge_legacy_ai_fields_into_map,
+                    merge_ai_data_into_vcp_signals=merge_ai_data_into_vcp_signals,
+                    logger=logger,
+                    current_time=current_time,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to merge AI data into signals: {e}")
 
     total_scanned = _resolve_total_scanned_stocks_count(
         count_total_scanned_stocks=count_total_scanned_stocks,
@@ -88,6 +168,13 @@ def build_vcp_signals_payload(
         "generated_at": current_time.isoformat(),
         "source": source,
     }
+    if publication_conflict:
+        payload["publication_conflict"] = True
+    if metadata_matches and (not signals or selected_date == latest_date):
+        payload["signal_date"] = latest_date
+        for key in ("input_quality", "screening_stats", "ai_summary"):
+            if key in latest:
+                payload[key] = latest[key]
     if stale_warning:
         payload["stale_warning"] = stale_warning
     return payload

@@ -7,6 +7,8 @@ KR Market Data Routes - AI/Cumulative
 from __future__ import annotations
 
 from datetime import datetime
+import os
+from contextlib import nullcontext
 from typing import Any
 
 from flask import jsonify, request
@@ -18,6 +20,24 @@ from services.kr_market_cumulative_cache import (
     save_cached_cumulative_payload,
 )
 from services.kr_market_csv_utils import load_csv_readonly
+from services.kr_market_ai_payload_service import normalize_ai_analysis_date
+from services.kr_market_data_cache_core import load_json_payload_from_path
+from services.result_publication import result_publication_lock
+from services.vcp_publication import is_vcp_ai_result_filename, validate_vcp_ai_publication
+
+
+def _vcp_ai_publication_conflicts(data_dir: str, target_date: str | None, logger: Any) -> bool:
+    latest = load_json_payload_from_path(os.path.join(data_dir, "vcp_signals_latest.json"), deep_copy=False)
+    if not isinstance(latest, dict) or "publication_ai_fingerprints" not in latest:
+        return False
+    if target_date is not None and latest.get("date") != target_date:
+        return False
+    try:
+        validate_vcp_ai_publication(data_dir, latest["publication_ai_fingerprints"])
+    except ValueError as error:
+        logger.warning("VCP AI 분석 게시 불일치: %s", error)
+        return True
+    return False
 
 # 누적성과 필터가 받는 값. 화면의 결과·등급 버튼과 같은 목록이다.
 _CUMULATIVE_OUTCOMES = ("WIN", "LOSS", "OPEN")
@@ -87,27 +107,39 @@ def _register_ai_analysis_route(
         def _handler():
             target_date = request.args.get("date")
             try:
-                dated_payload = deps["build_ai_analysis_payload_for_target_date"](
+                if target_date is not None:
+                    target_date = normalize_ai_analysis_date(target_date)
+            except ValueError:
+                logger.warning("[AI Analysis] Invalid date rejected before file access")
+                return jsonify({"error": "날짜는 유효한 YYYY-MM-DD 또는 YYYYMMDD 형식이어야 합니다."}), 400
+            data_dir_getter = deps.get("data_dir_getter")
+            data_dir = data_dir_getter() if data_dir_getter else None
+            with result_publication_lock(data_dir) if data_dir else nullcontext():
+                conflict = bool(data_dir and _vcp_ai_publication_conflicts(data_dir, target_date, logger))
+
+                def load_verified_json(filename: str, **kwargs: Any) -> dict[str, Any]:
+                    if conflict and is_vcp_ai_result_filename(filename):
+                        return {}
+                    return deps["load_json_file"](filename, **kwargs)
+
+                payload = deps["build_ai_analysis_payload_for_target_date"](
                     target_date=target_date,
-                    load_json_file=deps["load_json_file"],
+                    load_json_file=load_verified_json,
                     build_ai_signals_from_jongga_results=deps["build_ai_signals_from_jongga_results"],
                     normalize_ai_payload_tickers=deps["normalize_ai_payload_tickers"],
                     logger=logger,
                 )
-            except ValueError:
-                logger.warning("[AI Analysis] Invalid date rejected before file access")
-                return jsonify({"error": "날짜는 유효한 YYYY-MM-DD 또는 YYYYMMDD 형식이어야 합니다."}), 400
-            if dated_payload is not None:
-                return jsonify(dated_payload)
-
-            latest_payload = deps["build_latest_ai_analysis_payload"](
-                load_json_file=deps["load_json_file"],
-                should_use_jongga_ai_payload=deps["should_use_jongga_ai_payload"],
-                build_ai_signals_from_jongga_results=deps["build_ai_signals_from_jongga_results"],
-                normalize_ai_payload_tickers=deps["normalize_ai_payload_tickers"],
-                format_signal_date=deps["format_signal_date"],
-            )
-            return jsonify(latest_payload)
+                if payload is None:
+                    payload = deps["build_latest_ai_analysis_payload"](
+                        load_json_file=load_verified_json,
+                        should_use_jongga_ai_payload=deps["should_use_jongga_ai_payload"],
+                        build_ai_signals_from_jongga_results=deps["build_ai_signals_from_jongga_results"],
+                        normalize_ai_payload_tickers=deps["normalize_ai_payload_tickers"],
+                        format_signal_date=deps["format_signal_date"],
+                    )
+                if conflict and not payload.get("signals"):
+                    payload = {**payload, "publication_conflict": True}
+                return jsonify(payload)
 
         return _execute_json_route(
             handler=_handler,

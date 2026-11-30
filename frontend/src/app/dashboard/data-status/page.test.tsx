@@ -38,6 +38,10 @@ vi.mock('@/lib/api', () => ({
           lastRun: '2026-03-07T18:20:54.354974',
           progress: '',
         },
+        closing_run: {
+          trade_date: '2026-03-06', status: 'failed', stage: 'jongga', failed_steps: ['jongga'],
+          input_quality: { expected_count: 100, price_count: 98, supply_count: 92 },
+        },
       };
     }
 
@@ -62,7 +66,10 @@ describe('DataStatusPage', () => {
     });
 
     expect(screen.queryAllByText('데이터 기준일')).toHaveLength(2);
-    expect(screen.queryAllByText('2026-03-06')).toHaveLength(2);
+    expect(screen.queryAllByText('2026-03-06').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/장 마감 자동 분석.*실패/)).toBeInTheDocument();
+    expect(screen.getByText('실패 단계 종가베팅 분석')).toBeInTheDocument();
+    expect(screen.getByText('유효 종가 98/100 · 5거래일 수급 충족 92/100')).toBeInTheDocument();
   });
 
   it('날짜 입력과 아이콘 전송 버튼에 정확한 이름을 제공한다', async () => {

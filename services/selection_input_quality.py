@@ -38,8 +38,15 @@ class SelectionInputQuality:
     def report_metadata(self) -> dict[str, object]:
         return {
             "trade_date": self.trade_date,
+            "expected_count": self.expected_count,
+            "price_count": self.price_count,
+            "supply_count": self.supply_count,
             "supply_sources": list(self.supply_sources),
-            "approximate": any(source != "pykrx" for source in self.supply_sources),
+            "approximate": (
+                True if any(source not in {"pykrx", "unknown"} for source in self.supply_sources)
+                else None if "unknown" in self.supply_sources
+                else False
+            ),
         }
 
 
@@ -103,7 +110,7 @@ def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> 
         priced = expected.intersection(rows.loc[closes.gt(0) & np.isfinite(closes), "ticker"])
     supply = load_csv_file(directory, "all_institutional_trend_data.csv", deep_copy=False)
     complete = complete_supply_rows(supply, priced, selection_supply_window(trade_date))
-    sources = complete["source"].fillna("pykrx").unique() if "source" in complete else ["pykrx"]
+    sources = complete["source"].fillna("unknown").replace("", "unknown").unique() if "source" in complete else ["unknown"]
     eligible = frozenset(complete["ticker"]) if not complete.empty else frozenset()
     return SelectionInputQuality(
         trade_date, len(expected), len(priced), len(eligible),

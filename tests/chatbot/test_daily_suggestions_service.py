@@ -77,6 +77,16 @@ def test_generate_daily_suggestions_returns_cached_value_first():
     assert bot.memory.saved == []
 
 
+def test_openai_mode_keeps_unmetered_recommendations_local(monkeypatch):
+    monkeypatch.setenv("CHATBOT_AI_PROVIDER", "openai")
+    bot = _FakeBot()
+    bot.cached = [{"title": "old-gemini-result"}]
+
+    assert generate_daily_suggestions(bot, watchlist=["A"], persona="vcp") == [{"title": "fallback"}]
+    assert bot.last_prompt_kwargs is None
+    assert not bot.memory.saved
+
+
 def test_generate_daily_suggestions_returns_empty_when_client_missing():
     bot = _FakeBot()
     bot.client = None

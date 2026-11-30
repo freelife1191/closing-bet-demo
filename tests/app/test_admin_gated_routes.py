@@ -56,7 +56,7 @@ def _build_app(register, monkeypatch, *, identity_email=None):
     return app.test_client()
 
 
-def test_signals_run_refuses_anonymous(monkeypatch):
+def test_signals_run_refuses_anonymous(monkeypatch, tmp_path):
     from app.routes.kr_market_data_signals_routes import _register_vcp_run_route
 
     def register(bp):
@@ -64,6 +64,7 @@ def test_signals_run_refuses_anonymous(monkeypatch):
             bp,
             logger=_LOGGER,
             vcp_status={},
+            data_dir_getter=lambda: str(tmp_path),
             start_vcp_screener_run=_must_not_run,
             run_vcp_background=_must_not_run,
         )
@@ -74,7 +75,7 @@ def test_signals_run_refuses_anonymous(monkeypatch):
     assert res.get_json() == {"error": "Forbidden"}
 
 
-def test_signals_run_passes_for_admin(monkeypatch):
+def test_signals_run_passes_for_admin(monkeypatch, tmp_path):
     """막는 것만 재면 게이트가 전부를 막아도 통과한다."""
     from app.routes.kr_market_data_signals_routes import _register_vcp_run_route
 
@@ -83,6 +84,7 @@ def test_signals_run_passes_for_admin(monkeypatch):
             bp,
             logger=_LOGGER,
             vcp_status={},
+            data_dir_getter=lambda: str(tmp_path),
             start_vcp_screener_run=lambda **_k: (200, {"status": "started"}),
             run_vcp_background=lambda *_a: None,
         )
@@ -214,7 +216,7 @@ def test_start_update_refuses_anonymous(monkeypatch):
     assert res.status_code == 403
 
 
-def test_start_update_route_rejects_when_start_update_refuses(monkeypatch):
+def test_start_update_route_rejects_when_start_update_refuses(monkeypatch, tmp_path):
     """[INFRA-099] 이 워커에 중단된 실행이 아직 돌면 start_update 가 거부하고 스레드를 띄우지 않는다."""
     import app.routes.common_update_routes as routes
     from app.routes.common_route_context import CommonRouteContext
@@ -226,7 +228,7 @@ def test_start_update_route_rejects_when_start_update_refuses(monkeypatch):
     ctx = CommonRouteContext(
         logger=_LOGGER,
         update_lock=threading.Lock(),
-        update_status_file="/dev/null",
+        update_status_file=str(tmp_path / "update_status.json"),
         load_update_status=lambda **_k: {"isRunning": False},
         start_update=lambda _items: False,
         update_item_status=_must_not_run,

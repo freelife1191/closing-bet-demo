@@ -7,6 +7,10 @@ KR Market Jongga Payload Service 리팩토링 회귀 테스트
 from __future__ import annotations
 
 import logging
+import json
+import subprocess
+import sys
+from pathlib import Path
 from datetime import datetime
 
 import pandas as pd
@@ -14,6 +18,102 @@ import pandas as pd
 from services.kr_market_jongga_payload_service import build_jongga_latest_payload
 import services.kr_market_jongga_payload_latest as latest_payload_module
 import services.kr_market_data_cache_core as cache_core
+
+
+def test_latest_reads_newer_complete_dated_result_without_overwriting_latest(monkeypatch, tmp_path):
+    monkeypatch.setattr(latest_payload_module.MarketSchedule, "is_market_open", lambda day: True)
+    old = {"date": "2026-11-27", "signals": [{"stock_code": "old"}]}
+    newer = {"date": "2026-11-30", "signals": [{"stock_code": "new"}]}
+    latest = tmp_path / "jongga_v2_latest.json"
+    latest.write_text(json.dumps(old), encoding="utf-8")
+    (tmp_path / "jongga_v2_results_20261130.json").write_text(json.dumps(newer), encoding="utf-8")
+
+    result = build_jongga_latest_payload(
+        data_dir=str(tmp_path), load_json_file=lambda name: json.loads((tmp_path / name).read_text()),
+        get_data_path=lambda name: str(tmp_path / name),
+        recalculate_jongga_grades=lambda data: False, sort_jongga_signals=lambda signals: None,
+        normalize_jongga_signals_for_frontend=lambda signals: None,
+        apply_latest_prices_to_jongga_signals=lambda signals, prices: 0,
+        load_latest_price_map=lambda: {}, logger=logging.getLogger(__name__),
+        now=datetime(2026, 11, 30, 18),
+    )
+    assert result["date"] == "2026-11-30"
+    assert result["signals"][0]["stock_code"] == "new"
+    assert json.loads(latest.read_text()) == old
+
+
+def test_latest_uses_complete_dated_result_after_writer_process_ends(monkeypatch, tmp_path):
+    monkeypatch.setattr(latest_payload_module.MarketSchedule, "is_market_open", lambda day: True)
+    latest = tmp_path / "jongga_v2_latest.json"
+    latest.write_text(json.dumps({"date": "2026-11-27", "signals": []}), encoding="utf-8")
+    script = '''
+import os, signal, sys
+from datetime import date
+from types import SimpleNamespace
+from engine import generator_result_storage as storage
+from services import result_publication
+result = SimpleNamespace(date=date(2026, 11, 30), total_candidates=0, filtered_count=0,
+    signals=[], by_grade={}, by_market={}, processing_time_ms=0, market_status={},
+    market_summary='', trending_themes=[], input_quality=None)
+replace = result_publication.os.replace
+def interrupted(source, destination):
+    if str(destination).endswith('jongga_v2_latest.json'):
+        os.kill(os.getpid(), signal.SIGKILL)
+    replace(source, destination)
+result_publication.os.replace = interrupted
+storage.save_result_to_json(result, sys.argv[1])
+'''
+    process = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], check=False,
+        cwd=Path(latest_payload_module.__file__).resolve().parent.parent,
+    )
+    assert process.returncode == -9
+    result = build_jongga_latest_payload(
+        data_dir=str(tmp_path), load_json_file=lambda name: json.loads((tmp_path / name).read_text()),
+        get_data_path=lambda name: str(tmp_path / name), recalculate_jongga_grades=lambda data: False,
+        sort_jongga_signals=lambda signals: None, normalize_jongga_signals_for_frontend=lambda signals: None,
+        apply_latest_prices_to_jongga_signals=lambda signals, prices: 0,
+        load_latest_price_map=lambda: {}, logger=logging.getLogger(__name__), now=datetime(2026, 11, 30, 18),
+    )
+    assert result["date"] == "2026-11-30"
+    assert result["signals"] == []
+    assert json.loads(latest.read_text())["date"] == "2026-11-30"
+    assert json.loads((tmp_path / "jongga_v2_results_20261130.json").read_text()) == json.loads(latest.read_text())
+
+
+def test_latest_keeps_same_day_reanalysis_when_dated_result_differs(tmp_path):
+    latest = {"date": "2026-11-30", "signals": [{"stock_code": "reanalyzed"}]}
+    dated = {"date": "2026-11-30", "signals": [{"stock_code": "original"}]}
+    (tmp_path / "jongga_v2_latest.json").write_text(json.dumps(latest), encoding="utf-8")
+    (tmp_path / "jongga_v2_results_20261130.json").write_text(json.dumps(dated), encoding="utf-8")
+    result = build_jongga_latest_payload(
+        data_dir=str(tmp_path), load_json_file=lambda name: json.loads((tmp_path / name).read_text()),
+        get_data_path=lambda name: str(tmp_path / name), recalculate_jongga_grades=lambda data: False,
+        sort_jongga_signals=lambda signals: None, normalize_jongga_signals_for_frontend=lambda signals: None,
+        apply_latest_prices_to_jongga_signals=lambda signals, prices: 0,
+        load_latest_price_map=lambda: {}, logger=logging.getLogger(__name__), now=datetime(2026, 11, 30, 18),
+    )
+    assert result["signals"][0]["stock_code"] == "reanalyzed"
+
+
+def test_latest_grade_recalculation_does_not_overwrite_saved_report(tmp_path):
+    saved = {"date": "2026-11-30", "signals": [{"stock_code": "005930", "grade": "B"}]}
+    latest = tmp_path / "jongga_v2_latest.json"
+    latest.write_text(json.dumps(saved), encoding="utf-8")
+
+    def recalculate(data):
+        data["signals"][0]["grade"] = "A"
+        return True
+
+    result = build_jongga_latest_payload(
+        data_dir=str(tmp_path), load_json_file=lambda name: json.loads((tmp_path / name).read_text()),
+        get_data_path=lambda name: str(tmp_path / name), recalculate_jongga_grades=recalculate,
+        sort_jongga_signals=lambda signals: None, normalize_jongga_signals_for_frontend=lambda signals: None,
+        apply_latest_prices_to_jongga_signals=lambda signals, prices: 0,
+        load_latest_price_map=lambda: {}, logger=logging.getLogger(__name__), now=datetime(2026, 11, 30, 18),
+    )
+    assert result["signals"][0]["grade"] == "A"
+    assert json.loads(latest.read_text()) == saved
 
 
 def _reset_csv_cache_state() -> None:

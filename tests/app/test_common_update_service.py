@@ -256,7 +256,7 @@ def test_stop_update_records_request_in_shared_status_not_local_flag(tmp_path):
     # [INFRA-097] 중단 요청은 모든 워커가 읽는 상태 파일에 남고, 요청을 받은 워커의 플래그는 켜지 않는다
     import threading
 
-    from services.common_update_status_service import load_update_status, start_update, stop_update
+    from services.common_update_status_service import finish_update, load_update_status, start_update, stop_update
 
     status_file = str(tmp_path / "update_status.json")
     lock = threading.Lock()
@@ -269,6 +269,7 @@ def test_stop_update_records_request_in_shared_status_not_local_flag(tmp_path):
     assert load_update_status(update_status_file=status_file, logger=_noop_logger())["stopRequested"] is True
     assert shared_state.STOP_REQUESTED is False
 
+    finish_update(start_time=shared_state.LOCAL_RUN_START_TIME, **kwargs)
     shared_state.LOCAL_PIPELINE_ACTIVE = False  # 앞 실행의 파이프라인이 끝났다
     start_update(items_list=["Daily Prices"], shared_state=shared_state, **kwargs)
     restarted = load_update_status(update_status_file=status_file, logger=_noop_logger())

@@ -20,7 +20,7 @@ from app.routes.route_guards import require_admin
 from services.common_update_status_service import _status_file_lock
 from services.kr_market_jongga_runtime_service import read_v2_status_uncached, write_v2_status
 from services.kr_market_data_cache_service import load_json_payload_from_path
-from services.scheduler_runtime_status_service import get_scheduler_runtime_status
+from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
 
 
 def _build_v2_status_io(
@@ -85,14 +85,17 @@ def _register_jongga_run_status_routes(
         """종가베팅 v2 스크리너 실행 (비동기 - 백그라운드 스레드)"""
         req_data = request.get_json(silent=True) or {}
         v2_status_file = os.path.join(data_dir, "v2_screener_status.json")
-        status_code, payload = launch_jongga_v2_screener(
-            req_data=req_data,
-            load_v2_status=lambda: read_v2_status_uncached(v2_status_file),
-            save_v2_status=save_v2_status,
-            run_jongga_background=run_jongga_background,
-            logger=logger,
-            status_lock=lambda: _status_file_lock(v2_status_file, logger),
-        )
+        with closing_entry_lock(data_dir):
+            if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                return jsonify({"status": "error", "message": "Already running"}), 409
+            status_code, payload = launch_jongga_v2_screener(
+                req_data=req_data,
+                load_v2_status=lambda: read_v2_status_uncached(v2_status_file),
+                save_v2_status=save_v2_status,
+                run_jongga_background=run_jongga_background,
+                logger=logger,
+                status_lock=lambda: _status_file_lock(v2_status_file, logger),
+            )
         return jsonify(payload), int(status_code)
 
     @kr_bp.route("/jongga-v2/status", methods=["GET"])

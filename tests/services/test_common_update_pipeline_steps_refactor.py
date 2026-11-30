@@ -274,7 +274,8 @@ def test_run_vcp_signals_step_returns_dataframe_and_marks_done(monkeypatch):
 
     class _InitData:
         @staticmethod
-        def create_signals_log(_target_date):
+        def create_signals_log(_target_date, *, input_quality):
+            assert input_quality == {"trade_date": "2026-02-21"}
             return expected
 
     class _DummyTracker:
@@ -288,6 +289,7 @@ def test_run_vcp_signals_step_returns_dataframe_and_marks_done(monkeypatch):
     result = run_vcp_signals_step(
         init_data=_InitData(),
         target_date="2026-02-21",
+        input_quality={"trade_date": "2026-02-21"},
         update_item_status=lambda name, status: statuses.append((name, status)),
         shared_state=types.SimpleNamespace(STOP_REQUESTED=False),
         logger=_logger(),

@@ -14,6 +14,126 @@ from types import SimpleNamespace
 import schedule
 
 import services.scheduler as scheduler_module
+import pytest
+
+
+@pytest.mark.parametrize("prior_status", ["running", "success", "failed", "interrupted"])
+def test_missed_closing_requires_a_prior_arm_and_no_attempt(monkeypatch, tmp_path, prior_status):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(scheduler_module, "_manual_work_running", lambda: False)
+    calls = []
+    monkeypatch.setattr(scheduler_module, "run_daily_closing_analysis", lambda **_: calls.append("run"))
+    now = datetime(2026, 12, 1, 18, tzinfo=ZoneInfo("Asia/Seoul"))
+    scheduler_module._catch_up_closing("17:00", now=now)
+    assert calls == []
+    set_scheduler_runtime_status(data_dir="data", catchup_armed_date="2026-12-01")
+    scheduler_module._catch_up_closing("17:00", now=now)
+    assert calls == ["run"]
+    set_scheduler_runtime_status(data_dir="data", closing_run={"trade_date": "2026-12-01", "status": prior_status})
+    scheduler_module._catch_up_closing("17:00", now=now)
+    assert calls == ["run"]
+
+
+def test_missed_closing_does_not_run_during_manual_work(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    set_scheduler_runtime_status(data_dir="data", catchup_armed_date="2026-12-01")
+    monkeypatch.setattr(scheduler_module, "_manual_work_running", lambda: True)
+    calls = []
+    monkeypatch.setattr(scheduler_module, "run_daily_closing_analysis", lambda **_: calls.append("run"))
+    scheduler_module._catch_up_closing("17:00", now=datetime(2026, 12, 1, 18, tzinfo=ZoneInfo("Asia/Seoul")))
+    assert not calls
+
+
+def test_manual_block_is_rechecked_after_interval_and_runs_once(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'data').mkdir()
+    day = '2026-12-01'
+    set_scheduler_runtime_status(catchup_armed_date=day, closing_blocked={'trade_date': day, 'reason': 'manual_running'})
+    busy = [True]
+    calls = []
+    monkeypatch.setattr(scheduler_module, '_manual_work_running', lambda: busy[0])
+    def run(**kwargs):
+        calls.append(kwargs)
+        set_scheduler_runtime_status(closing_run={'trade_date': day, 'status': 'running'})
+    monkeypatch.setattr(scheduler_module, 'run_daily_closing_analysis', run)
+    now = datetime(2026, 12, 1, 18, tzinfo=ZoneInfo('Asia/Seoul'))
+    next_check = scheduler_module._retry_manual_block(now, 0, 100)
+    assert calls == []
+    busy[0] = False
+    assert scheduler_module._retry_manual_block(now, next_check, 159) == next_check
+    assert calls == []
+    next_check = scheduler_module._retry_manual_block(now, next_check, 160)
+    assert calls == [{'catchup': True, 'expected_trade_date': day}]
+    scheduler_module._retry_manual_block(now, next_check, 220)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('armed, blocked_day, has_result', [
+    (False, '2026-12-01', False),
+    (True, '2026-11-30', False),
+    (True, '2026-12-01', True),
+])
+def test_manual_retry_respects_arm_date_and_existing_result(monkeypatch, tmp_path, armed, blocked_day, has_result):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'data').mkdir()
+    set_scheduler_runtime_status(catchup_armed_date='2026-12-01' if armed else '2026-11-30',
+                                 closing_blocked={'trade_date': blocked_day, 'reason': 'manual_running'})
+    monkeypatch.setattr(scheduler_module, '_manual_work_running', lambda: False)
+    monkeypatch.setattr(scheduler_module, '_today_result_exists', lambda _: has_result)
+    calls = []
+    monkeypatch.setattr(scheduler_module, 'run_daily_closing_analysis', lambda **kwargs: calls.append(kwargs))
+    scheduler_module._retry_manual_block(datetime(2026, 12, 1, 18, tzinfo=ZoneInfo('Asia/Seoul')), 0, 100)
+    assert calls == []
+
+
+@pytest.mark.parametrize("name,flag", [
+    ("update_status.json", "isRunning"),
+    ("vcp_status.json", "running"),
+    ("v2_screener_status.json", "isRunning"),
+])
+def test_manual_running_files_block_catchup(monkeypatch, tmp_path, name, flag):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / name).write_text(json.dumps({flag: True}), encoding="utf-8")
+    assert scheduler_module._manual_work_running()
+
+
+def test_existing_today_result_blocks_catchup(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "vcp_signals_latest.json").write_text('{"date":"2026-12-01"}', encoding="utf-8")
+    assert scheduler_module._today_result_exists("2026-12-01")
+
+
+@pytest.mark.parametrize("name,content", [
+    ("jongga_v2_results_20261201.json", "{}"),
+    ("signals_log.csv", "signal_date,ticker\n2026-12-01,005930\n"),
+])
+def test_historical_daily_or_vcp_csv_result_blocks_catchup(monkeypatch, tmp_path, name, content):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / name).write_text(content, encoding="utf-8")
+    assert scheduler_module._today_result_exists("2026-12-01")
 
 
 def test_acquire_scheduler_lock_is_idempotent_without_reopening():

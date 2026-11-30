@@ -22,6 +22,60 @@ def _logger():
     return types.SimpleNamespace(error=lambda *_a, **_k: None, info=lambda *_a, **_k: None)
 
 
+def test_start_update_refuses_when_claim_save_fails_and_allows_retry(tmp_path, monkeypatch):
+    logger = types.SimpleNamespace(error=lambda *_a, **_k: None, warning=lambda *_a, **_k: None)
+    shared = types.SimpleNamespace(STOP_REQUESTED=True, LOCAL_PIPELINE_ACTIVE=False)
+    path = tmp_path / 'update_status.json'
+    path.write_text(json.dumps({'isRunning': False}), encoding='utf-8')
+    original_replace = status_service.os.replace
+
+    def fail_replace(source, target):
+        if str(target) == str(path):
+            raise OSError('disk error')
+        return original_replace(source, target)
+
+    monkeypatch.setattr(status_service.os, 'replace', fail_replace)
+    kwargs = dict(items_list=['Daily Prices'], update_lock=threading.Lock(), update_status_file=str(path),
+                  shared_state=shared, logger=logger)
+    assert status_service.start_update(**kwargs) is False
+    assert json.loads(path.read_text(encoding='utf-8')) == {'isRunning': False}
+    assert shared.LOCAL_PIPELINE_ACTIVE is False
+    assert shared.STOP_REQUESTED is True
+
+    monkeypatch.setattr(status_service.os, 'replace', original_replace)
+    assert status_service.start_update(**kwargs) is True
+    assert json.loads(path.read_text(encoding='utf-8'))['isRunning'] is True
+    assert shared.LOCAL_PIPELINE_ACTIVE is True
+
+
+def test_cancelled_update_blocks_other_worker_until_owner_finishes(tmp_path):
+    from services.scheduler_runtime_status_service import manual_work_running
+
+    logger = types.SimpleNamespace(error=lambda *_a, **_k: None, warning=lambda *_a, **_k: None,
+                                   info=lambda *_a, **_k: None)
+    path = tmp_path / 'update_status.json'
+    kwargs = dict(update_lock=threading.Lock(), update_status_file=str(path), logger=logger)
+    original_worker = types.SimpleNamespace(LOCAL_PIPELINE_ACTIVE=False)
+    other_worker = types.SimpleNamespace(LOCAL_PIPELINE_ACTIVE=False)
+    assert status_service.start_update(items_list=['Daily Prices'], shared_state=original_worker, **kwargs)
+    start_time = original_worker.LOCAL_RUN_START_TIME
+    status_service.stop_update(**kwargs)
+    assert manual_work_running(str(tmp_path))
+    assert not status_service.start_update(items_list=['VCP Signals'], shared_state=other_worker, **kwargs)
+    status_service.finish_update(**kwargs)
+    assert manual_work_running(str(tmp_path))
+    status_service.finish_update(start_time=start_time, **kwargs)
+    assert not manual_work_running(str(tmp_path))
+    assert status_service.start_update(items_list=['VCP Signals'], shared_state=other_worker, **kwargs)
+
+
+def test_restarting_clears_orphaned_cancellation(tmp_path):
+    path = tmp_path / 'update_status.json'
+    path.write_text(json.dumps({'isRunning': False, 'stopRequested': True, 'ownerPid': -1}), encoding='utf-8')
+    assert status_service.reset_orphaned_update_status(update_status_file=str(path), logger=_logger())
+    assert json.loads(path.read_text(encoding='utf-8'))['stopRequested'] is False
+
+
 def test_load_update_status_reuses_signature_cache(monkeypatch, tmp_path: Path):
     status_service.clear_update_status_cache()
     status_path = tmp_path / "update_status.json"

@@ -13,6 +13,7 @@ import logging
 from typing import Any, Callable, Generator
 
 from services.kr_market_chatbot_quota_helpers import maybe_increment_chatbot_usage
+from chatbot.openai_chat import AISettingsSnapshot
 
 
 def stream_chatbot_response(
@@ -25,6 +26,7 @@ def stream_chatbot_response(
     logger: logging.Logger,
     increment_user_usage_fn: Callable[[str | None], int],
     log_activity_fn: Callable[[str, dict[str, Any], bool], None],
+    ai_settings: AISettingsSnapshot | None = None,
 ) -> Generator[str, None, None]:
     """챗봇 스트림 응답 생성기 (SSE)."""
 
@@ -50,6 +52,7 @@ def stream_chatbot_response(
         usage_key=usage_key,
         logger=logger,
         on_finalize=_finalize_chat_stream,
+        ai_settings=ai_settings,
     )
 
 
@@ -60,6 +63,7 @@ def stream_chatbot_response_chunks(
     usage_key: str | None,
     logger: logging.Logger,
     on_finalize: Callable[[str, dict[str, Any], bool], None] | None = None,
+    ai_settings: AISettingsSnapshot | None = None,
 ) -> Generator[str, None, None]:
     """챗봇 SSE chunk를 생성하고 종료 시 콜백을 호출한다."""
     full_response = ""
@@ -67,6 +71,7 @@ def stream_chatbot_response_chunks(
     stream_has_error = False
 
     try:
+        extra = {'ai_settings': ai_settings} if ai_settings is not None else {}
         for chunk in bot.chat_stream(
             payload["message"],
             session_id=payload["session_id"],
@@ -76,6 +81,7 @@ def stream_chatbot_response_chunks(
             persona=payload["persona"],
             api_key=user_api_key,
             owner_id=usage_key,
+            **extra,
         ):
             if "chunk" in chunk:
                 full_response += str(chunk["chunk"])

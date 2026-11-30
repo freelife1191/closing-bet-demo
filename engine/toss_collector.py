@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 from typing import Any
 
 import requests
 
+from engine.http_retry import retry_after_seconds
 from engine.toss_collector_parsers import (
     parse_financials,
     parse_investment_indicators,
@@ -53,20 +53,6 @@ class TossCollector:
     def cooling_down(self) -> bool:
         return time.monotonic() < self._retry_deadline
 
-    @staticmethod
-    def _retry_after_seconds(header: str | None, fallback: int) -> float:
-        if not header:
-            return fallback
-        try:
-            if header.isdecimal():
-                return int(header)
-            retry_at = parsedate_to_datetime(header)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
-        except (ValueError, TypeError, OverflowError):
-            return fallback
-
     def _format_code(self, code: str) -> str:
         """종목코드를 토스증권 형식으로 변환 (010120 -> A010120)"""
         if not code.startswith("A"):
@@ -97,7 +83,7 @@ class TossCollector:
                     return response.json()
 
                 if response.status_code == 429:
-                    wait = self._retry_after_seconds(response.headers.get("Retry-After"), attempt + 1)
+                    wait = retry_after_seconds(response.headers.get("Retry-After"), attempt + 1)
                     if wait > self.MAX_RETRY_WAIT_SECONDS or attempt == max_retries - 1:
                         self._retry_deadline = time.monotonic() + max(wait, self.MAX_RETRY_WAIT_SECONDS)
                         logger.warning("토스증권 요청 제한: %.1f초 후 재개", wait)

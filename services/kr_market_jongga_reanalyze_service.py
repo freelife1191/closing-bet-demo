@@ -11,14 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from services.kr_market_data_cache_service import (
-    atomic_write_text,
     load_json_payload_from_path,
 )
+from services.result_publication import commit_result_files, result_publication_lock
 
 
 def parse_jongga_reanalyze_request_options(req_data: dict[str, Any]) -> tuple[list[str], bool]:
@@ -44,10 +44,10 @@ def load_jongga_signals_for_reanalysis(
     base_dir = Path(data_dir)
     latest_file = base_dir / "jongga_v2_latest.json"
 
-    if not latest_file.exists():
-        raise FileNotFoundError("분석할 시그널이 없습니다. 먼저 엔진을 실행하세요.")
-
-    data = _load_json_dict(latest_file, logger=logger)
+    with result_publication_lock(str(base_dir)):
+        if not latest_file.exists():
+            raise FileNotFoundError("분석할 시그널이 없습니다. 먼저 엔진을 실행하세요.")
+        data = _load_json_dict(latest_file, logger=logger)
 
     all_signals = data.get("signals", [])
     if all_signals:
@@ -149,14 +149,29 @@ def run_jongga_news_reanalysis_batch(
 
 def persist_reanalyze_payload(latest_file: Path, data: dict[str, Any]) -> bool:
     """재분석 반영 결과를 파일로 저장한다."""
-    from services.common_env_service import _env_file_lock
-
-    with _env_file_lock(str(latest_file.parent / "jongga_v2_latest.json")):
+    with result_publication_lock(str(latest_file.parent)):
         saved = _load_json_dict(latest_file)
         if not saved or any(saved.get(key) != data.get(key) for key in ("date", "updated_at")):
             return False
         payload = {**data, "updated_at": datetime.now().isoformat()}
-        atomic_write_text(str(latest_file), json.dumps(payload, indent=2, ensure_ascii=False))
+        try:
+            target_date = date.fromisoformat(str(data.get("date", "")))
+        except ValueError:
+            return False
+        latest = latest_file.parent / "jongga_v2_latest.json"
+        daily = latest_file.parent / f"jongga_v2_results_{target_date:%Y%m%d}.json"
+        paths = {latest_file}
+        for path in (latest, daily):
+            if path == latest_file or not path.exists():
+                continue
+            other = _load_json_dict(path)
+            if other.get("date") != data.get("date"):
+                continue
+            if other.get("updated_at") != data.get("updated_at"):
+                return False
+            paths.add(path)
+        content = json.dumps(payload, indent=2, ensure_ascii=False)
+        commit_result_files(str(latest_file.parent), {path.name: content for path in paths})
         return True
 
 

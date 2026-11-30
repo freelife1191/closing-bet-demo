@@ -21,7 +21,7 @@ from app.routes.kr_market_signal_common import (
 from engine.config import config as signal_config
 from engine.pandas_utils_safe import safe_bool, safe_confidence, safe_optional_float
 from engine.screening_runtime import resolve_vcp_signals_to_show
-from engine.signal_tracker_ai_helpers import AI_PROMPT_NUMERIC_FIELDS
+from engine.signal_tracker_ai_helpers import AI_PROMPT_NUMERIC_FIELDS, resolve_ai_prompt_price
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 
 # AI 추천을 담는 세 필드. legacy 보강과 시그널 병합이 같은 목록을 봐야 한다. 두 번째
@@ -70,9 +70,13 @@ def _build_vcp_stock_payload(row: dict) -> dict:
         "name": row.get("name", ""),
     }
 
-    current_price = safe_optional_float(row.get("current_price"))
-    if current_price is None:
-        current_price = safe_optional_float(row.get("entry_price"))
+    signal_date = row.get("signal_date")
+    if signal_date is not None and pd.notna(signal_date):
+        payload["signal_date"] = str(signal_date)
+
+    current_price = resolve_ai_prompt_price(
+        signal_date, row.get("current_price"), row.get("entry_price"),
+    )
     if current_price is not None:
         payload["current_price"] = current_price
 

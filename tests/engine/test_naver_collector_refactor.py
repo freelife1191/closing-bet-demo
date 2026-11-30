@@ -8,7 +8,9 @@ import asyncio
 import os
 import sys
 import types
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -22,6 +24,7 @@ import engine.collectors.krx as krx_module
 from engine.collectors.naver import NaverFinanceCollector
 import engine.collectors.naver_pykrx_mixin as pykrx_mixin_module
 import engine.collectors.naver_request_mixin as request_mixin_module
+from engine import http_retry
 
 
 def test_request_retries_on_429_then_succeeds(monkeypatch):
@@ -42,6 +45,36 @@ def test_request_retries_on_429_then_succeeds(monkeypatch):
     assert response is not None
     assert response.ok is True
     assert calls["count"] == 2
+
+
+@pytest.mark.parametrize(("retry_after", "expected_sleeps", "expected_calls"), [
+    ("2", [2], 2),
+    ("Fri, 01 Jan 2027 00:00:02 GMT", [2], 2),
+    ("60", [], 1),
+])
+def test_naver_waits_for_retry_after_only_within_budget(monkeypatch, retry_after, expected_sleeps, expected_calls):
+    sleeps = []
+    get = Mock(side_effect=[
+        SimpleNamespace(status_code=429, headers={"Retry-After": retry_after}),
+        SimpleNamespace(status_code=200),
+    ])
+    monkeypatch.setattr(request_mixin_module.requests, "get", get)
+    monkeypatch.setattr(request_mixin_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(http_retry, "datetime", SimpleNamespace(now=lambda _: datetime(2027, 1, 1, tzinfo=timezone.utc)))
+
+    result = NaverFinanceCollector()._request("https://finance.naver.com/item/main.naver")
+
+    assert sleeps == expected_sleeps
+    assert get.call_count == expected_calls
+    assert (result is not None) == (expected_calls == 2)
+
+
+def test_naver_does_not_wait_after_final_attempt(monkeypatch):
+    monkeypatch.setattr(request_mixin_module.requests, "get", Mock(return_value=SimpleNamespace(status_code=503)))
+    sleep = Mock()
+    monkeypatch.setattr(request_mixin_module.time, "sleep", sleep)
+    assert NaverFinanceCollector()._request("https://finance.naver.com/item/main.naver", retries=1) is None
+    sleep.assert_not_called()
 
 
 def test_extractors_fill_expected_fields():

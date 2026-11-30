@@ -120,6 +120,52 @@ describe('[VCP-002] 현재가 갱신 대상과 폴링 정리', () => {
     expect(requestedTickers()).toHaveLength(1);
   });
 
+  it('현재가 요청이 진행 중이면 다음 분의 요청을 중복 전송하지 않는다', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    render(<VCPPage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(requestedTickers()).toHaveLength(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(requestedTickers()).toHaveLength(1);
+  });
+
+  it('숨겨진 탭에서는 현재가 요청을 보내지 않고 다시 보이면 갱신한다', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let visibility = 'hidden';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility as DocumentVisibilityState);
+    render(<VCPPage />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(requestedTickers()).toHaveLength(0);
+    visibility = 'visible';
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(requestedTickers()).toHaveLength(1);
+    vi.restoreAllMocks();
+  });
+
+  it('날짜를 바꾼 뒤 늦게 도착한 이전 현재가는 같은 종목에도 적용하지 않는다', async () => {
+    let resolveOldRequest: (value: { ok: boolean; json: () => Promise<Record<string, number>> }) => void = () => {};
+    const oldRequest = new Promise<{ ok: boolean; json: () => Promise<Record<string, number>> }>(resolve => {
+      resolveOldRequest = resolve;
+    });
+    fetchMock.mockImplementationOnce(() => oldRequest);
+    HISTORY[0].ticker = '000001';
+    try {
+      render(<VCPPage />);
+      await waitFor(() => expect(requestedTickers()).toHaveLength(1));
+      fireEvent.click(screen.getByRole('button', { name: '과거' }));
+      fireEvent.click(await screen.findByRole('button', { name: '2026-05-05' }));
+      await screen.findByText('과거종목');
+      await act(async () => {
+        resolveOldRequest({ ok: true, json: async () => ({ '000001': 999_999 }) });
+        await oldRequest;
+      });
+      expect(screen.queryByText(/999,999/)).not.toBeInTheDocument();
+    } finally {
+      HISTORY[0].ticker = '000002';
+    }
+  });
+
   it('언마운트하면 스크리너 상태 폴링이 멈춘다', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     getVCPStatus.mockResolvedValue({ running: true, message: '분석 중', progress: 10 } as any);

@@ -29,6 +29,33 @@ class _DummySignal:
         return dict(self._payload)
 
 
+def test_reanalysis_updates_both_same_day_projections(tmp_path):
+    from services.kr_market_jongga_reanalyze_service import persist_reanalyze_payload
+
+    latest = tmp_path / "jongga_v2_latest.json"
+    daily = tmp_path / "jongga_v2_results_20260222.json"
+    original = {"date": "2026-02-22", "updated_at": "before", "signals": [{"stock_code": "005930"}]}
+    latest.write_text(json.dumps(original), encoding="utf-8")
+    daily.write_text(json.dumps(original), encoding="utf-8")
+    changed = {**original, "signals": [{"stock_code": "005930", "ai_reason": "updated"}]}
+    assert persist_reanalyze_payload(latest, changed)
+    assert json.loads(latest.read_text()) == json.loads(daily.read_text())
+
+
+def test_reanalysis_preserves_newer_same_day_projection(tmp_path):
+    from services.kr_market_jongga_reanalyze_service import persist_reanalyze_payload
+
+    latest = tmp_path / "jongga_v2_latest.json"
+    daily = tmp_path / "jongga_v2_results_20260222.json"
+    original = {"date": "2026-02-22", "updated_at": "before", "signals": []}
+    newer = {"date": "2026-02-22", "updated_at": "after", "signals": [{"stock_code": "new"}]}
+    latest.write_text(json.dumps(original), encoding="utf-8")
+    daily.write_text(json.dumps(newer), encoding="utf-8")
+    assert not persist_reanalyze_payload(latest, original)
+    assert json.loads(daily.read_text()) == newer
+    assert json.loads(latest.read_text()) == original
+
+
 def _build_result() -> SimpleNamespace:
     return SimpleNamespace(
         date=date(2026, 2, 22),
@@ -53,36 +80,21 @@ def _build_result() -> SimpleNamespace:
     )
 
 
-def test_save_result_to_json_uses_atomic_writer(monkeypatch, tmp_path: Path):
-    writes: list[tuple[str, str]] = []
-
-    def _atomic_write(path: str, content: str):
-        writes.append((path, content))
-        Path(path).write_text(content, encoding="utf-8")
-
-    monkeypatch.setattr(storage, "atomic_write_text", _atomic_write)
-
+def test_save_result_to_json_publishes_identical_daily_and_latest(tmp_path: Path):
     storage.save_result_to_json(_build_result(), data_dir=str(tmp_path))
-
-    assert len(writes) == 2
-    written_paths = {Path(path).name for path, _ in writes}
-    assert "jongga_v2_latest.json" in written_paths
-    assert "jongga_v2_results_20260222.json" in written_paths
-
-    latest_content = next(content for path, content in writes if path.endswith("jongga_v2_latest.json"))
-    payload = json.loads(latest_content)
+    payload = json.loads((tmp_path / "jongga_v2_latest.json").read_text())
+    assert json.loads((tmp_path / "jongga_v2_results_20260222.json").read_text()) == payload
     assert payload["date"] == "2026-02-22"
     assert payload["signals"][0]["stock_code"] == "005930"
 
 
-def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypatch, tmp_path: Path):
+def test_update_single_signal_json_updates_daily_and_latest(monkeypatch, tmp_path: Path):
     latest_path = tmp_path / "jongga_v2_latest.json"
     daily_path = tmp_path / "jongga_v2_results_20260222.json"
     latest_path.write_text("{}", encoding="utf-8")
     daily_path.write_text("{}", encoding="utf-8")
 
     called = []
-    writes: list[tuple[str, str]] = []
 
     def _loader(path: str):
         called.append(path)
@@ -94,12 +106,7 @@ def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypa
             ]
         }
 
-    def _atomic_write(path: str, content: str):
-        writes.append((path, content))
-        Path(path).write_text(content, encoding="utf-8")
-
     monkeypatch.setattr(storage, "load_json_payload_from_path", _loader)
-    monkeypatch.setattr(storage, "atomic_write_text", _atomic_write)
 
     storage.update_single_signal_json(
         code="005930",
@@ -109,9 +116,8 @@ def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypa
     )
 
     assert called == [str(latest_path), str(daily_path)]
-    assert len(writes) == 2
-
-    latest_payload = json.loads(next(content for path, content in writes if path.endswith("jongga_v2_latest.json")))
+    latest_payload = json.loads(latest_path.read_text())
+    assert json.loads(daily_path.read_text())["signals"] == latest_payload["signals"]
     assert latest_payload["signals"][0]["stock_code"] == "000660"
     assert any(row["stock_code"] == "005930" and row["score"]["total"] == 99 for row in latest_payload["signals"])
 
@@ -119,10 +125,8 @@ def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypa
 def test_update_single_signal_json_skips_when_cached_payload_invalid(monkeypatch, tmp_path: Path):
     latest_path = tmp_path / "jongga_v2_latest.json"
     latest_path.write_text("{}", encoding="utf-8")
-    writes: list[tuple[str, str]] = []
 
     monkeypatch.setattr(storage, "load_json_payload_from_path", lambda _path: [])
-    monkeypatch.setattr(storage, "atomic_write_text", lambda path, content: writes.append((path, content)))
 
     storage.update_single_signal_json(
         code="005930",
@@ -131,4 +135,4 @@ def test_update_single_signal_json_skips_when_cached_payload_invalid(monkeypatch
         as_of_date=date(2026, 2, 22),
     )
 
-    assert writes == []
+    assert latest_path.read_text(encoding="utf-8") == "{}"

@@ -47,7 +47,31 @@ const expectOutsideHorizontalScroller = (text: HTMLElement) => {
 describe('[FE-015] VCP 표의 빈 상태와 로딩 문구', () => {
   it('시그널이 없을 때 빈 상태 문구가 가로 스크롤 영역 밖에 있다', async () => {
     render(<VCPPage />);
-    expectOutsideHorizontalScroller(await screen.findByText('No signals found.'));
+    expectOutsideHorizontalScroller(await screen.findByText('시그널 실행 결과를 확인할 수 없습니다.'));
+  });
+
+  it('기준일이 있는 정상 0건을 미확인 상태와 구분한다', async () => {
+    vi.mocked(krAPI.getSignals).mockResolvedValueOnce({ signals: [], signal_date: '2026-12-01' });
+    render(<VCPPage />);
+    expectOutsideHorizontalScroller(await screen.findByText('해당 기준일의 VCP 시그널이 없습니다.'));
+    expect(screen.getByText('시그널 기준일 2026-12-01')).toBeInTheDocument();
+  });
+
+  it('조회 실패를 0건으로 표시하지 않는다', async () => {
+    vi.mocked(krAPI.getSignals).mockRejectedValueOnce(new Error('network'));
+    render(<VCPPage />);
+    expectOutsideHorizontalScroller(await screen.findByText('시그널 조회에 실패했습니다.'));
+    expect(screen.getByText('TOP -')).toBeInTheDocument();
+  });
+
+  it('게시 충돌이 있으면 별도 조회로 AI 결과를 다시 가져오지 않는다', async () => {
+    vi.mocked(krAPI.getAIAnalysis).mockClear();
+    vi.mocked(krAPI.getSignals).mockResolvedValueOnce({
+      signals: [], publication_conflict: true, stale_warning: '게시 결과 불일치',
+    });
+    render(<VCPPage />);
+    expect(await screen.findByText('게시 결과 불일치')).toBeInTheDocument();
+    expect(krAPI.getAIAnalysis).not.toHaveBeenCalled();
   });
 
   it('불러오는 동안에도 같은 자리에 있다', async () => {

@@ -425,3 +425,20 @@ def test_perplexity_key_is_no_longer_editable(tmp_path: Path):
     result = update_env_file(str(env_path), {"PERPLEXITY_API_KEY": "x"}, {})
     assert result["rejected"] == {"PERPLEXITY_API_KEY": "unsupported_key"}
     assert "pplx-secret-value" in env_path.read_text(encoding="utf-8")
+
+
+def test_admin_ai_settings_validate_and_persist_role_profiles(tmp_path: Path) -> None:
+
+    path = str(tmp_path / ".env")
+    result = update_env_file(path, {
+        "CHATBOT_AI_PROVIDER": "openai",
+        "VCP_CONSULT_OPENAI_MODEL": "gpt-6.2-sol",
+        "VCP_CONSULT_OPENAI_REASONING_EFFORT": "medium",
+        "OPENAI_REASONING_EFFORT": "minimal",
+    }, {})
+    assert result["rejected"] == {"OPENAI_REASONING_EFFORT": "invalid_value"}
+    assert read_masked_env_vars(path) == {
+        "CHATBOT_AI_PROVIDER": "openai",
+        "VCP_CONSULT_OPENAI_MODEL": "gpt-6.2-sol",
+        "VCP_CONSULT_OPENAI_REASONING_EFFORT": "medium",
+    }

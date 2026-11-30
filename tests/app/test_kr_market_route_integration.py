@@ -201,6 +201,7 @@ def test_reanalyze_vcp_failed_ai_filters_failed_rows_and_updates_csv(monkeypatch
 
     monkeypatch.setattr(kr_market, "load_csv_file", lambda _: signals_df.copy())
     monkeypatch.setattr(kr_market, "get_data_path", lambda filename: str(tmp_path / filename))
+    monkeypatch.setattr(kr_market, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(kr_market, "_update_vcp_ai_cache_files", lambda *_: 1)
     # VCP_STATUS 는 모듈 위치 기준 절대 경로라 cwd 격리로 막히지 않는다([INFRA-083]). 새 파일은
     # 기본값(running=False)으로 읽힌다. setitem 은 쓰지 않는다: monkeypatch 가 setattr 을 먼저
@@ -423,6 +424,61 @@ def test_chatbot_free_tier_success_stream_increments_quota(monkeypatch, tmp_path
 
     assert kr_market.get_user_usage("anon_session-abc") == 1
     assert bot.calls[0]["owner_id"] == "anon_session-abc"
+
+
+def test_openai_json_without_session_cannot_call_paid_model(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
+        'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'fake-key',
+    })
+
+    class Bot(_DummyChatbot):
+        def chat(self, message, **kwargs):
+            self.calls.append(message)
+            return 'unexpected paid response'
+
+    bot = Bot([])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client().post('/api/kr/chatbot', json={'message': '테스트'})
+    assert response.status_code == 400
+    assert response.get_json()['code'] == 'SESSION_REQUIRED'
+    assert bot.calls == []
+
+
+def test_openai_anonymous_session_stream_still_counts_usage(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
+        'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'fake-key',
+    })
+    bot = _DummyChatbot([{'chunk': '답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client().post(
+        '/api/kr/chatbot', json={'message': '테스트'},
+        headers={'X-Session-Id': 'anon_session-openai'},
+    )
+    assert response.status_code == 200
+    response.get_data(as_text=True)
+    assert kr_market.get_user_usage('anon_session-openai') == 1
+    assert bot.calls[0]['owner_id'] == 'anon_session-openai'
+
+
+def test_gemini_legacy_json_without_session_remains_compatible(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
+        'CHATBOT_AI_PROVIDER': 'gemini',
+    })
+
+    class Bot(_DummyChatbot):
+        def chat(self, message, **kwargs):
+            self.calls.append(message)
+            return '기존 응답'
+
+    bot = Bot([])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client().post('/api/kr/chatbot', json={'message': '테스트'})
+    assert response.status_code == 200
+    assert response.get_json()['response'] == '기존 응답'
+    assert bot.calls == ['테스트']
 
 
 def test_chatbot_warning_response_skips_quota_increment(monkeypatch, tmp_path: Path):

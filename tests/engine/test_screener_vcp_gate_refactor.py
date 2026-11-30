@@ -55,6 +55,13 @@ def test_run_screening_requires_vcp_pattern(monkeypatch):
     result = screener.run_screening(max_stocks=10)
 
     assert result["ticker"].tolist() == ["000002"]
+    assert screener.screening_stats == {
+        "eligible_count": 2,
+        "candidate_count": 2,
+        "analyzed_count": 2,
+        "skipped_count": 0,
+        "max_stocks": 10,
+    }
 
 
 def test_run_screening_counts_failed_stocks_against_max_stocks(monkeypatch):

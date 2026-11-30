@@ -8,21 +8,96 @@ Scheduler Runtime Status Service
 
 from __future__ import annotations
 
+import csv
+import fcntl
 import json
+import logging
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from services.common_update_status_service import owned_by_live_sibling
 from services.kr_market_data_cache_service import (
     atomic_write_text,
     load_json_payload_from_path,
 )
+from services.result_publication import result_publication_lock
 
 _SCHEDULER_RUNTIME_STATUS_FILENAME = "scheduler_runtime_status.json"
 _SCHEDULER_RUNTIME_STATUS_LOCK = threading.Lock()
 _RUNNING_KEYS = ("is_data_scheduling_running", "is_jongga_scheduling_running", "is_vcp_scheduling_running")
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def closing_entry_lock(data_dir: str = "data"):
+    """정기·수동 작업의 실행권 확인과 기록을 직렬화한다."""
+    with open(os.path.join(data_dir, "closing_entry.lock"), "a", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def manual_work_running(data_dir: str = "data") -> bool:
+    for name, flag in (("update_status.json", "isRunning"), ("vcp_status.json", "running"),
+                       ("v2_screener_status.json", "isRunning")):
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as handle:
+                status = json.load(handle)
+            if not isinstance(status, dict) or status.get(flag) or (
+                name == "update_status.json" and status.get("stopRequested")
+            ):
+                return True
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def today_result_exists(today: str, data_dir: str = "data") -> bool:
+    try:
+        with result_publication_lock(data_dir):
+            return _today_result_exists(today, data_dir)
+    except (OSError, ValueError):
+        # 이미 커밋됐는지 확인할 수 없으면 보충 분석과 알림을 다시 시작하지 않는다.
+        logger.exception("저장된 결과를 확인할 수 없어 보충 실행을 보류합니다.")
+        return True
+
+
+def _today_result_exists(today: str, data_dir: str) -> bool:
+    daily_name = f"jongga_v2_results_{today.replace('-', '')}.json"
+    if os.path.exists(os.path.join(data_dir, daily_name)):
+        return True
+    for name in ("vcp_signals_latest.json", "jongga_v2_latest.json"):
+        try:
+            with open(os.path.join(data_dir, name), encoding="utf-8") as handle:
+                result = json.load(handle)
+            if not isinstance(result, dict):
+                return True
+            if any(str(result.get(key, ""))[:10] == today for key in ("date", "dataset_date", "trade_date")):
+                return True
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True
+    try:
+        with open(os.path.join(data_dir, "signals_log.csv"), encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if not reader.fieldnames or "signal_date" not in reader.fieldnames:
+                return True
+            if any(str(row.get("signal_date", ""))[:10] == today for row in reader):
+                return True
+    except FileNotFoundError:
+        pass
+    except (OSError, csv.Error, UnicodeError):
+        return True
+    return False
 
 
 def _build_default_status() -> dict[str, Any]:
@@ -46,6 +121,12 @@ def _normalize_scheduler_runtime_status(raw_status: Any) -> dict[str, Any]:
         base["is_jongga_scheduling_running"] = bool(raw_status.get("is_jongga_scheduling_running", False))
         base["is_vcp_scheduling_running"] = bool(raw_status.get("is_vcp_scheduling_running", False))
         base["updated_at"] = raw_status.get("updated_at")
+        if isinstance(raw_status.get("closing_run"), dict):
+            base["closing_run"] = dict(raw_status["closing_run"])
+        if isinstance(raw_status.get("catchup_armed_date"), str):
+            base["catchup_armed_date"] = raw_status["catchup_armed_date"]
+        if isinstance(raw_status.get("closing_blocked"), dict):
+            base["closing_blocked"] = dict(raw_status["closing_blocked"])
     return base
 
 
@@ -62,6 +143,9 @@ def set_scheduler_runtime_status(
     data_scheduling_running: bool | None = None,
     jongga_scheduling_running: bool | None = None,
     vcp_scheduling_running: bool | None = None,
+    closing_run: dict[str, Any] | None = None,
+    catchup_armed_date: str | None = None,
+    closing_blocked: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """스케줄러 런타임 상태를 부분 업데이트한다."""
     with _SCHEDULER_RUNTIME_STATUS_LOCK:
@@ -73,6 +157,12 @@ def set_scheduler_runtime_status(
             current["is_jongga_scheduling_running"] = bool(jongga_scheduling_running)
         if vcp_scheduling_running is not None:
             current["is_vcp_scheduling_running"] = bool(vcp_scheduling_running)
+        if closing_run is not None:
+            current["closing_run"] = dict(closing_run)
+        if catchup_armed_date is not None:
+            current["catchup_armed_date"] = catchup_armed_date
+        if closing_blocked is not None:
+            current["closing_blocked"] = dict(closing_blocked)
 
         current["updated_at"] = datetime.now().isoformat()
         # [INFRA-114] 기동 초기화가 소유 워커 생존을 판정하도록 남긴다. 조회는 정규화로 이 키를 버린다
@@ -97,6 +187,15 @@ def reset_scheduler_runtime_status(*, data_dir: str = "data") -> dict[str, Any]:
         if owned_by_live_sibling(raw) and any(raw.get(k) for k in _RUNNING_KEYS):
             return _normalize_scheduler_runtime_status(raw)
         status = _build_default_status()
+        if isinstance(raw, dict) and isinstance(raw.get("catchup_armed_date"), str):
+            status["catchup_armed_date"] = raw["catchup_armed_date"]
+        if isinstance(raw, dict) and isinstance(raw.get("closing_blocked"), dict):
+            status["closing_blocked"] = dict(raw["closing_blocked"])
+        if isinstance(raw, dict) and isinstance(raw.get("closing_run"), dict):
+            status["closing_run"] = dict(raw["closing_run"])
+            if status["closing_run"].get("status") == "running":
+                status["closing_run"]["status"] = "interrupted"
+                status["closing_run"]["finished_at"] = datetime.now(ZoneInfo("Asia/Seoul")).isoformat()
         status["updated_at"] = datetime.now().isoformat()
         atomic_write_text(
             status_file,

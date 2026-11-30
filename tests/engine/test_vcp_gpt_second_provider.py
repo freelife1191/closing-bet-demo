@@ -7,6 +7,7 @@ VCP GPT second provider 경로 테스트.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -126,11 +127,12 @@ def _sample_stock() -> dict:
     }
 
 
-def _build_analyzer(monkeypatch, outcomes: list[object], *, zai_client=None, providers="gemini,gpt,z.ai"):
+def _build_analyzer(monkeypatch, outcomes: list[object], *, zai_client=None, providers="gemini,gpt,z.ai", model="gpt-5-nano"):
     monkeypatch.setenv("VCP_AI_PROVIDERS", providers)
     monkeypatch.setenv("VCP_SECOND_PROVIDER", "gpt")
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
-    monkeypatch.setenv("VCP_GPT_MODEL", "gpt-5-nano")
+    monkeypatch.setenv("VCP_GPT_MODEL", model)
+    monkeypatch.setattr(analyzer_module, "read_ai_settings", lambda: dict(os.environ))
     monkeypatch.setenv("VCP_GPT_FALLBACK_MODEL", "gpt-5-mini")
     monkeypatch.setenv("VCP_GPT_MAX_ATTEMPTS", "3")
     monkeypatch.setenv("VCP_GPT_API_TIMEOUT", "30")
@@ -242,8 +244,8 @@ def test_second_provider_gpt_skips_call_when_model_env_is_blank(monkeypatch):
     analyzer, client = _build_analyzer(
         monkeypatch,
         ['{"action":"BUY","confidence":81,"reason":"테스트"}'],
+        model="",
     )
-    monkeypatch.setenv("VCP_GPT_MODEL", "")
 
     result = asyncio.run(analyzer.analyze_stock("테스트종목", _sample_stock()))
 

@@ -93,6 +93,14 @@ describe('개인정보처리방침', () => {
     expect(text).toContain('이용자가 저장한 메모리와 관심 종목 목록');
   });
 
+  it('OpenAI 상담의 대화와 첨부 파일 전송을 알린다', () => {
+    const { container } = render(<PrivacyPage />);
+    const row = Array.from(container.querySelectorAll('tr')).find(item => item.textContent?.includes('OpenAI, L.L.C.'));
+    expect(row?.textContent).toContain('해당 대화방의 이전 대화와 이번 질문');
+    expect(row?.textContent).toContain('첨부한 파일');
+    expect(row?.textContent).not.toContain('대화 내용도 전송하지 않습니다');
+  });
+
   it('서버 데이터를 지우지 않는 「계정 삭제」 버튼의 실제 동작을 밝힌다', () => {
     // SettingsModal.tsx 의 버튼은 localStorage·sessionStorage 만 비우고 로그아웃한다.
     // 화면과 방침이 어긋난 채 공개되지 않도록 고정한다.

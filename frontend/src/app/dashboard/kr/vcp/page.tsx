@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSession } from 'next-auth/react';
-import { AIRecommendation, isAuthenticationError, krAPI, KRChartData, KRSignal, KRAIAnalysis, KRMarketGate, paperTradingAPI } from '@/lib/api';
+import { AIRecommendation, isAuthenticationError, krAPI, KRChartData, KRSignal, KRSignalsResponse, KRAIAnalysis, KRMarketGate, paperTradingAPI } from '@/lib/api';
 import { useAccountActionGuard } from '@/lib/accountActionGuard';
 import StockChart from './StockChart';
 import { findChartDateGaps } from './chartUtils';
@@ -252,6 +252,9 @@ export default function VCPSignalsPage() {
   const isPaperTradingAuthenticated = Boolean(paperTradingAccountKey);
   const capturePaperTradingAction = useAccountActionGuard(paperTradingAccountKey);
   const [signals, setSignals] = useState<KRSignal[]>([]);
+  const [signalsResult, setSignalsResult] = useState<KRSignalsResponse | null>(null);
+  const [signalsError, setSignalsError] = useState(false);
+  const signalsRequestId = useRef(0);
   const [staleWarning, setStaleWarning] = useState<string | null>(null);
   const [aiData, setAiData] = useState<KRAIAnalysis | null>(null);
   const [loading, setLoading] = useState(true);
@@ -725,14 +728,26 @@ export default function VCPSignalsPage() {
   useEffect(() => {
     if (loading || !priceTickerKey) return;
 
+    let active = true;
+    let requestPending = false;
+    let controller: AbortController | null = null;
+
     const updatePrices = async () => {
+      if (!active || requestPending || document.visibilityState !== 'visible') return;
+      requestPending = true;
+      const requestController = new AbortController();
+      controller = requestController;
+      const timeout = setTimeout(() => requestController.abort(), 15000);
       try {
         const res = await fetch('/api/kr/realtime-prices', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tickers: priceTickerKey.split(',') })
+          body: JSON.stringify({ tickers: priceTickerKey.split(',') }),
+          signal: requestController.signal,
         });
+        if (!res.ok) throw new Error(`현재가 조회 실패 (${res.status})`);
         const prices = await res.json();
+        if (!active) return;
 
         if (Object.keys(prices).length > 0) {
           setSignals(prev => prev.map(s => {
@@ -750,7 +765,11 @@ export default function VCPSignalsPage() {
           setLastUpdated(new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }));
         }
       } catch (e) {
-        console.error('Price update failed:', e);
+        if (active) console.error('Price update failed:', e);
+      } finally {
+        clearTimeout(timeout);
+        if (controller === requestController) controller = null;
+        requestPending = false;
       }
     };
 
@@ -759,7 +778,16 @@ export default function VCPSignalsPage() {
 
     // 이후 1분 간격으로 업데이트
     const interval = setInterval(updatePrices, 60000);
-    return () => clearInterval(interval);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void updatePrices();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      active = false;
+      controller?.abort();
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [priceTickerKey, loading]);
 
   const loadHistoryDates = async () => {
@@ -772,11 +800,17 @@ export default function VCPSignalsPage() {
   };
 
   const loadSignals = async (date?: string) => {
+    const requestId = ++signalsRequestId.current;
     setLoading(true);
+    setAiData(null);
 
     // 1. Signals 데이터 로드 (Critical Path)
     try {
       const signalsRes = await krAPI.getSignals(date || undefined);
+      if (requestId !== signalsRequestId.current) return;
+      if (signalsRes.error) throw new Error(signalsRes.error);
+      setSignalsResult(signalsRes);
+      setSignalsError(false);
       const loadedSignals = signalsRes.signals || [];
       setSignals(loadedSignals);
       setStaleWarning(signalsRes.stale_warning || null);
@@ -786,27 +820,34 @@ export default function VCPSignalsPage() {
       if (date) {
         setSignalDate(new Date(date).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' }));
       } else {
-        const genAt = signalsRes.generated_at;
+        const genAt = signalsRes.signal_date || loadedSignals[0]?.signal_date;
         if (genAt) {
           const d = new Date(genAt);
           setSignalDate(d.toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' }));
+        } else {
+          setSignalDate('');
         }
       }
 
       setLastUpdated(new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }));
+      if (signalsRes.publication_conflict) return;
     } catch (error) {
+      if (requestId !== signalsRequestId.current) return;
       console.error('Failed to load signals:', error);
       setSignals([]);
+      setSignalsResult(null);
+      setSignalsError(true);
       setStaleWarning(null);
+      return;
     } finally {
       // Signals 로드 완료 즉시 로딩 해제 (AI 데이터 기다리지 않음)
-      setLoading(false);
+      if (requestId === signalsRequestId.current) setLoading(false);
     }
 
     // 2. AI 데이터 로드 (Background / Non-blocking)
     try {
       const aiRes = await krAPI.getAIAnalysis(date);
-      setAiData(aiRes);
+      if (requestId === signalsRequestId.current) setAiData(aiRes);
     } catch (aiError) {
       console.error('Failed to load AI data:', aiError);
     }
@@ -1078,7 +1119,7 @@ export default function VCPSignalsPage() {
     if (isBulkBuyingVCP) return 'VCP 일괄 매수를 진행 중입니다.';
     if (loading) return 'VCP 시그널 데이터를 불러오는 중입니다.';
     if (buyDisabledReason) return buyDisabledReason;
-    if (!signals.length) return '오늘 VCP 시그널 매수 대상 종목이 없습니다.';
+    if (!signals.length) return '표시된 VCP 시그널에 매수 대상 종목이 없습니다.';
     return '';
   })();
 
@@ -1547,6 +1588,25 @@ export default function VCPSignalsPage() {
           <p className="text-sm text-amber-200">{staleWarning}</p>
         </div>
       )}
+      {signalsResult?.signal_date && (
+        <p className="text-sm text-gray-400">시그널 기준일 {signalsResult.signal_date}</p>
+      )}
+      {!!signalsResult?.input_quality?.supply_sources?.length && (
+        <p className="text-sm text-gray-400">
+          수급 출처 {signalsResult.input_quality.supply_sources.join(', ')}
+          {signalsResult.input_quality.approximate === true ? ' · 근사치 포함' : signalsResult.input_quality.approximate == null ? ' · 근사 여부 확인 불가' : ''}
+        </p>
+      )}
+      {signalsResult?.screening_stats && (
+        <p className="text-sm text-gray-400">
+          품질 통과 {signalsResult.screening_stats.eligible_count}종목 · 선정 후보 {signalsResult.screening_stats.candidate_count}종목 · 분석 완료 {signalsResult.screening_stats.analyzed_count}종목 · 후보 중 미분석 {signalsResult.screening_stats.skipped_count}종목
+        </p>
+      )}
+      {signalsResult?.ai_summary && (
+        <p className="text-sm text-gray-400">
+          생성 당시 AI 추천 확보 {signalsResult.ai_summary.signals_with_recommendation}/{signalsResult.ai_summary.target_count}종목
+        </p>
+      )}
 
       {/* 실시간 VCP 시그널 테이블 */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1556,7 +1616,7 @@ export default function VCPSignalsPage() {
             실시간 VCP 시그널
           </h3>
           <span className="px-2 py-0.5 bg-blue-500/20 text-blue-400 text-xs font-bold rounded-full whitespace-nowrap">
-            TOP {signals.length}
+            TOP {signalsError || (!signalsResult?.signal_date && signalsResult?.source === 'no_data') ? '-' : signals.length}
           </span>
           {/* 스캔 수 표시 */}
           <span className="text-xs text-gray-500 ml-2 whitespace-nowrap">
@@ -1805,13 +1865,13 @@ export default function VCPSignalsPage() {
         )}
         {!loading && signals.length === 0 && (
           <div className="p-8 text-center text-gray-500">
-            <p>No signals found.</p>
+            <p>{signalsError ? '시그널 조회에 실패했습니다.' : signalsResult?.signal_date ? '해당 기준일의 VCP 시그널이 없습니다.' : '시그널 실행 결과를 확인할 수 없습니다.'}</p>
           </div>
         )}
       </div>
 
       <div className="text-center text-xs text-gray-500">
-        Last updated: {lastUpdated || '-'}
+        마지막 조회: {lastUpdated || '-'}
       </div>
 
       {/* Chart Modal with AI Analysis Panel */}

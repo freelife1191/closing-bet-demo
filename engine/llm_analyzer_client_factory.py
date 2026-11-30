@@ -106,6 +106,7 @@ def create_client_and_strategy(
     app_config: Any,
     logger: Any,
     model_name: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[Any | None, LLMRetryStrategy | None]:
     """공급자별 client + retry strategy를 생성한다."""
     if provider == "openai":
@@ -113,7 +114,8 @@ def create_client_and_strategy(
             from openai import OpenAI
 
             client = OpenAI(api_key=api_key, max_retries=0)
-            return client, OpenAIReportStrategy(client, model_name if model_name is not None else app_config.OPENAI_MODEL)
+            strategy = OpenAIReportStrategy(client, model_name or app_config.OPENAI_MODEL, reasoning_effort)
+            return client, strategy
         except Exception as error:
             logger.error("OpenAI 리포트 클라이언트 초기화 실패: %s", type(error).__name__)
             return None, None

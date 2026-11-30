@@ -11,6 +11,8 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from engine.openai_profiles import read_ai_settings
+
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,10 @@ def generate_daily_suggestions(
     현재 시장 상황과 데이터, 페르소나를 기반으로 AI 추천 질문 5가지를 생성
     (1시간 캐싱 적용 - 페르소나별 분리)
     """
+    if read_ai_settings().get("CHATBOT_AI_PROVIDER", "gemini").strip().lower() == "openai":
+        # 읽기 요청으로 유료 GPT를 호출할 수 없도록 기존 기본 질문을 쓴다.
+        return bot._default_daily_suggestions()
+
     now = datetime.now()
     cache_key = bot._build_daily_suggestions_cache_key(watchlist, persona)
     cached = bot._get_cached_daily_suggestions(cache_key, now)

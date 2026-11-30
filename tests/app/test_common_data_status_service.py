@@ -5,12 +5,25 @@ Common Data Status Service 단위 테스트
 """
 
 import json
+import logging
 from pathlib import Path
 import types
 
 import services.common_data_status_service as common_data_status_service
 import services.file_row_count_cache as file_row_count_cache
 from services.common_data_status_service import build_common_data_status_payload
+
+
+def test_data_status_preserves_missing_last_run_and_reports_scheduler_closing_run():
+    closing_run = {"trade_date": "2026-12-01", "status": "failed", "stage": "supply", "failed_steps": ["supply"]}
+    payload = build_common_data_status_payload(
+        data_files_to_check=[],
+        load_update_status=lambda **_kwargs: {"isRunning": False},
+        scheduler_closing_run=closing_run,
+        logger=logging.getLogger(__name__),
+    )
+    assert payload["update_status"]["lastRun"] is None
+    assert payload["closing_run"] == closing_run
 
 
 def test_build_common_data_status_payload_with_csv_and_json(tmp_path: Path):
@@ -231,3 +244,58 @@ def test_build_common_data_status_payload_uses_vcp_metadata_when_signal_csv_is_e
     vcp_file = payload["files"][0]
     assert vcp_file["dataDate"] == "2026-03-06"
     assert vcp_file["dataTimestamp"] == "2026-03-07T18:22:23.376962"
+
+
+def test_data_date_cache_expires_and_tracks_file_replacement(tmp_path, monkeypatch):
+    path = tmp_path / "daily_prices.csv"
+    path.write_text("date,ticker\n2026-11-20,000001\n")
+    now = [100.0]
+    reads = []
+    original = common_data_status_service.pd.read_csv
+    monkeypatch.setattr(common_data_status_service.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(common_data_status_service.pd, "read_csv", lambda *a, **kw: reads.append(a[0]) or original(*a, **kw))
+    common_data_status_service.clear_common_data_status_cache()
+    kwargs = dict(data_files_to_check=[{"name": "price", "path": str(path)}], load_update_status=lambda **_: {}, logger=logging.getLogger(__name__))
+    first = build_common_data_status_payload(**kwargs)
+    second = build_common_data_status_payload(**kwargs)
+    assert first["files"][0]["dataDate"] == second["files"][0]["dataDate"] == "2026-11-20"
+    assert len(reads) == 1
+    now[0] += 60
+    build_common_data_status_payload(**kwargs)
+    assert len(reads) == 2
+    replacement = tmp_path / "replacement.csv"
+    replacement.write_text("date,ticker\n2026-11-21,000001\n")
+    replacement.replace(path)
+    assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] == "2026-11-21"
+    assert len(reads) == 3
+
+
+def test_empty_signals_fallback_cache_invalidates_when_metadata_changes(tmp_path):
+    path = tmp_path / "signals_log.csv"
+    path.write_text("signal_date,ticker\n")
+    meta = tmp_path / "vcp_signals_latest.json"
+    meta.write_text(json.dumps({"date": "2026-11-20"}))
+    common_data_status_service.clear_common_data_status_cache()
+    kwargs = dict(data_files_to_check=[{"name": "signals", "path": str(path)}], load_update_status=lambda **_: {}, logger=logging.getLogger(__name__))
+    assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] == "2026-11-20"
+    meta.write_text(json.dumps({"date": "2026-11-21"}))
+    assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] == "2026-11-21"
+
+
+def test_metadata_read_failure_is_retried_without_waiting_for_ttl(tmp_path, monkeypatch):
+    path = tmp_path / "daily_prices.csv"
+    path.write_text("date,ticker\n2026-11-20,000001\n")
+    original = common_data_status_service.pd.read_csv
+    failures_remaining = [2]
+
+    def flaky_read(*args, **kwargs):
+        if failures_remaining[0]:
+            failures_remaining[0] -= 1
+            raise OSError("temporary read error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(common_data_status_service.pd, "read_csv", flaky_read)
+    common_data_status_service.clear_common_data_status_cache()
+    kwargs = dict(data_files_to_check=[{"name": "price", "path": str(path)}], load_update_status=lambda **_: {}, logger=logging.getLogger(__name__))
+    assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] is None
+    assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] == "2026-11-20"

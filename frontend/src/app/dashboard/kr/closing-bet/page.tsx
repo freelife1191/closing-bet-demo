@@ -141,7 +141,7 @@ interface ScreenerResult {
   stale_warning?: string;
   latest_available_date?: string;
   message?: string;
-  input_quality?: { trade_date: string; supply_sources: string[]; approximate: boolean };
+  input_quality?: { trade_date: string; supply_sources: string[]; approximate: boolean | null };
   local_recovery?: { data_source: string; prices_source: string; recovery_not_production: boolean };
 }
 
@@ -1252,7 +1252,9 @@ export default function JonggaV2Page() {
             {data.input_quality && <>
               <p>거래일: {data.input_quality.trade_date}</p>
               <p>수급 원천: {data.input_quality.supply_sources.join(', ') || '정보 없음'}</p>
-              <p>수급 데이터: {data.input_quality.approximate ? '근사치' : '근사치 아님'}</p>
+              <p>수급 데이터: {data.input_quality.approximate == null
+                ? '출처 미확인 포함'
+                : data.input_quality.approximate ? '근사치' : '근사치 아님'}</p>
             </>}
             {data.local_recovery && <>
               <p>복구 데이터: {data.local_recovery.data_source} / 가격: {data.local_recovery.prices_source}</p>
@@ -2185,7 +2187,7 @@ function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, 
           <div className="flex flex-wrap items-center justify-between gap-y-1 bg-white/5 rounded-lg p-2 mb-3">
             <Tooltip
               content={aiEval
-                ? 'Gemini AI가 분석한 결과에서 읽은 매매 추천입니다. BUY(매수), HOLD(관망), SELL(매도) 중 하나입니다.'
+                ? 'AI 리포트의 매매 추천입니다. BUY(매수), HOLD(관망), SELL(매도) 중 하나입니다.'
                 : '이 종목은 아직 AI 분석을 받지 않았습니다. 매매 추천과 확신도는 AI 분석이 끝난 뒤에 표시됩니다.'}
               position="bottom" align="left" size="md"
             >
@@ -2199,7 +2201,7 @@ function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, 
             <div className="flex items-center gap-2">
               <span className="text-[10px] text-gray-500 flex items-center gap-1 whitespace-nowrap">
                 확신도
-                <Tooltip content="Gemini AI가 산출한 추천 신뢰도입니다. 높을수록 강력한 시그널이며, 값이 없으면 미산출로 표시합니다.">
+                <Tooltip content="AI 리포트의 추천 신뢰도입니다. 값이 없으면 미산출로 표시합니다.">
                   <i className="fas fa-question-circle text-gray-600 hover:text-gray-400 text-[8px] cursor-help"></i>
                 </Tooltip>
               </span>

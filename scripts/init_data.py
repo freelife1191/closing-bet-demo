@@ -68,12 +68,13 @@ from engine.config import config, app_config
 from engine.constants import SCREENING
 from engine.collectors import EnhancedNewsCollector
 from engine.llm_analyzer import LLMAnalyzer
+from engine.market_schedule import MarketSchedule
 from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
-    SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window,
+    KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window,
     valid_supply_amounts,
 )
 
@@ -90,7 +91,7 @@ def get_last_trading_date(reference_date=None, strict=False):
     
     Args:
         reference_date: 기준 날짜 (datetime 객체). None이면 오늘 날짜 사용.
-        strict: True 면 지수로 개장일을 확인하지 못했을 때 주말 처리 날짜 대신 RuntimeError
+        strict: True 면 지수로 개장일을 확인하지 못했을 때 달력 폴백 대신 RuntimeError
     
     Returns:
         tuple: (last_trading_date_str, last_trading_date_obj)
@@ -142,8 +143,10 @@ def get_last_trading_date(reference_date=None, strict=False):
 
     if strict:
         raise RuntimeError("마지막 개장일을 확인하지 못했습니다")
-    # 폴백: 주말 처리만 된 날짜 반환
-    log(f"주말 처리 날짜로 진행합니다: {target_date.strftime('%Y%m%d')}", "WARNING")
+    holidays = set(MarketSchedule.known_holidays())
+    while target_date.weekday() >= 5 or target_date.date() in holidays:
+        target_date -= timedelta(days=1)
+    log(f"등록된 거래일 달력으로 진행합니다: {target_date.strftime('%Y%m%d')}", "WARNING")
     return target_date.strftime('%Y%m%d'), target_date
 
 
@@ -474,11 +477,11 @@ def _backfill_institutional_trend_from_toss(
     return bool(expected_tickers) and target_count >= len(expected_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE
 
 
-def _write_vcp_signals_latest_payload(
-    *,
-    target_date: str | None,
-    signals: list[dict] | None,
-) -> None:
+def _build_vcp_signals_latest_payload(
+    *, target_date: str | None, signals: list[dict] | None,
+    input_quality: dict | None = None, screening_stats: dict | None = None,
+    ai_summary: dict | None = None,
+) -> dict:
     payload = {
         "date": str(target_date or datetime.now().strftime("%Y-%m-%d")),
         "generated_at": datetime.now().isoformat(),
@@ -486,17 +489,13 @@ def _write_vcp_signals_latest_payload(
         "filtered_count": len(signals or []),
         "signals": signals or [],
     }
-    latest_path = os.path.join(BASE_DIR, "data", "vcp_signals_latest.json")
-    with signals_log_lock(latest_path):
-        if os.path.isfile(latest_path):
-            with open(latest_path, encoding="utf-8") as latest_file:
-                try:
-                    previous = json.load(latest_file)
-                except ValueError:
-                    previous = {}
-            if isinstance(previous, dict) and str(previous.get("date", "")) > payload["date"]:
-                return
-        atomic_write_text(latest_path, json.dumps(payload, ensure_ascii=False, indent=2, cls=NumpyEncoder))
+    if input_quality is not None:
+        payload["input_quality"] = input_quality
+    if screening_stats is not None:
+        payload["screening_stats"] = screening_stats
+    if ai_summary is not None:
+        payload["ai_summary"] = ai_summary
+    return payload
 
 def create_korean_stocks_list():
     """한국 주식 목록 생성 - pykrx로 시가총액 상위 종목 조회"""
@@ -1282,18 +1281,17 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 log(f"기존 수급 데이터 로드 실패 (저장 때 다시 읽지 못하면 기존 파일을 두고 중단): {e}", "WARNING")
 
         # [INFRA-094] 창 안의 Toss 근사 날짜와 종목이 모자란 날짜는 pykrx 로 다시 받는다
-        # ponytail: lookback_days 창 밖의 근사·부분 날짜는 남는다. 먼 과거 복구가 필요하면 재수집 범위를 넓힌다.
+        # 긴 연휴에도 선정에 필요한 다섯 거래일은 복구 범위에 넣는다.
         # pykrx 가 주지 않는 종목(ETF 등)의 Toss 행도 창을 벗어날 때까지 그 날짜를 매 실행 다시 묻게 한다(날짜당 호출 2회)
         refetch_dates = set()
         if not existing_df.empty and 'date' in existing_df.columns:
             window_start = (end_date_obj - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
+            required_sessions = selection_supply_window(end_date_obj.strftime('%Y-%m-%d'))
+            window_start = min(window_start, min(required_sessions, default=window_start))
             in_window = existing_df[existing_df['date'].between(window_start, end_date_obj.strftime('%Y-%m-%d'))]
             counts = in_window.groupby('date').size()
             refetch_dates = set(counts[counts < len(tickers_set) * 0.8].index)
-            refetch_dates |= {
-                day for day in selection_supply_window(end_date_obj.strftime("%Y-%m-%d"))
-                if day >= window_start and day not in counts
-            }
+            refetch_dates.update(required_sessions.difference(counts.index))
             if 'source' in in_window.columns:
                 refetch_dates |= set(in_window.loc[in_window['source'] == 'toss', 'date'])
         if refetch_dates:
@@ -1311,8 +1309,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         
         # 날짜 루프 시작
         date_range = pd.date_range(start=start_date_obj, end=end_date_obj)
-        total_days = len(date_range)
-        processed_days = 0
+        holidays = set(MarketSchedule.known_holidays())
         
         new_data_list = []
         
@@ -1324,9 +1321,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             cur_date_str = dt.strftime('%Y%m%d')
             cur_date_fmt = dt.strftime('%Y-%m-%d')
             
-            # 주말 체크
-            if dt.weekday() >= 5:
-                processed_days += 1
+            if dt.weekday() >= 5 or dt.date() in holidays:
                 continue
             
             # [Optimization] 이미 수집된 데이터는 건너뛰기 (과거 데이터인 경우만)
@@ -1335,7 +1330,6 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                     # 오늘이 아니면 Skip
                     if dt.date() < datetime.now().date():
                          log(f"  -> {cur_date_fmt} 수급 데이터 존재 (Skip)", "DEBUG")
-                         processed_days += 1
                          continue
             
             try:
@@ -1379,7 +1373,6 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             except Exception as e:
                 log(f"수급 데이터 날짜별 수집 실패 ({cur_date_str}): {e}", "WARNING")
             
-            processed_days += 1
         
         target_day = end_date_obj.strftime("%Y-%m-%d")
         watch_tickers = tickers_set - {"069500"} or tickers_set
@@ -1430,9 +1423,11 @@ def _read_signals_log(file_path: str) -> pd.DataFrame:
 def create_signals_log(
     target_date=None, run_ai=True, max_stocks=None, signal_limit=None, *,
     eligible_tickers: frozenset[str] | None = None,
+    input_quality: dict | None = None,
 ):
     """VCP 시그널 로그 생성 - Using SmartMoneyScreener (engine.screener)"""
     log("VCP 시그널 분석 중 (SmartMoneyScreener)...")
+    publication_started = False
     try:
         from engine.screener import SmartMoneyScreener
 
@@ -1475,6 +1470,7 @@ def create_signals_log(
         screener = SmartMoneyScreener(target_date=target_date)
         options = {"eligible_tickers": eligible_tickers} if eligible_tickers is not None else {}
         df_result = screener.run_screening(max_stocks=resolved_max_stocks, **options)
+        screening_stats = getattr(screener, "screening_stats", None)
         
         signals = []
         if not df_result.empty:
@@ -1508,6 +1504,8 @@ def create_signals_log(
         
         # 점수 높은 순 정렬 (상위 N개 제한)
         signals = sorted(signals, key=lambda x: x['score'], reverse=True)[:resolved_signal_limit]
+        ai_results = {}
+        kr_ai_data = None
         
         # AI 분석 실행 (옵션)
         if run_ai and signals:
@@ -1522,26 +1520,26 @@ def create_signals_log(
                 asyncio.set_event_loop(loop)
                 
                 # 배치 분석 실행
-                ai_results = loop.run_until_complete(analyzer.analyze_batch(signals))
+                ai_results = loop.run_until_complete(analyzer.analyze_batch(signals)) or {}
                 
                 # 결과 저장
                 if ai_results:
                     date_str = signals[0]['signal_date'].replace('-', '')
                     
-                    ai_filename = f'ai_analysis_results_{date_str}.json'
                     # 2. kr_ai_analysis.json에도 저장 (프론트엔드 호환 형식)
                     # VCP 시그널 정보 + AI 분석 결과 + 뉴스 통합
                     kr_ai_signals = []
                     
                     # 뉴스 수집기 초기화
                     news_collector = None
-                    try:
-                        from engine.collectors import EnhancedNewsCollector
-                        from engine.config import app_config
-                        news_collector = EnhancedNewsCollector(app_config)
-                        log("[AI Analysis] 뉴스 수집기 초기화 완료", "INFO")
-                    except Exception as news_init_err:
-                        log(f"[AI Analysis] 뉴스 수집기 초기화 실패: {news_init_err}", "WARNING")
+                    if signals[0]['signal_date'] == datetime.now(KST).strftime('%Y-%m-%d'):
+                        try:
+                            from engine.collectors import EnhancedNewsCollector
+                            from engine.config import app_config
+                            news_collector = EnhancedNewsCollector(app_config)
+                            log("[AI Analysis] 뉴스 수집기 초기화 완료", "INFO")
+                        except Exception as news_init_err:
+                            log(f"[AI Analysis] 뉴스 수집기 초기화 실패: {news_init_err}", "WARNING")
                     
                     for signal in signals:
                         ticker = signal.get('ticker', '')
@@ -1598,9 +1596,8 @@ def create_signals_log(
                     market_indices = {}
                     try:
                         from pykrx import stock
-                        today_str = datetime.now().strftime('%Y%m%d')
-                        kospi = stock.get_index_ohlcv(today_str, today_str, "1001")  # KOSPI
-                        kosdaq = stock.get_index_ohlcv(today_str, today_str, "2001")  # KOSDAQ
+                        kospi = stock.get_index_ohlcv(date_str, date_str, "1001")  # KOSPI
+                        kosdaq = stock.get_index_ohlcv(date_str, date_str, "2001")  # KOSDAQ
                         
                         if not kospi.empty:
                             market_indices['kospi'] = {
@@ -1622,16 +1619,7 @@ def create_signals_log(
                         'signal_date': signals[0]['signal_date']
                     }
                     
-                    from services.common_update_ai_analysis_service import _write_ai_analysis_files
-                    written_count = _write_ai_analysis_files(
-                        data_dir=os.path.join(BASE_DIR, 'data'),
-                        analysis_date=signals[0]['signal_date'], results=kr_ai_data,
-                    )
-
-                    if written_count:
-                        log(f"[AI Analysis] 분석 완료 및 저장: {ai_filename} ({written_count}종목)", "SUCCESS")
-                    else:
-                        log("[AI Analysis] 유효 추천 없음: 기존 캐시 유지", "WARNING")
+                    # AI 결과는 CSV 및 latest와 함께 게시한다.
                 
             except Exception as e:
                 log(f"[AI Analysis] 실행 중 오류 발생: {e}", "ERROR")
@@ -1646,7 +1634,7 @@ def create_signals_log(
 
 
         # AI 판정을 CSV 행에 병합한다. 고르는 규칙은 실패 재분석과 같은 함수 하나다([VCP-040])
-        if run_ai and signals and 'ai_results' in locals() and ai_results:
+        if run_ai and signals and ai_results:
             try:
                 # 지연 import: app 패키지는 이 분기에 들어올 때 적재한다(_write_ai_analysis_files 도 같다)
                 from app.routes.kr_market_vcp_signal_helpers import _extract_vcp_ai_recommendation
@@ -1659,81 +1647,105 @@ def create_signals_log(
             except Exception as e:
                 log(f"AI 결과 병합 중 오류: {e}", "WARNING")
 
-        if signals:
-            df_new = pd.DataFrame(signals)
-            file_path = os.path.join(BASE_DIR, 'data', 'signals_log.csv')
-            
-            # 기존 로그가 있으면 로드하여 병합 (Append & Deduplicate)
-            # 읽기·병합·교체를 다른 쓰기 경로와 직렬화한다([VCP-035])
+        ai_summary = None
+        if run_ai and signals:
+            from services.common_update_ai_analysis_service import _valid_recommendations
+
+            ai_summary = {
+                "target_count": len(signals),
+                "signals_with_recommendation": sum(
+                    bool(_valid_recommendations(ai_results.get(signal["ticker"])))
+                    for signal in signals
+                ),
+            }
+
+        data_dir = os.path.join(BASE_DIR, "data")
+        file_path = os.path.join(data_dir, "signals_log.csv")
+        current_date = str(signals[0]["signal_date"] if signals else target_date or datetime.now(KST).strftime("%Y-%m-%d"))
+        from engine.ticker_utils import normalize_ticker
+        from services.common_update_ai_analysis_service import (
+            _prepare_ai_analysis_files, _valid_recommendations, ai_analysis_lock,
+        )
+        from services.result_publication import commit_result_files, result_publication_lock
+        from services.vcp_publication import (
+            validate_vcp_ai_publication, vcp_ai_publication_fingerprints,
+            vcp_publication_fingerprint,
+        )
+
+        publication_started = True
+        with result_publication_lock(data_dir):
             with signals_log_lock(file_path):
                 if os.path.exists(file_path):
-                    try:
-                        # 타입 명시하여 로드 (중복 방지 핵심)
-                        df_old = _read_signals_log(file_path)
-                        df_old['ticker'] = df_old['ticker'].str.zfill(6)
-                    
-                        # 새 데이터 포맷 통일
-                        df_new['ticker'] = df_new['ticker'].astype(str).str.zfill(6)
-                        df_new['signal_date'] = df_new['signal_date'].astype(str)
-
-                        # [수정] 해당 날짜의 기존 데이터 삭제 (재실행 시 중복 방지)
-                        current_date = str(df_new['signal_date'].iloc[0])
-                        df_old = df_old[df_old['signal_date'] != current_date]
-
-                        # 병합
-                        if df_old.empty and df_new.empty:
-                             df_combined = pd.DataFrame()
-                        elif df_old.empty:
-                             df_combined = df_new
-                        elif df_new.empty:
-                             df_combined = df_old
-                        else:
-                             df_combined = pd.concat([df_old, df_new])
-                         
-                        # 중복 제거 (안전장치)
-                        if not df_combined.empty:
-                            df_combined = df_combined.drop_duplicates(subset=['signal_date', 'ticker'], keep='last')
-                            # 정렬 (최신 날짜 우선, 점수 높은 순)
-                            df_combined = df_combined.sort_values(by=['signal_date', 'score'], ascending=[False, False])
-                    
-                        write_vcp_signals_csv_atomic(df_combined, file_path)
-                    except Exception as e:
-                        # 기존 로그를 버리지 않는다([VCP-029]). 오늘 자 시그널은 CSV 에 남지 않으므로
-                        # 실패로 돌려주고, 파일은 운영자가 이 경고를 보고 손본다.
-                        log(f"기존 로그 병합 실패: {e}. {file_path} 를 보존하고 오늘 자 결과를 저장하지 않습니다. 파일을 고친 뒤 다시 실행하십시오.", "WARNING")
-                        return False
+                    existing = _read_signals_log(file_path)
+                    if "signal_date" not in existing.columns:
+                        raise ValueError("기존 VCP 로그에 signal_date 열이 없습니다.")
+                    existing = existing[existing["signal_date"].astype(str) != current_date]
                 else:
-                    write_vcp_signals_csv_atomic(df_new, file_path)
-                _write_vcp_signals_latest_payload(
-                    target_date=str(df_new["signal_date"].iloc[0]),
-                    signals=signals,
-                )
+                    existing = pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS)
 
-            log(f"VCP 시그널 분석 완료: {len(signals)} 종목 감지 (누적 저장)", "SUCCESS")
-            return True
-        else:
-            log("VCP 조건 충족 종목 없음", "WARNING")
-            file_path = os.path.join(BASE_DIR, 'data', 'signals_log.csv')
-            current_date = str(target_date or datetime.now().strftime('%Y-%m-%d'))
-            cleaned = True
-            with signals_log_lock(file_path):
-                if os.path.exists(file_path):
-                    try:
-                        existing_df = _read_signals_log(file_path)
-                        if 'signal_date' in existing_df.columns:
-                            existing_df = existing_df[existing_df['signal_date'].astype(str) != current_date]
-                        write_vcp_signals_csv_atomic(existing_df, file_path)
-                    except Exception as e:
-                        # 기존 로그를 버리지 않는다([VCP-029]). 오늘 자 옛 행을 걷어내지 못했으므로 실패로 돌려준다.
-                        log(f"기존 VCP 로그 정리 실패: {e}. {file_path} 를 보존합니다. 파일을 고친 뒤 다시 실행하십시오.", "WARNING")
-                        cleaned = False
+                new_rows = pd.DataFrame(signals)
+                if new_rows.empty:
+                    combined = existing
+                elif existing.empty:
+                    combined = new_rows
                 else:
-                    write_vcp_signals_csv_atomic(pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS), file_path)
-                if cleaned:
-                    _write_vcp_signals_latest_payload(target_date=target_date, signals=[])
-                    log("VCP 조건 충족 종목 없음 - 빈 결과 저장", "INFO")
-            return cleaned
-            
+                    combined = pd.concat([existing, new_rows], ignore_index=True)
+                if "ticker" in combined.columns:
+                    tickers = combined["ticker"]
+                    combined = combined.assign(ticker=tickers.astype(str).str.zfill(6).where(tickers.notna()))
+                if not combined.empty:
+                    combined = combined.drop_duplicates(subset=["signal_date", "ticker"], keep="last")
+                    combined = combined.sort_values(by=["signal_date", "score"], ascending=[False, False])
+
+                writes = {"signals_log.csv": "\ufeff" + combined.to_csv(index=False)}
+                latest_path = os.path.join(data_dir, "vcp_signals_latest.json")
+                with signals_log_lock(latest_path):
+                    previous = {}
+                    if os.path.isfile(latest_path):
+                        with open(latest_path, encoding="utf-8") as latest_file:
+                            previous = json.load(latest_file)
+                        if not isinstance(previous, dict):
+                            raise ValueError("기존 VCP 최신 결과의 형식이 잘못되어 결과를 보존합니다.")
+                    latest = None
+                    if not isinstance(previous, dict) or str(previous.get("date", "")) <= current_date:
+                        latest = _build_vcp_signals_latest_payload(
+                            target_date=current_date, signals=signals, input_quality=input_quality,
+                            screening_stats=screening_stats, ai_summary=ai_summary,
+                        )
+                        latest["publication_fingerprint"] = vcp_publication_fingerprint(signals, current_date)
+
+                    with ai_analysis_lock(os.path.join(data_dir, "kr_ai_analysis.json")):
+                        if isinstance(previous, dict) and "publication_ai_fingerprints" in previous:
+                            validate_vcp_ai_publication(data_dir, previous["publication_ai_fingerprints"])
+                        if kr_ai_data:
+                            updates = {
+                                normalize_ticker(row.get("ticker")): row
+                                for row in kr_ai_data.get("signals", [])
+                                if isinstance(row, dict) and normalize_ticker(row.get("ticker"))
+                                and _valid_recommendations(row)
+                            }
+                            if updates:
+                                writes.update(_prepare_ai_analysis_files(
+                                    data_dir=data_dir, analysis_date=current_date,
+                                    results=kr_ai_data, updates=updates,
+                                ))
+                            else:
+                                log("[AI Analysis] 유효 추천 없음: 기존 캐시 유지", "WARNING")
+                        if latest is not None:
+                            latest["publication_ai_fingerprints"] = vcp_ai_publication_fingerprints(
+                                data_dir, current_date, writes,
+                            )
+                            writes["vcp_signals_latest.json"] = json.dumps(
+                                latest, ensure_ascii=False, indent=2, cls=NumpyEncoder,
+                            )
+                        elif isinstance(previous, dict) and isinstance(previous.get("publication_ai_fingerprints"), dict):
+                            for filename in previous["publication_ai_fingerprints"]:
+                                writes.pop(filename, None)
+                        commit_result_files(data_dir, writes)
+
+        log(f"VCP 시그널 분석 완료: {len(signals)} 종목 감지 (누적 저장)", "SUCCESS")
+        return True
+
     except Exception as e:
         log(f"VCP 분석 실패: {e}", "WARNING")
         # 누적 로그는 건드리지 않는다. 예외 한 번에 지난 날짜의 행까지 지우면 화면의
@@ -1742,13 +1754,17 @@ def create_signals_log(
         file_path = os.path.join(BASE_DIR, 'data', 'signals_log.csv')
         # 확인과 생성 사이에 다른 경로가 파일을 만들 수 있다([VCP-035]). 잠금을 열지 못한 예외가
         # 이 갈래를 다시 지나면 실패는 False 라는 계약이 깨지므로 여기서 받는다
-        try:
-            with signals_log_lock(file_path):
-                if not os.path.exists(file_path):
-                    write_vcp_signals_csv_atomic(pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS), file_path)
-        except OSError as lock_error:
-            log(f"빈 VCP 로그 준비 실패: {lock_error}", "WARNING")
-        log("VCP 분석 오류 - 기존 로그 및 최신 결과 보존", "INFO")
+        if not publication_started:
+            try:
+                with signals_log_lock(file_path):
+                    if not os.path.exists(file_path):
+                        write_vcp_signals_csv_atomic(pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS), file_path)
+            except OSError as lock_error:
+                log(f"빈 VCP 로그 준비 실패: {lock_error}", "WARNING")
+        if publication_started:
+            log("VCP 결과 게시 미완료 - 게시 상태와 복구 결과를 확인하세요.", "WARNING")
+        else:
+            log("VCP 분석 오류 - 기존 로그 및 최신 결과 보존", "INFO")
         return False
 
 

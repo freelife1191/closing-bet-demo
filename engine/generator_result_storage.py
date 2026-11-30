@@ -13,18 +13,10 @@ from typing import Optional
 
 from engine.models import ScreenerResult, Signal
 from numpy_json_encoder import NumpyEncoder
-from services.common_env_service import _env_file_lock
 from services.kr_market_data_cache_service import (
-    atomic_write_text,
     load_json_payload_from_path,
 )
-
-
-def _write_result_json(path: str, payload: dict) -> None:
-    atomic_write_text(
-        path,
-        json.dumps(payload, indent=2, ensure_ascii=False, cls=NumpyEncoder),
-    )
+from services.result_publication import commit_result_files, result_publication_lock
 
 
 def save_result_to_json(
@@ -55,12 +47,14 @@ def save_result_to_json(
     daily_path = os.path.join(data_dir, f"jongga_v2_results_{date_str}.json")
     latest_path = os.path.join(data_dir, "jongga_v2_latest.json")
 
-    with _env_file_lock(latest_path):
-        _write_result_json(daily_path, data)
+    with result_publication_lock(data_dir):
         latest = load_json_payload_from_path(latest_path) if os.path.exists(latest_path) else None
         latest_date = latest.get("date") if isinstance(latest, dict) else None
+        content = json.dumps(data, indent=2, ensure_ascii=False, cls=NumpyEncoder)
+        files = {os.path.basename(daily_path): content}
         if not isinstance(latest_date, str) or latest_date <= data["date"]:
-            _write_result_json(latest_path, data)
+            files[os.path.basename(latest_path)] = content
+        commit_result_files(data_dir, files)
 
     print(f"\n[저장 완료] Daily: {daily_path}")
 
@@ -93,19 +87,26 @@ def update_single_signal_json(
     target_day = as_of_date or date.today()
     date_str = target_day.strftime("%Y%m%d")
     daily_path = os.path.join(data_dir, f"jongga_v2_results_{date_str}.json")
-    with _env_file_lock(latest_path):
+    with result_publication_lock(data_dir):
+        paths = []
+        data = None
         for path in (latest_path, daily_path):
             if not os.path.exists(path):
                 continue
-            data = load_json_payload_from_path(path)
-            if not isinstance(data, dict) or data.get("date") != target_day.isoformat():
+            candidate = load_json_payload_from_path(path)
+            if not isinstance(candidate, dict) or candidate.get("date") != target_day.isoformat():
                 continue
-            if not isinstance(data.get("signals"), list):
+            if not isinstance(candidate.get("signals"), list):
                 continue
+            paths.append(path)
+            if data is None:
+                data = candidate
+        if data is not None:
             data["signals"] = [
                 signal.to_dict() if row.get("stock_code") == code else row
                 for row in data["signals"]
             ]
             data["signals"].sort(key=_sort_key_signal_dict, reverse=True)
             data["updated_at"] = datetime.now().isoformat()
-            _write_result_json(path, data)
+            content = json.dumps(data, indent=2, ensure_ascii=False, cls=NumpyEncoder)
+            commit_result_files(data_dir, {os.path.basename(path): content for path in paths})

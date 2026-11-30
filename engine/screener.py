@@ -230,6 +230,14 @@ class SmartMoneyScreener:
             if candidates and analyzed == 0:
                 raise RuntimeError(f"분석 가능한 종목이 없습니다 (후보 {len(candidates)}개 모두 가격 부족 또는 분석 오류).")
 
+            self.screening_stats = {
+                "eligible_count": len(prioritized_stocks),
+                "candidate_count": len(candidates),
+                "analyzed_count": analyzed,
+                "skipped_count": len(candidates) - analyzed,
+                "max_stocks": max_stocks,
+            }
+
             # DataFrame으로 변환
             df = pd.DataFrame(results)
             if not df.empty:

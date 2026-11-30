@@ -124,6 +124,7 @@ class LLMAnalyzer:
             app_config=app_config,
             logger=logger,
             model_name=self._settings["models"].get(self.provider, self._settings["models"]["gemini"]),
+            reasoning_effort=self._settings.get("openai_effort"),
         )
 
     # ========================================================================

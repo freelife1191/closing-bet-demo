@@ -22,6 +22,7 @@ def test_report_provider_selects_openai_responses(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")
     monkeypatch.setenv("LLM_PROVIDER", "zai")
 
     def create(**kwargs):
@@ -36,6 +37,7 @@ def test_report_provider_selects_openai_responses(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["model"] == "gpt-6.1-terra"
     assert calls[0]["input"] == "prompt"
+    assert calls[0].get("reasoning") == {"effort": "high"}
 
 
 def test_report_provider_can_switch_back_to_gemini(monkeypatch):
@@ -115,7 +117,7 @@ def test_failed_save_does_not_change_new_analyzer(tmp_path, monkeypatch):
     from services import common_env_service
 
     env = tmp_path / ".env"
-    env.write_text("AI_PROVIDER=openai\nOPENAI_API_KEY=old-key\n")
+    env.write_text("AI_PROVIDER=openai\nOPENAI_API_KEY=old-key\nOPENAI_MODEL=gpt-6.1-terra\n")
     monkeypatch.setattr(common_env_service, "resolve_env_path", lambda: str(env))
     monkeypatch.delenv("OPENAI_MODEL", raising=False)
     monkeypatch.setattr(common_env_service, "atomic_write_text", lambda *args: (_ for _ in ()).throw(OSError("failed")))
@@ -178,3 +180,18 @@ def test_snapshot_reads_complete_atomic_file_during_replacement(tmp_path, monkey
     assert {(item["keys"]["openai"], item["models"]["openai"]) for item in snapshots} <= {
         ("key-a", "model-a"), ("key-b", "model-b"),
     }
+
+
+def test_ai_settings_snapshot_excludes_unrelated_admin_credentials(tmp_path, monkeypatch):
+    from engine.openai_profiles import read_ai_settings
+    from services import common_env_service
+
+    env = tmp_path / ".env"
+    env.write_text("OPENAI_API_KEY=fixture-openai-key\nADMIN_API_TOKEN=fixture-admin-token\n")
+    monkeypatch.setattr(common_env_service, "resolve_env_path", lambda: str(env))
+
+    settings = read_ai_settings()
+
+    assert settings["OPENAI_API_KEY"] == "fixture-openai-key"
+    assert "ADMIN_API_TOKEN" not in settings
+    assert "fixture-openai-key" not in repr(settings)

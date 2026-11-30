@@ -74,6 +74,22 @@ def test_find_recent_valid_jongga_payload_reuses_cache_when_files_unchanged(monk
     assert calls["count"] == 1
 
 
+def test_recent_result_recalculation_is_only_for_the_response(tmp_path):
+    result_file = tmp_path / "jongga_v2_results_20260220.json"
+    published = '{"date":"2026-02-20","signals":[{"ticker":"000001","grade":"A"}]}'
+    result_file.write_text(published, encoding="utf-8")
+
+    def recalculate(payload):
+        payload["signals"][0]["grade"] = "S"
+        return True
+
+    payload = payload_helpers.find_recent_valid_jongga_payload(
+        data_dir=str(tmp_path), recalculate_jongga_grades=recalculate, logger=_logger_stub(),
+    )
+    assert payload["signals"][0]["grade"] == "S"
+    assert result_file.read_text(encoding="utf-8") == published
+
+
 def test_find_recent_valid_jongga_payload_invalidates_cache_when_file_changes(monkeypatch, tmp_path):
     payload_helpers._RECENT_JONGGA_PAYLOAD_CACHE.clear()
     payload_helpers._RECENT_JONGGA_SQLITE_READY.clear()

@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Callable
 
@@ -22,9 +25,17 @@ from services.file_row_count_cache import (
 )
 
 
+_METADATA_CACHE: OrderedDict[str, tuple[tuple, float, tuple[str | None, str | None]]] = OrderedDict()
+_METADATA_CACHE_LOCK = threading.Lock()
+_METADATA_CACHE_TTL_SECONDS = 60.0
+_METADATA_CACHE_MAX_ENTRIES = 256
+
+
 def clear_common_data_status_cache() -> None:
     """테스트/운영에서 row-count 캐시를 명시적으로 비운다."""
     clear_file_row_count_cache()
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE.clear()
 
 
 def _format_size(size_bytes: int) -> str:
@@ -112,14 +123,41 @@ def _extract_data_metadata(path: str, logger: Any) -> tuple[str | None, str | No
     return None, None
 
 
+def _cached_data_metadata(path: str, signature: tuple[int, int], logger: Any) -> tuple[str | None, str | None]:
+    normalized_path = os.path.abspath(path)
+    fallback_path = os.path.join(os.path.dirname(normalized_path), "vcp_signals_latest.json")
+    is_signals_log = os.path.basename(normalized_path) == "signals_log.csv"
+    fallback_signature = file_signature(fallback_path) if is_signals_log else None
+    cache_signature = (signature, fallback_signature)
+    now = time.monotonic()
+    with _METADATA_CACHE_LOCK:
+        cached = _METADATA_CACHE.get(normalized_path)
+        if cached and cached[0] == cache_signature and now < cached[1]:
+            _METADATA_CACHE.move_to_end(normalized_path)
+            return cached[2]
+    result = _extract_data_metadata(normalized_path, logger)
+    current_fallback_signature = file_signature(fallback_path) if is_signals_log else None
+    if (
+        result != (None, None)
+        and file_signature(normalized_path) == signature
+        and current_fallback_signature == fallback_signature
+    ):
+        with _METADATA_CACHE_LOCK:
+            _METADATA_CACHE[normalized_path] = (cache_signature, now + _METADATA_CACHE_TTL_SECONDS, result)
+            _METADATA_CACHE.move_to_end(normalized_path)
+            while len(_METADATA_CACHE) > _METADATA_CACHE_MAX_ENTRIES:
+                _METADATA_CACHE.popitem(last=False)
+    return result
+
+
 def build_common_data_status_payload(
     *,
     data_files_to_check: list[dict[str, Any]],
     load_update_status: Callable[..., dict[str, Any]],
     logger: Any,
     now: datetime | None = None,
+    scheduler_closing_run: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    current_time = now or datetime.now()
     files_status: list[dict[str, Any]] = []
 
     for file_info in data_files_to_check:
@@ -144,7 +182,7 @@ def build_common_data_status_payload(
 
         mtime_ns, size_bytes = signature
         modified_at = datetime.fromtimestamp(mtime_ns / 1_000_000_000)
-        data_date, data_timestamp = _extract_data_metadata(path, logger)
+        data_date, data_timestamp = _cached_data_metadata(path, signature, logger)
         files_status.append(
             {
                 "name": file_info["name"],
@@ -170,7 +208,7 @@ def build_common_data_status_payload(
         current_status = load_update_status()
     update_status = {
         "isRunning": current_status.get("isRunning", False),
-        "lastRun": current_status.get("startTime") or current_time.isoformat(),
+        "lastRun": current_status.get("startTime"),
         "progress": current_status.get("currentItem") or "",
     }
-    return {"files": files_status, "update_status": update_status}
+    return {"files": files_status, "update_status": update_status, "closing_run": scheduler_closing_run}

@@ -120,6 +120,18 @@ describe('SettingsModal 저장 환경값 입력', () => {
     expect(screen.getByLabelText('SMTP Port')).toHaveValue('587');
   });
 
+  it('VCP 상담 모델과 추론 강도를 독립적으로 저장한다', async () => {
+    renderModal();
+    fireEvent.click(screen.getByText('시스템'));
+    fireEvent.change(await screen.findByLabelText('VCP AI 상담 모델'), { target: { value: 'gpt-6.1-terra' } });
+    fireEvent.change(screen.getByLabelText('VCP AI 상담 추론 강도'), { target: { value: 'high' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(savedEnvPayload()).toMatchObject({
+      VCP_CONSULT_OPENAI_MODEL: 'gpt-6.1-terra',
+      VCP_CONSULT_OPENAI_REASONING_EFFORT: 'high',
+    }));
+  });
+
   it('검색 엔진 ID도 마스킹 문자열을 입력값으로 노출하지 않는다', async () => {
     renderModal();
     fireEvent.click(screen.getByText('시스템'));

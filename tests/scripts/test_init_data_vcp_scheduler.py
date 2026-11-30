@@ -59,6 +59,58 @@ class _DummyMarketGate:
         return {"status": "중립", "is_gate_open": True}
 
 
+def test_vcp_latest_records_ai_unavailable_and_input_quality(monkeypatch, tmp_path):
+    class FailedAnalyzer:
+        async def analyze_batch(self, signals):
+            return {}
+
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", _DummyScreener)
+    monkeypatch.setattr("engine.vcp_ai_analyzer.get_vcp_analyzer", lambda: FailedAnalyzer())
+    quality = {"trade_date": "2026-02-19", "supply_sources": ["unknown"], "approximate": None}
+
+    assert init_data.create_signals_log("2026-02-19", input_quality=quality) is True
+    payload = json.loads((tmp_path / "data" / "vcp_signals_latest.json").read_text())
+    assert payload["input_quality"] == quality
+    assert payload["ai_summary"] == {"target_count": 1, "signals_with_recommendation": 0}
+    assert payload["publication_ai_fingerprints"] == {}
+
+
+def test_vcp_ai_results_are_not_written_before_publication(monkeypatch, tmp_path):
+    from services import result_publication
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", _DummyScreener)
+
+    class Analyzer:
+        async def analyze_batch(self, signals):
+            return {"005930": {"gemini_recommendation": {
+                "action": "HOLD", "confidence": 75, "reason": "실제 분석 경계 합성 응답",
+            }}}
+
+    def fail_publication(*args, **kwargs):
+        raise OSError("publication unavailable")
+
+    class News:
+        def __init__(self, *args):
+            pass
+
+        async def get_stock_news(self, *args, **kwargs):
+            return []
+
+    monkeypatch.setattr("engine.vcp_ai_analyzer.get_vcp_analyzer", Analyzer)
+    monkeypatch.setattr("engine.collectors.EnhancedNewsCollector", News)
+    monkeypatch.setattr("pykrx.stock.get_index_ohlcv", lambda *args: pd.DataFrame())
+    monkeypatch.setattr(result_publication, "commit_result_files", fail_publication)
+    assert init_data.create_signals_log("2026-02-19", run_ai=True) is False
+    assert not (data_dir / "ai_analysis_results_20260219.json").exists()
+    assert not (data_dir / "kr_ai_analysis_20260219.json").exists()
+    assert not (data_dir / "vcp_signals_latest.json").exists()
+
+
 class _FailingScreener:
     """VCP 분석 예외 상황 재현용 스크리너"""
 
@@ -482,25 +534,49 @@ def test_create_signals_log_writes_latest_metadata_when_no_signals(monkeypatch, 
     assert log_df["signal_date"].tolist() == ["2026-03-05"]
 
 
-def test_write_vcp_signals_latest_keeps_previous_file_when_write_fails(monkeypatch, tmp_path):
-    # [VCP-058] 저장이 도중에 실패해도 읽는 쪽이 빈 파일이나 잘린 JSON 을 보지 않는다
+def test_vcp_keeps_invalid_latest_when_backfill_cannot_resolve_date(monkeypatch, tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    latest = data_dir / "vcp_signals_latest.json"
+    csv_path = data_dir / "signals_log.csv"
+    latest.write_bytes(b'{"date": "2026-12-01", "signals":')
+    csv_path.write_text("ticker,signal_date,score\n", encoding="utf-8")
+    before = (latest.read_bytes(), csv_path.read_bytes())
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", _EmptyScreener)
+
+    assert init_data.create_signals_log(target_date="2026-11-30", run_ai=False) is False
+    assert (latest.read_bytes(), csv_path.read_bytes()) == before
+
+
+def test_vcp_keeps_previous_group_when_latest_staging_fails(monkeypatch, tmp_path):
+    from services import result_publication
+
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     latest_path = data_dir / "vcp_signals_latest.json"
+    signals_path = data_dir / "signals_log.csv"
     previous = '{"date": "2026-03-05", "signals": []}'
     latest_path.write_text(previous, encoding="utf-8")
+    original_csv = "ticker,signal_date,score\n"
+    signals_path.write_text(original_csv, encoding="utf-8")
     monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", _EmptyScreener)
 
-    with pytest.raises(TypeError):
-        init_data._write_vcp_signals_latest_payload(
-            target_date="2026-03-06",
-            signals=[{"ticker": "005930"}, {"ticker": "000660", "raw": object()}],
-        )
+    original_write = result_publication._write_durable
 
-    assert latest_path.read_text(encoding="utf-8") == previous
-    assert {p.name for p in data_dir.iterdir()} == {
-        "vcp_signals_latest.json", "vcp_signals_latest.json.lock",
-    }
+    def fail_latest(path, content):
+        if path.name == "1":
+            raise OSError("latest staging failed")
+        original_write(path, content)
+
+    monkeypatch.setattr(result_publication, "_write_durable", fail_latest)
+    assert init_data.create_signals_log(target_date="2026-03-06", run_ai=False) is False
+
+    with result_publication.result_publication_lock(data_dir):
+        assert not (data_dir / ".result-publication.pending").exists()
+        assert latest_path.read_text(encoding="utf-8") == previous
+        assert signals_path.read_text(encoding="utf-8") == original_csv
 
 
 def test_create_signals_log_returns_false_when_latest_replace_fails(monkeypatch, tmp_path):
@@ -842,7 +918,7 @@ def test_get_last_trading_date_warns_and_strict_raises_when_unconfirmed(monkeypa
     ref = datetime.datetime(2026, 9, 27)  # 일요일 → 금요일 09-25
 
     with caplog.at_level("WARNING"):
-        assert init_data.get_last_trading_date(reference_date=ref)[0] == "20260925"
+        assert init_data.get_last_trading_date(reference_date=ref)[0] == "20260923"
     assert any(r.levelname == "WARNING" and "개장일 미확인" in r.getMessage() for r in caplog.records)
     with pytest.raises(RuntimeError):
         init_data.get_last_trading_date(reference_date=ref, strict=True)
@@ -1543,6 +1619,40 @@ def test_toss_trend_rows_drop_missing_fields_but_keep_real_zero(monkeypatch):
     ]
 
 
+def test_institutional_trend_repairs_required_day_beyond_seven_calendar_days(monkeypatch, tmp_path):
+    class _Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 2, 11, 17, 10, tzinfo=tz)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    file_path = data_dir / "all_institutional_trend_data.csv"
+    tickers = ["000001", "069500"]
+    pd.DataFrame({"ticker": tickers}).to_csv(data_dir / "korean_stocks_list.csv", index=False)
+    required = {"2027-02-02", "2027-02-03", "2027-02-04", "2027-02-05", "2027-02-10"}
+    pd.DataFrame([
+        {"date": day, "ticker": ticker, "foreign_buy": 1, "inst_buy": 1}
+        for day in sorted(required - {"2027-02-02"}) for ticker in tickers
+    ]).to_csv(file_path, index=False)
+    calls = []
+    def collect(day, _end, _market, investor):
+        calls.append((day, investor))
+        return pd.DataFrame({"순매수거래대금": [1, 1]}, index=tickers)
+
+    fake_pykrx = types.ModuleType("pykrx")
+    fake_pykrx.stock = types.SimpleNamespace(get_market_net_purchases_of_equities_by_ticker=collect)
+    monkeypatch.setitem(sys.modules, "pykrx", fake_pykrx)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data, "datetime", _Clock)
+    monkeypatch.setattr(init_data, "selection_supply_window", lambda _date: required)
+    monkeypatch.setattr(init_data.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(init_data, "get_last_trading_date", lambda **_: ("20270210", datetime.datetime(2027, 2, 10)))
+    assert init_data.create_institutional_trend(target_date="2027-02-10") is True
+    assert calls == [("20270202", "외국인"), ("20270202", "기관합계")]
+    assert set(pd.read_csv(file_path)["date"]) == required
+
+
 def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window(monkeypatch, tmp_path):
     # 창 안의 Toss 근사 날짜와 종목이 모자란 날짜는 pykrx 로 다시 받고, 나머지는 Skip 한다([INFRA-094])
     data_dir = tmp_path / "data"
@@ -1825,15 +1935,23 @@ def test_historical_vcp_analysis_keeps_latest_files(monkeypatch, tmp_path):
     class Analyzer:
         async def analyze_batch(self, signals):
             return {'005930': {'ticker': '005930', 'gemini_recommendation': {'action': 'HOLD', 'confidence': 75, 'reason': '실제 분석 경계 합성 응답'}}}
+    news_calls = []
+    index_dates = []
     class News:
         def __init__(self, *args):
             pass
         async def get_stock_news(self, *args, **kwargs):
+            news_calls.append(args)
             return []
     monkeypatch.setattr('engine.vcp_ai_analyzer.get_vcp_analyzer', Analyzer)
     monkeypatch.setattr('engine.collectors.EnhancedNewsCollector', News)
-    monkeypatch.setattr('pykrx.stock.get_index_ohlcv', lambda *args: pd.DataFrame())
+    def index_data(*args):
+        index_dates.append(args[:2])
+        return pd.DataFrame()
+    monkeypatch.setattr('pykrx.stock.get_index_ohlcv', index_data)
     assert init_data.create_signals_log('2026-02-19', run_ai=True) is True
+    assert news_calls == []
+    assert index_dates == [('20260219', '20260219'), ('20260219', '20260219')]
     assert latest_vcp.read_bytes() == latest_bytes
     for prefix in ['ai_analysis_results', 'kr_ai_analysis']:
         assert (data_dir / f'{prefix}.json').read_text() == 'latest sentinel'
@@ -1860,6 +1978,47 @@ def test_vcp_no_provider_result_does_not_log_save_success(monkeypatch, tmp_path)
     assert not any('분석 완료 및 저장' in message for message,level in logs)
     assert any('기존 캐시 유지' in message and level=='WARNING' for message,level in logs)
     assert not (tmp_path/'data/ai_analysis_results_20260219.json').exists()
+
+
+def test_today_vcp_analysis_fetches_news_and_same_day_indices(monkeypatch, tmp_path):
+    from services.vcp_publication import vcp_ai_publication_fingerprints
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", _DummyScreener)
+    news_calls = []
+    index_dates = []
+
+    class Analyzer:
+        async def analyze_batch(self, signals):
+            return {"005930": {"gemini_recommendation": {
+                "action": "HOLD", "confidence": 75, "reason": "실제 분석 경계 합성 응답",
+            }}}
+
+    class News:
+        def __init__(self, *args):
+            pass
+
+        async def get_stock_news(self, ticker, **kwargs):
+            news_calls.append(ticker)
+            return []
+
+    def index_data(*args):
+        index_dates.append(args[:2])
+        return pd.DataFrame()
+
+    monkeypatch.setattr("engine.vcp_ai_analyzer.get_vcp_analyzer", Analyzer)
+    monkeypatch.setattr("engine.collectors.EnhancedNewsCollector", News)
+    monkeypatch.setattr("pykrx.stock.get_index_ohlcv", index_data)
+    today = datetime.datetime.now(init_data.KST).strftime("%Y-%m-%d")
+
+    assert init_data.create_signals_log(today, run_ai=True) is True
+    assert news_calls == ["005930"]
+    assert index_dates == [(today.replace("-", ""),) * 2] * 2
+    payload = json.loads((tmp_path / "data" / "vcp_signals_latest.json").read_text())
+    assert payload["publication_ai_fingerprints"] == vcp_ai_publication_fingerprints(
+        str(tmp_path / "data"), today, {},
+    )
+    assert payload["publication_ai_fingerprints"]
 
 
 
@@ -2007,10 +2166,6 @@ def test_create_signals_log_keeps_log_bytes_when_write_fails(monkeypatch, tmp_pa
     monkeypatch.setattr("engine.screener.SmartMoneyScreener", screener)
     monkeypatch.setattr("engine.market_gate.MarketGate", _DummyMarketGate)
     monkeypatch.setattr("services.kr_market_data_cache_core.os.fsync", _failing_fsync)
-    # 최신 파일 저장도 fsync 를 거친다. merge 갈래는 그것을 CSV 병합보다 먼저 하므로 비워 둬야
-    # 이 테스트가 병합 쓰기에 닿는다([VCP-058] 리뷰)
-    monkeypatch.setattr(init_data, "_write_vcp_signals_latest_payload", lambda **_: None)
-
     assert init_data.create_signals_log(target_date="2026-02-19", run_ai=False) is False
     assert log_path.read_bytes() == before
     # signals_log.csv.lock 은 [VCP-035] 의 잠금 파일이라 계속 남는다. 임시 파일만 본다

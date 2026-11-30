@@ -60,13 +60,15 @@ def init_gemini_client(providers: list[str], app_config: Any, logger: Any) -> An
         return None
 
 
-def init_gpt_client(providers: list[str], app_config: Any, logger: Any) -> Any:
+def init_gpt_client(
+    providers: list[str], app_config: Any, logger: Any, *, api_key_override: str | None = None,
+) -> Any:
     """GPT(OpenAI) client를 초기화해 반환한다."""
     normalized = normalize_provider_list(providers)
     if "gpt" not in normalized:
         return None
 
-    api_key = app_config.OPENAI_API_KEY
+    api_key = app_config.OPENAI_API_KEY if api_key_override is None else api_key_override
     if not api_key:
         logger.warning("OPENAI_API_KEY가 설정되지 않아 GPT 사용 불가")
         return None

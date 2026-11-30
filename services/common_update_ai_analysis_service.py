@@ -24,7 +24,7 @@ from engine.screening_runtime import resolve_vcp_signals_to_show
 from services.common_env_service import _env_file_lock as ai_analysis_lock
 from services.common_update_pipeline_steps import is_stop_requested, raise_if_stopped
 from services.kr_market_ai_payload_service import normalize_ai_analysis_date as _analysis_date
-from services.kr_market_data_cache_service import atomic_write_text, load_csv_file
+from services.kr_market_data_cache_service import load_csv_file
 
 
 _AI_TARGET_SIGNAL_COLUMNS = {"signal_date", "ticker", "name", "current_price", "entry_price", *AI_PROMPT_NUMERIC_FIELDS}
@@ -123,13 +123,36 @@ def _write_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict
                if isinstance(row, dict) and normalize_ticker(row.get("ticker")) and _valid_recommendations(row)}
     if not updates:
         return 0
-    # 수동 갱신·수집·재분석이 이 파일들을 함께 쓰므로 다시 읽기부터 교체까지 한 잠금 안에 둔다([VCP-052])
-    with ai_analysis_lock(os.path.join(data_dir, "kr_ai_analysis.json")):
-        return _merge_ai_analysis_files(data_dir=data_dir, analysis_date=analysis_date, results=results, updates=updates)
+    from services.result_publication import commit_result_files, result_publication_lock
+    from services.vcp_publication import validate_vcp_ai_publication, vcp_ai_publication_fingerprints
+
+    latest_path = os.path.join(data_dir, "vcp_signals_latest.json")
+    with result_publication_lock(data_dir):
+        with ai_analysis_lock(latest_path):
+            with ai_analysis_lock(os.path.join(data_dir, "kr_ai_analysis.json")):
+                latest = _read_analysis(latest_path) if os.path.exists(latest_path) else None
+                if latest and "publication_ai_fingerprints" in latest:
+                    validate_vcp_ai_publication(data_dir, latest["publication_ai_fingerprints"])
+                writes = _prepare_ai_analysis_files(
+                    data_dir=data_dir, analysis_date=analysis_date, results=results, updates=updates,
+                )
+                if latest and latest.get("date") == analysis_date:
+                    latest["publication_ai_fingerprints"] = vcp_ai_publication_fingerprints(
+                        data_dir, analysis_date, writes,
+                    )
+                    writes["vcp_signals_latest.json"] = json.dumps(
+                        latest, ensure_ascii=False, indent=2, cls=NumpyEncoder,
+                    )
+                elif latest and isinstance(latest.get("publication_ai_fingerprints"), dict):
+                    for filename in latest["publication_ai_fingerprints"]:
+                        writes.pop(filename, None)
+                commit_result_files(data_dir, writes)
+    return len(updates)
 
 
-def _merge_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict[str, Any], updates: dict[str, Any]) -> int:
-    writes = []
+def _prepare_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict[str, Any], updates: dict[str, Any]) -> dict[str, str]:
+    """기존 판정을 보존해 AI 결과의 게시 내용을 준비한다. 호출자는 AI 잠금을 보유한다."""
+    writes = {}
     for prefix in ("ai_analysis_results", "kr_ai_analysis"):
         dated = os.path.join(data_dir, f"{prefix}_{analysis_date.replace('-', '')}.json")
         existing = _read_analysis(dated)
@@ -143,14 +166,12 @@ def _merge_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict
             if key not in {"signals", "generated_at", "signal_date"} and key not in payload:
                 payload[key] = value
         serialized = json.dumps(sanitize_for_json(payload), ensure_ascii=False, indent=2, cls=NumpyEncoder, allow_nan=False)
-        writes.append((dated, serialized))
+        writes[os.path.basename(dated)] = serialized
         undated = os.path.join(data_dir, f"{prefix}.json")
         # 날짜 없는 파일은 최신 자료다. 오늘 분석이거나 그 파일이 같은 날짜를 가리킬 때만 덮는다([VCP-044])
         if analysis_date in (datetime.now().strftime("%Y-%m-%d"), _signal_date_of(undated)):
-            writes.append((undated, serialized))
-    for path, serialized in writes:
-        atomic_write_text(path, serialized)
-    return len(updates)
+            writes[os.path.basename(undated)] = serialized
+    return writes
 
 
 def _select_top_ai_targets(target_df: pd.DataFrame, limit: int) -> pd.DataFrame:
@@ -209,10 +230,31 @@ def run_ai_analysis_step(
             path = os.path.join(data_dir, f"ai_analysis_results_{analysis_date.replace('-', '')}.json")
             cached = _read_analysis(path)
             tickers = {stock["ticker"] for stock in stocks}
-            count = len({normalize_ticker(row.get("ticker")) for row in cached["signals"]
-                         if isinstance(row, dict) and normalize_ticker(row.get("ticker")) in tickers and _valid_recommendations(row)}) if cached.get("signal_date") == analysis_date else 0
-            if not count:
-                raise ValueError("대상 날짜·종목의 유효 VCP 분석 결과가 없습니다.")
+            analyzer = get_vcp_analyzer()
+            required_keys = set()
+            if "gemini" in analyzer.providers and analyzer.gemini_client is not None:
+                required_keys.add("gemini_recommendation")
+            if analyzer.second_provider:
+                required_keys.add("gpt_recommendation")
+            valid_tickers = set()
+            if cached.get("signal_date") == analysis_date and required_keys:
+                for row in cached["signals"]:
+                    if not isinstance(row, dict):
+                        continue
+                    ticker = normalize_ticker(row.get("ticker"))
+                    recommendations = _valid_recommendations(row)
+                    if ticker not in tickers or not required_keys.issubset(recommendations):
+                        continue
+                    if "gpt_recommendation" in required_keys:
+                        gpt = recommendations["gpt_recommendation"]
+                        if (gpt.get("model"), gpt.get("reasoning_effort")) != (
+                            analyzer.gpt_profile.model, analyzer.gpt_profile.effort,
+                        ):
+                            continue
+                    valid_tickers.add(ticker)
+            count = len(valid_tickers)
+            if count != len(tickers):
+                raise ValueError("대상 날짜·종목의 필수 VCP 분석 결과가 누락되었거나 모델 설정과 다릅니다.")
             logger.info("저장된 VCP 분석 결과 재사용: 추가 모델 호출 없음")
             update_item_status("AI Analysis", "done")
             return {"count": count, "reused": True}

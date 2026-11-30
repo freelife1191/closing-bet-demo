@@ -20,6 +20,18 @@ interface SettingsModalProps {
 type Tab = 'profile' | 'api' | 'system' | 'notification';
 
 const ROLE_OPTIONS = ['엔지니어링', '리서치', '디자인', '트레이딩', '학생'];
+const OPENAI_MODELS = [
+  'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol',
+  'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.4-nano',
+];
+const OPENAI_FIELDS = [
+  { label: '종가베팅 리포트', modelKey: 'OPENAI_MODEL', effortKey: 'OPENAI_REASONING_EFFORT', model: 'gpt-6.2-sol', effort: 'medium' },
+  { label: 'VCP 시그널 분석', modelKey: 'VCP_GPT_MODEL', effortKey: 'VCP_GPT_REASONING_EFFORT', model: 'gpt-6.2-sol', effort: 'low' },
+  { label: 'VCP 대체 분석', modelKey: 'VCP_GPT_FALLBACK_MODEL', effortKey: 'VCP_GPT_FALLBACK_REASONING_EFFORT', model: 'gpt-6-luna', effort: 'low' },
+  { label: 'AI 채팅', modelKey: 'CHATBOT_OPENAI_MODEL', effortKey: 'CHATBOT_OPENAI_REASONING_EFFORT', model: 'gpt-6-luna', effort: 'low' },
+  { label: 'VCP AI 상담', modelKey: 'VCP_CONSULT_OPENAI_MODEL', effortKey: 'VCP_CONSULT_OPENAI_REASONING_EFFORT', model: 'gpt-6.2-sol', effort: 'medium' },
+];
+const AI_SELECT_CLASS = 'w-full rounded-lg border border-white/10 bg-[#18181b] p-2 text-sm text-white';
 
 export default function SettingsModal({ isOpen, onClose, profile, onSave }: SettingsModalProps) {
   const router = useRouter();
@@ -995,6 +1007,52 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                       </div>
                     </div>
 
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <label className="space-y-1 text-sm text-gray-300">
+                        <span>AI 채팅·VCP AI 상담 공급자</span>
+                        <select className={AI_SELECT_CLASS} value={envVars.CHATBOT_AI_PROVIDER || 'gemini'}
+                          onChange={event => handleEnvChange('CHATBOT_AI_PROVIDER', event.target.value)}>
+                          <option value="gemini">Google Gemini</option>
+                          <option value="openai">OpenAI GPT</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-sm text-gray-300">
+                        <span>VCP 시그널 AI 공급자</span>
+                        <select className={AI_SELECT_CLASS} value={envVars.VCP_AI_PROVIDERS || 'gemini,gpt'}
+                          onChange={event => handleEnvChange('VCP_AI_PROVIDERS', event.target.value)}>
+                          <option value="gpt">OpenAI GPT</option>
+                          <option value="gemini">Google Gemini</option>
+                          <option value="gemini,gpt">Gemini + GPT</option>
+                          <option value="gemini,gpt,zai">Gemini + GPT, Z.ai 대체 허용</option>
+                          <option value="gpt,zai">GPT, Z.ai 대체 허용</option>
+                        </select>
+                      </label>
+                      {OPENAI_FIELDS.map(field => {
+                        const selectedModel = envVars[field.modelKey] || field.model;
+                        return (
+                          <fieldset key={field.modelKey} className="grid min-w-0 gap-2 rounded-lg border border-white/10 p-3">
+                            <legend className="px-1 text-sm font-semibold text-white">{field.label}</legend>
+                            <label className="text-sm text-gray-300">
+                              <span className="sr-only">{field.label} 모델</span>
+                              <select className={AI_SELECT_CLASS} value={selectedModel}
+                                onChange={event => handleEnvChange(field.modelKey, event.target.value)}>
+                                {!OPENAI_MODELS.includes(selectedModel) && <option value={selectedModel}>{selectedModel}</option>}
+                                {OPENAI_MODELS.map(model => <option key={model}>{model}</option>)}
+                              </select>
+                            </label>
+                            <label className="text-sm text-gray-300">
+                              <span className="sr-only">{field.label} 추론 강도</span>
+                              <select className={AI_SELECT_CLASS} value={envVars[field.effortKey] || field.effort}
+                                onChange={event => handleEnvChange(field.effortKey, event.target.value)}>
+                                <option value="low">낮음 (low)</option>
+                                <option value="medium">보통 (medium)</option>
+                                <option value="high">높음 (high)</option>
+                              </select>
+                            </label>
+                          </fieldset>
+                        );
+                      })}
+                    </div>
                     <div>
                       <label className="block text-xs font-bold text-gray-500 mb-1.5">시스템 프롬프트 / 페르소나</label>
                       <textarea

@@ -112,6 +112,24 @@ export interface KRSignalsResponse {
   source?: string;
   /** 오늘 기준 시그널이 없을 때 백엔드가 내려주는 안내 문구 */
   stale_warning?: string;
+  publication_conflict?: boolean;
+  signal_date?: string | null;
+  input_quality?: {
+    trade_date?: string | null;
+    supply_sources?: string[];
+    approximate?: boolean | null;
+  } | null;
+  screening_stats?: {
+    eligible_count: number;
+    candidate_count: number;
+    analyzed_count: number;
+    skipped_count: number;
+    max_stocks: number;
+  } | null;
+  ai_summary?: {
+    target_count: number;
+    signals_with_recommendation: number;
+  } | null;
 }
 
 export interface KRMarketGate {

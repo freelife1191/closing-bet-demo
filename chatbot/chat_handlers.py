@@ -11,12 +11,19 @@ from typing import Any, Dict, Generator, Optional
 
 from .chat_execution import run_non_stream_response, run_stream_response
 from .response_flow import friendly_error_message
+from .openai_chat import AISettingsSnapshot, stream_openai_response
 
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_target_model_name(bot: Any, model: Optional[str]) -> str:
+def _resolve_target_model_name(bot: Any, model: Optional[str], persona: Optional[str] = None, settings: Optional[dict] = None) -> str:
+    from engine.openai_profiles import resolve_openai_profile
+
+    settings = settings or {}
+    if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+        role = 'vcp_consult' if persona == 'vcp' else 'chat'
+        return resolve_openai_profile(role, settings).model
     return model or getattr(bot, "current_model_name", "gemini-3.7-flash")
 
 
@@ -28,7 +35,9 @@ def _prepare_request(
     files: Optional[list],
     api_key: Optional[str],
     owner_id: Optional[str],
+    ai_settings: Optional[AISettingsSnapshot] = None,
 ) -> tuple[Optional[Any], str, Optional[str], Optional[str], Optional[str]]:
+    extra = {'ai_settings': ai_settings} if ai_settings is not None else {}
     return bot._prepare_chat_request(
         user_message=user_message,
         session_id=session_id,
@@ -36,6 +45,7 @@ def _prepare_request(
         files=files,
         api_key=api_key,
         owner_id=owner_id,
+        **extra,
     )
 
 
@@ -49,9 +59,12 @@ def handle_chat(
     persona: str = None,
     api_key: str = None,
     owner_id: str = None,
+    ai_settings: Optional[AISettingsSnapshot] = None,
 ) -> Dict[str, Any]:
     """비스트림 채팅 처리."""
-    target_model_name = _resolve_target_model_name(bot, model)
+    from engine.openai_profiles import read_ai_settings
+    settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
+    target_model_name = _resolve_target_model_name(bot, model, persona, settings)
     active_client, resolved_session_id, client_error, command_response, command_error = _prepare_request(
         bot=bot,
         user_message=user_message,
@@ -60,13 +73,18 @@ def handle_chat(
         files=files,
         api_key=api_key,
         owner_id=owner_id,
+        ai_settings=settings if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai' else None,
     )
 
     if client_error:
         return {"response": client_error, "session_id": resolved_session_id}
     if command_response is not None:
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            active_client.close()
         return {"response": command_response, "session_id": resolved_session_id}
     if command_error:
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            active_client.close()
         return {"response": command_error, "session_id": resolved_session_id}
 
     try:
@@ -79,13 +97,24 @@ def handle_chat(
             persona=persona,
             owner_id=owner_id,
         )
-        bot_response, usage_metadata = run_non_stream_response(
-            active_client=active_client,
-            target_model_name=target_model_name,
-            api_history=api_history,
-            content_parts=content_parts,
-            normalize_response=bot._normalize_markdown_response,
-        )
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            from engine.openai_profiles import resolve_openai_profile
+            profile = resolve_openai_profile('vcp_consult' if persona == 'vcp' else 'chat', settings)
+            stream = stream_openai_response(active_client, target_model_name, profile.effort, api_history, content_parts, resolved_session_id)
+            while True:
+                try:
+                    next(stream)
+                except StopIteration as finished:
+                    bot_response, usage_metadata = finished.value
+                    break
+        else:
+            bot_response, usage_metadata = run_non_stream_response(
+                active_client=active_client,
+                target_model_name=target_model_name,
+                api_history=api_history,
+                content_parts=content_parts,
+                normalize_response=bot._normalize_markdown_response,
+            )
         bot._persist_chat_history(resolved_session_id, user_message, files, bot_response)
         return {
             "response": bot_response,
@@ -94,6 +123,8 @@ def handle_chat(
         }
     except Exception as error:
         logger.error("Chat handler error: %s", error)
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            return {'response': f'⚠️ {error}' if isinstance(error, ValueError) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'session_id': resolved_session_id}
         return {
             "response": friendly_error_message(
                 str(error),
@@ -101,6 +132,11 @@ def handle_chat(
             ),
             "session_id": resolved_session_id,
         }
+    finally:
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            close = getattr(active_client, 'close', None)
+            if close:
+                close()
 
 
 def _command_stream_terminal_event(
@@ -132,9 +168,12 @@ def handle_chat_stream(
     persona: str = None,
     api_key: str = None,
     owner_id: str = None,
+    ai_settings: Optional[AISettingsSnapshot] = None,
 ) -> Generator[Dict[str, Any], None, None]:
     """스트림 채팅 처리."""
-    target_model_name = _resolve_target_model_name(bot, model)
+    from engine.openai_profiles import read_ai_settings
+    settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
+    target_model_name = _resolve_target_model_name(bot, model, persona, settings)
     active_client, resolved_session_id, client_error, command_response, command_error = _prepare_request(
         bot=bot,
         user_message=user_message,
@@ -143,12 +182,15 @@ def handle_chat_stream(
         files=files,
         api_key=api_key,
         owner_id=owner_id,
+        ai_settings=settings if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai' else None,
     )
 
     if client_error:
         yield {"error": client_error, "session_id": resolved_session_id, "done": True}
         return
     if command_response is not None or command_error:
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            active_client.close()
         for event in _command_stream_terminal_event(
             session_id=resolved_session_id,
             command_response=command_response,
@@ -168,16 +210,22 @@ def handle_chat_stream(
             owner_id=owner_id,
         )
 
-        bot_response, usage_metadata, stream_error = yield from run_stream_response(
-            active_client=active_client,
-            target_model_name=target_model_name,
-            api_history=api_history,
-            content_parts=content_parts,
-            session_id=resolved_session_id,
-            user_id=bot.user_id,
-            logger=logger,
-            normalize_response=bot._normalize_markdown_response,
-        )
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            from engine.openai_profiles import resolve_openai_profile
+            profile = resolve_openai_profile('vcp_consult' if persona == 'vcp' else 'chat', settings)
+            bot_response, usage_metadata = yield from stream_openai_response(active_client, target_model_name, profile.effort, api_history, content_parts, resolved_session_id)
+            stream_error = None
+        else:
+            bot_response, usage_metadata, stream_error = yield from run_stream_response(
+                active_client=active_client,
+                target_model_name=target_model_name,
+                api_history=api_history,
+                content_parts=content_parts,
+                session_id=resolved_session_id,
+                user_id=bot.user_id,
+                logger=logger,
+                normalize_response=bot._normalize_markdown_response,
+            )
 
         if stream_error:
             yield {"error": stream_error, "session_id": resolved_session_id, "done": True}
@@ -189,6 +237,10 @@ def handle_chat_stream(
         yield {"done": True, "session_id": resolved_session_id}
     except Exception as error:
         logger.error("Chat stream handler error: %s", error)
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            message = f'⚠️ {error}' if isinstance(error, ValueError) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.'
+            yield {'error': message, 'session_id': resolved_session_id, 'done': True}
+            return
         yield {
             "error": friendly_error_message(
                 str(error),
@@ -197,6 +249,11 @@ def handle_chat_stream(
             "session_id": resolved_session_id,
             "done": True,
         }
+    finally:
+        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            close = getattr(active_client, 'close', None)
+            if close:
+                close()
 
 
 __all__ = [

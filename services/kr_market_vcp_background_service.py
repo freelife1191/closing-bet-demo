@@ -87,6 +87,7 @@ def run_vcp_background_pipeline(
             run_ai=True,
             max_stocks=effective_max_stocks,
             eligible_tickers=quality.eligible_tickers,
+            input_quality=quality.report_metadata(),
         )
         if not saved:
             # 스크리너 예외·병합 실패·정리 실패는 전부 False 다([VCP-028]·[VCP-029]). 시그널이 있었는데

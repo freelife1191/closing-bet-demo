@@ -227,9 +227,14 @@ def run_vcp_signals_step(
     shared_state: Any,
     logger: Any,
     eligible_tickers: frozenset[str] | None = None,
+    input_quality: dict[str, object] | None = None,
 ) -> pd.DataFrame | None:
     def _execute() -> pd.DataFrame | bool | None:
-        options = {"eligible_tickers": eligible_tickers} if eligible_tickers is not None else {}
+        options: dict[str, Any] = {}
+        if eligible_tickers is not None:
+            options["eligible_tickers"] = eligible_tickers
+        if input_quality is not None:
+            options["input_quality"] = input_quality
         vcp_df = init_data.create_signals_log(target_date, **options)
         if vcp_df is False:
             return False

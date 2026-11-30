@@ -162,6 +162,7 @@ def run_background_update_pipeline(
                     init_data=init_data,
                     target_date=input_quality.trade_date,
                     eligible_tickers=input_quality.eligible_tickers,
+                    input_quality=input_quality.report_metadata(),
                     update_item_status=update_item_status,
                     shared_state=shared_state,
                     logger=logger,

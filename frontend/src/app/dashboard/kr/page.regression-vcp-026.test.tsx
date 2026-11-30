@@ -65,4 +65,11 @@ describe('[VCP-026] 홈 오늘의 시그널 기준일', () => {
     expect(await screen.findByText('VCP + 외국인 순매수')).toBeInTheDocument();
     expect(screen.queryByText(/최신 저장분/)).toBeNull();
   });
+
+  it('시그널 조회 실패를 0건으로 표시하지 않는다', async () => {
+    mockGetSignals.mockRejectedValue(new Error('network'));
+    render(<KRDashboardPage />);
+
+    expect(await screen.findByText('시그널 조회 실패')).toBeInTheDocument();
+  });
 });

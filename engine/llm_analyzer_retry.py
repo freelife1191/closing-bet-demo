@@ -214,9 +214,10 @@ class GeminiRetryStrategy(LLMRetryStrategy):
 class OpenAIReportStrategy(LLMRetryStrategy):
     """OpenAI Responses API를 통한 리포트 생성."""
 
-    def __init__(self, client: Any, model: str) -> None:
+    def __init__(self, client: Any, model: str, reasoning_effort: str | None = None) -> None:
         self.client = client
         self.model = model
+        self.reasoning_effort = reasoning_effort
 
     async def execute(self, prompt: str, timeout: float, model: str) -> str:
         """기존 분석기의 호출 제한 안에서 응답 텍스트를 반환한다."""
@@ -228,6 +229,7 @@ class OpenAIReportStrategy(LLMRetryStrategy):
                 input=prompt,
                 store=False,
                 timeout=timeout,
+                **({"reasoning": {"effort": self.reasoning_effort}} if self.reasoning_effort else {}),
             ),
             timeout=timeout,
         )

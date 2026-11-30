@@ -585,6 +585,9 @@ def build_vcp_prompt(stock_name: str, stock_data: dict[str, Any]) -> str:
         key: "N/A" if safe_optional_float(stock_data.get(key)) is None else stock_data[key]
         for key in ("foreign_5d", "inst_5d", "foreign_1d", "inst_1d")
     }
+    signal_date = str(stock_data.get("signal_date") or "").strip()
+    day_label = "기준일" if signal_date else "오늘"
+    date_line = f"- 분석 기준일: {signal_date}\n" if signal_date else ""
     score = stock_data.get("score", "N/A")
     vcp_score = stock_data.get("vcp_score", "N/A")
     score_lines = [f"- 종합 시그널 점수: {score}점"]
@@ -599,14 +602,14 @@ def build_vcp_prompt(stock_name: str, stock_data: dict[str, Any]) -> str:
 
 [종목 정보]
 - 종목명: {stock_name}
-- 현재가: {stock_data.get('current_price', 'N/A')}
+{date_line}- 현재가: {stock_data.get('current_price', 'N/A')}
 {score_block}
 - 수축 비율: {stock_data.get('contraction_ratio', 'N/A')}
 - 외국인 5일 순매수: {supply['foreign_5d']}주
 - 기관 5일 순매수: {supply['inst_5d']}주
-- 외국인 1일(오늘) 순매수: {supply['foreign_1d']}주
-- 기관 1일(오늘) 순매수: {supply['inst_1d']}주
-(주의: 5일 누적과 오늘의 수급 방향이 다를 경우, 오늘의 변화를 중요하게 고려하십시오)
+- 외국인 1일({day_label}) 순매수: {supply['foreign_1d']}주
+- 기관 1일({day_label}) 순매수: {supply['inst_1d']}주
+(주의: 5일 누적과 {day_label}의 수급 방향이 다를 경우, {day_label}의 변화를 중요하게 고려하십시오)
 (주의: 점수의 절대 임계값을 임의로 가정하지 말고, 제공된 숫자의 상대적 강약과 다른 지표와의 조합을 중심으로 해석하십시오)
 
 [분석 요청]

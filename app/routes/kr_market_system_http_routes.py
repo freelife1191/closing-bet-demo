@@ -9,12 +9,14 @@ Market Gate/재분석/갱신 상태 라우트 등록을 담당한다.
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from typing import Any
 
 from flask import jsonify, request
 
 from app.routes.route_execution import execute_json_route as _execute_json_route
 from app.routes.route_guards import require_admin
+from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
 _COMMON_UPDATE_HANDLERS: tuple[Callable[[], dict[str, Any]], Callable[[list[str]], None], Callable[..., None]] | None = None
 
 
@@ -34,6 +36,12 @@ def _resolve_common_update_handlers() -> tuple[
             run_background_update,
         )
     return _COMMON_UPDATE_HANDLERS
+
+
+def _update_data_dir() -> str:
+    from .common import UPDATE_STATUS_FILE
+
+    return os.path.dirname(UPDATE_STATUS_FILE) or "data"
 
 
 def register_system_routes(
@@ -149,14 +157,18 @@ def _register_refresh_route(
             load_update_status, start_update, run_background_update = _resolve_common_update_handlers()
 
             items_list = ['Market Gate', 'AI Analysis']
-            status_code, payload = deps["launch_background_update_job"](
-                items_list=items_list,
-                target_date=target_date,
-                load_update_status=load_update_status,
-                start_update=start_update,
-                run_background_update=run_background_update,
-                logger=logger,
-            )
+            data_dir = _update_data_dir()
+            with closing_entry_lock(data_dir):
+                if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                    return jsonify({"status": "error", "message": "Already running"}), 409
+                status_code, payload = deps["launch_background_update_job"](
+                    items_list=items_list,
+                    target_date=target_date,
+                    load_update_status=load_update_status,
+                    start_update=start_update,
+                    run_background_update=run_background_update,
+                    logger=logger,
+                )
             if status_code == 200:
                 payload['message'] = '데이터 갱신 작업이 백그라운드에서 시작되었습니다.'
             return jsonify(payload), int(status_code)
@@ -193,14 +205,18 @@ def _register_init_data_route(
             target_date = req_data.get('target_date', None)
             load_update_status, start_update, run_background_update = _resolve_common_update_handlers()
 
-            status_code, payload = deps["launch_init_data_update"](
-                data_type=data_type,
-                target_date=target_date,
-                load_update_status=load_update_status,
-                start_update=start_update,
-                run_background_update=run_background_update,
-                logger=logger,
-            )
+            data_dir = _update_data_dir()
+            with closing_entry_lock(data_dir):
+                if get_scheduler_runtime_status(data_dir=data_dir).get("is_data_scheduling_running"):
+                    return jsonify({"status": "error", "message": "Already running"}), 409
+                status_code, payload = deps["launch_init_data_update"](
+                    data_type=data_type,
+                    target_date=target_date,
+                    load_update_status=load_update_status,
+                    start_update=start_update,
+                    run_background_update=run_background_update,
+                    logger=logger,
+                )
             return jsonify(payload), int(status_code)
 
         return _execute_json_route(

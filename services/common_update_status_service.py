@@ -483,8 +483,9 @@ def load_update_status(
     return loaded_status
 
 
-def save_update_status(*, status: Dict[str, Any], update_status_file: str, logger) -> None:
+def save_update_status(*, status: Dict[str, Any], update_status_file: str, logger) -> bool:
     """상태 파일 저장 (Atomic Write)."""
+    saved = False
     try:
         _ensure_parent_dir(update_status_file)
         tmp_file = update_status_file + ".tmp"
@@ -493,6 +494,7 @@ def save_update_status(*, status: Dict[str, Any], update_status_file: str, logge
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_file, update_status_file)
+        saved = True
         cache_key = _normalize_update_status_file_key(update_status_file)
         signature = _status_file_signature(update_status_file)
         if signature is not None:
@@ -508,6 +510,7 @@ def save_update_status(*, status: Dict[str, Any], update_status_file: str, logge
         )
     except Exception as error:
         logger.error(f"Failed to save update status: {error}")
+    return saved
 
 
 @contextmanager
@@ -564,21 +567,26 @@ def start_update(
             # 상태를 그대로 두면 남은 stopRequested 를 앞 실행의 감시가 읽고 멈춘다
             logger.warning("Update start refused: a previous update is still running in this worker")
             return False
-        shared_state.STOP_REQUESTED = False
         status = _read_status_file(update_status_file, logger)
+        if status.get("stopRequested", False):
+            logger.warning("Update start refused: a stopped update is still finishing")
+            return False
         status["isRunning"] = True
         status["stopRequested"] = False
         status["startTime"] = datetime.now().isoformat()
         # [INFRA-107] 기동 초기화가 소유 워커 생존을 판정한다. 마스터 pid 는 재부팅 뒤 pid 재사용을 거른다
         status["ownerPid"] = os.getpid()
         status["ownerPpid"] = os.getppid()
-        shared_state.LOCAL_RUN_START_TIME = status["startTime"]
-        # [INFRA-104] 스레드가 파이프라인에 들어가기 전에도 같은 워커의 재시작을 거부하도록 여기서 켠다.
-        # 파이프라인의 finally 가 끈다. ponytail: thread.start() 가 실패하면 이 워커는 재기동까지 시작을 거부한다
-        shared_state.LOCAL_PIPELINE_ACTIVE = True
         status["items"] = [{"name": name, "status": "pending"} for name in items_list]
         status["currentItem"] = None
-        save_update_status(status=status, update_status_file=update_status_file, logger=logger)
+        if not save_update_status(status=status, update_status_file=update_status_file, logger=logger):
+            logger.error("Update start refused: failed to save run claim")
+            return False
+        shared_state.STOP_REQUESTED = False
+        shared_state.LOCAL_RUN_START_TIME = status["startTime"]
+        # 파이프라인에 진입하기 전에도 같은 워커의 재시작을 거부한다.
+        # ponytail: thread.start() 실패 시 이 워커는 재기동까지 시작을 거부한다
+        shared_state.LOCAL_PIPELINE_ACTIVE = True
         return True
 
 
@@ -609,12 +617,13 @@ def reset_orphaned_update_status(*, update_status_file: str, logger) -> bool:
     """기동 때 주인이 사라진 실행 상태만 내린다. 다른 워커가 살아서 돌리는 실행은 그대로 둔다."""
     with _status_file_lock(update_status_file, logger):
         status = _read_status_file(update_status_file, logger)
-        if not status.get("isRunning", False):
+        if not status.get("isRunning", False) and not status.get("stopRequested", False):
             return False
         if owned_by_live_sibling(status):
             logger.info(f"Startup reset skipped: update owned by live worker {status.get('ownerPid')}")
             return False
         status["isRunning"] = False
+        status["stopRequested"] = False
         status["items"] = []
         save_update_status(status=status, update_status_file=update_status_file, logger=logger)
         return True
@@ -656,6 +665,9 @@ def stop_update(
         # [INFRA-097] 작업은 다른 워커에서 돌 수 있으므로 이 워커의 플래그가 아니라 공유 상태에 남긴다.
         # 작업을 돌리는 워커의 감시 스레드(run_background_update_pipeline)가 그 워커의 플래그를 켠다
         status = _read_status_file(update_status_file, logger)
+        if not status.get("isRunning", False) and not status.get("stopRequested", False):
+            logger.info("Stop request skipped: no update is running")
+            return
         status["isRunning"] = False
         status["stopRequested"] = True
         status["currentItem"] = None
@@ -683,6 +695,10 @@ def finish_update(
             # [INFRA-098] 중단된 사이 다른 워커에서 새 실행이 시작됐다. 그 상태를 끝내는 것은 새 실행의 몫이다
             logger.info("Finish skipped for replaced run")
             return
+        if start_time is None and status.get("stopRequested", False):
+            logger.info("Finish skipped: cancelled run has not confirmed termination")
+            return
         status["isRunning"] = False
+        status["stopRequested"] = False
         status["currentItem"] = None
         save_update_status(status=status, update_status_file=update_status_file, logger=logger)

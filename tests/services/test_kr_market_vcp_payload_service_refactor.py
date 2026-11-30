@@ -7,6 +7,7 @@ KR Market VCP Payload Service SQLite 캐시 회귀 테스트
 from __future__ import annotations
 
 import logging
+import json
 import os
 import sqlite3
 import threading
@@ -49,6 +50,87 @@ def _write_signals_csv(tmp_path, signal_date: str, **overrides) -> None:
             }
         ]
     ).to_csv(tmp_path / "signals_log.csv", index=False)
+
+
+def test_latest_successful_empty_result_does_not_show_previous_signals(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-03", status="OPEN", is_vcp=True)
+    (tmp_path / "vcp_signals_latest.json").write_text(json.dumps({
+        "date": "2026-03-04", "signals": [], "input_quality": {"trade_date": "2026-03-04"},
+    }), encoding="utf-8")
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-empty")
+    kwargs["load_json_file"] = lambda name, **_: json.loads((tmp_path / name).read_text()) if (tmp_path / name).exists() else {}
+
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload["signals"] == []
+    assert payload["signal_date"] == "2026-03-04"
+    assert payload["input_quality"]["trade_date"] == "2026-03-04"
+
+
+def test_previous_empty_metadata_does_not_hide_new_csv_for_same_session(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    (tmp_path / "vcp_signals_latest.json").write_text(
+        json.dumps({"date": "2026-03-04", "signals": []}), encoding="utf-8",
+    )
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-republish")
+    kwargs["req_date"] = "2026-03-04"
+
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload["count"] == 1
+    assert payload["source"] == "signals_log.csv"
+    assert payload["publication_conflict"] is True
+    assert "일치하지" in payload["stale_warning"]
+
+
+def test_latest_reports_different_tickers_between_csv_and_metadata(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    (tmp_path / "vcp_signals_latest.json").write_text(json.dumps({
+        "date": "2026-03-04", "signals": [{"ticker": "000660"}],
+        "input_quality": {"trade_date": "2026-03-04"},
+    }), encoding="utf-8")
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-conflict")
+
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload["signals"][0]["ticker"] == "005930"
+    assert payload["publication_conflict"] is True
+    assert "input_quality" not in payload
+    assert "일치하지" in payload["stale_warning"]
+
+
+def test_latest_reports_incomplete_metadata_for_same_day(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    (tmp_path / "vcp_signals_latest.json").write_text(
+        json.dumps({"date": "2026-03-04"}), encoding="utf-8",
+    )
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-incomplete")
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload["publication_conflict"] is True
+    assert "일치하지" in payload["stale_warning"]
+
+
+def test_newer_csv_than_latest_metadata_is_reported(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    (tmp_path / "vcp_signals_latest.json").write_text(
+        json.dumps({"date": "2026-03-03", "signals": []}), encoding="utf-8",
+    )
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-latest-old")
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload["publication_conflict"] is True
+    assert payload["signals"][0]["ticker"] == "005930"
+
+
+def test_closed_signal_is_still_counted_when_checking_publication(tmp_path):
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    frame = pd.read_csv(tmp_path / "signals_log.csv", dtype={"ticker": str})
+    closed = frame.copy()
+    closed.loc[0, "ticker"] = "000660"
+    closed.loc[0, "status"] = "CLOSED"
+    pd.concat([frame, closed], ignore_index=True).to_csv(tmp_path / "signals_log.csv", index=False)
+    (tmp_path / "vcp_signals_latest.json").write_text(json.dumps({
+        "date": "2026-03-04", "signals": [{"ticker": "005930"}, {"ticker": "000660"}],
+    }), encoding="utf-8")
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-closed")
+    payload = vcp_payload_service.build_vcp_signals_payload(**kwargs)
+    assert payload.get("publication_conflict") is not True
 
 
 def _build_payload(
@@ -1059,3 +1141,155 @@ def test_build_vcp_payload_cache_hit_skips_signals_csv_reread(tmp_path):
     assert second["count"] == 1
     assert second.get("stale_warning") is None
     assert len(read_filenames) == reads_after_first
+
+
+def test_publication_fingerprint_detects_score_and_ai_corruption(tmp_path):
+    from services.vcp_publication import vcp_publication_fingerprint
+
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    path = tmp_path / "signals_log.csv"
+    frame = pd.read_csv(path, dtype={"ticker": str})
+    rows = frame.to_dict("records")
+    latest = {"date": "2026-03-04", "signals": rows,
+              "publication_fingerprint": vcp_publication_fingerprint(rows, "2026-03-04")}
+    (tmp_path / "vcp_signals_latest.json").write_text(json.dumps(latest), encoding="utf-8")
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-fingerprint")
+    assert not vcp_payload_service.build_vcp_signals_payload(**kwargs).get("publication_conflict")
+    frame.loc[0, "score"] = 10
+    frame.to_csv(path, index=False)
+    assert vcp_payload_service.build_vcp_signals_payload(**kwargs)["publication_conflict"] is True
+    frame.loc[0, "score"] = 85
+    frame.loc[0, "ai_reason"] = "변경된 이유"
+    frame.to_csv(path, index=False)
+    assert vcp_payload_service.build_vcp_signals_payload(**kwargs)["publication_conflict"] is True
+
+
+def test_reanalysis_updates_csv_latest_and_ai_as_one_publication(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import engine.vcp_ai_analyzer as analyzer_module
+    from services.kr_market_vcp_reanalysis_service import execute_vcp_failed_ai_reanalysis
+    from services.vcp_publication import vcp_publication_fingerprint
+
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True, ai_action="N/A", ai_reason="분석 실패")
+    path = tmp_path / "signals_log.csv"
+    frame = pd.read_csv(path, dtype={"ticker": str})
+    rows = frame.to_dict("records")
+    latest_path = tmp_path / "vcp_signals_latest.json"
+    latest_path.write_text(json.dumps({"date": "2026-03-04", "signals": rows,
+        "publication_fingerprint": vcp_publication_fingerprint(rows, "2026-03-04")}), encoding="utf-8")
+    recommendation = {"action": "BUY", "confidence": 80, "reason": "거래량과 수급이 안정적이며 변동성 수축이 확인됩니다."}
+    class Analyzer:
+        providers = ["gemini"]
+        gemini_client = object()
+        second_provider = None
+        def get_available_providers(self):
+            return ["gemini"]
+        async def analyze_batch(self, stocks):
+            return {"005930": {"gemini_recommendation": recommendation}}
+    monkeypatch.setattr(analyzer_module, "get_vcp_analyzer", lambda: Analyzer())
+    code, payload = execute_vcp_failed_ai_reanalysis(
+        target_date="2026-03-04", signals_df=frame, signals_path=str(path),
+        update_cache_files=lambda *_args: (_ for _ in ()).throw(AssertionError("legacy writer used")),
+        logger=logging.getLogger(__name__),
+    )
+    assert code == 200 and payload["updated_count"] == 1
+    saved = pd.read_csv(path, dtype={"ticker": str}).to_dict("records")
+    latest = json.loads(latest_path.read_text())
+    assert saved[0]["ai_action"] == "BUY"
+    assert latest["publication_fingerprint"] == vcp_publication_fingerprint(saved, "2026-03-04")
+    assert latest["publication_fingerprint"] == vcp_publication_fingerprint(latest["signals"], "2026-03-04")
+    ai = json.loads((tmp_path / "ai_analysis_results_20260304.json").read_text())
+    assert ai["signals"][0]["gemini_recommendation"] == recommendation
+    from services.vcp_publication import validate_vcp_ai_publication
+    validate_vcp_ai_publication(str(tmp_path), latest["publication_ai_fingerprints"])
+
+
+def test_vcp_cache_signature_changes_when_content_replaced_with_same_mtime_and_size(tmp_path):
+    path = tmp_path / "signals_log.csv"
+    path.write_text("abcdef")
+    original = path.stat()
+    before = vcp_signals_cache.build_vcp_signals_cache_signature(data_dir=str(tmp_path), req_date=None, today="2026-03-04")
+    path.write_text("ghijkl")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    after = vcp_signals_cache.build_vcp_signals_cache_signature(data_dir=str(tmp_path), req_date=None, today="2026-03-04")
+    assert before != after
+
+
+def test_publication_detects_gpt_only_ai_payload_tampering(tmp_path):
+    from services.vcp_publication import vcp_ai_publication_fingerprints, vcp_publication_fingerprint
+
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True)
+    rows = pd.read_csv(tmp_path / "signals_log.csv", dtype={"ticker": str}).to_dict("records")
+    ai_path = tmp_path / "ai_analysis_results_20260304.json"
+    ai = {"signal_date": "2026-03-04", "signals": [{"ticker": "005930", "gpt_recommendation": {"action": "BUY", "reason": "원래 GPT 분석"}}]}
+    ai_path.write_text(json.dumps(ai), encoding="utf-8")
+    latest = {"date": "2026-03-04", "signals": rows,
+        "publication_fingerprint": vcp_publication_fingerprint(rows, "2026-03-04"),
+        "publication_ai_fingerprints": vcp_ai_publication_fingerprints(str(tmp_path), "2026-03-04", {})}
+    (tmp_path / "vcp_signals_latest.json").write_text(json.dumps(latest), encoding="utf-8")
+    kwargs = _real_helper_kwargs(tmp_path, now=datetime(2026, 3, 4, 18), logger_name="vcp-ai-fingerprint")
+    kwargs["load_json_file"] = lambda name, **_: json.loads((tmp_path / name).read_text()) if (tmp_path / name).exists() else {}
+    assert not vcp_payload_service.build_vcp_signals_payload(**kwargs).get("publication_conflict")
+    ai["signals"][0]["gpt_recommendation"]["reason"] = "변조된 GPT 분석"
+    ai_path.write_text(json.dumps(ai), encoding="utf-8")
+    assert vcp_payload_service.build_vcp_signals_payload(**kwargs)["publication_conflict"] is True
+
+
+def test_legacy_reanalysis_commits_csv_and_ai_together_without_latest(tmp_path, monkeypatch):
+    import engine.vcp_ai_analyzer as analyzer_module
+    import services.kr_market_vcp_reanalysis_service as service
+
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True, ai_action="N/A", ai_reason="분석 실패")
+    path = tmp_path / "signals_log.csv"
+    frame = pd.read_csv(path, dtype={"ticker": str})
+    recommendation = {"action": "BUY", "confidence": 80, "reason": "수급과 거래량이 안정적으로 유지되어 추가 상승 가능성이 있습니다."}
+    class Analyzer:
+        providers = ["gemini"]
+        gemini_client = object()
+        second_provider = None
+        def get_available_providers(self):
+            return ["gemini"]
+        async def analyze_batch(self, stocks):
+            return {"005930": {"gemini_recommendation": recommendation}}
+    monkeypatch.setattr(analyzer_module, "get_vcp_analyzer", lambda: Analyzer())
+    writes = []
+    commit = service.commit_result_files
+    def capture_commit(directory, files):
+        writes.append(set(files))
+        return commit(directory, files)
+    monkeypatch.setattr(service, "commit_result_files", capture_commit)
+    status, result = service.execute_vcp_failed_ai_reanalysis(
+        target_date="2026-03-04", signals_df=frame, signals_path=str(path),
+        update_cache_files=lambda *_args: 0, logger=logging.getLogger(__name__),
+    )
+    assert status == 200 and result["updated_count"] == 1
+    assert "signals_log.csv" in writes[0] and "ai_analysis_results_20260304.json" in writes[0]
+
+
+def test_reanalysis_rejects_new_batch_score_changed_during_ai_call(tmp_path, monkeypatch):
+    import engine.vcp_ai_analyzer as analyzer_module
+    import services.kr_market_vcp_reanalysis_service as service
+
+    _write_signals_csv(tmp_path, "2026-03-04", status="OPEN", is_vcp=True, ai_action="N/A", ai_reason="분석 실패")
+    path = tmp_path / "signals_log.csv"
+    frame = pd.read_csv(path, dtype={"ticker": str})
+    recommendation = {"action": "BUY", "confidence": 80, "reason": "수급과 거래량이 안정적으로 유지되어 추가 상승 가능성이 있습니다."}
+    class Analyzer:
+        providers = ["gemini"]
+        gemini_client = object()
+        second_provider = None
+        def get_available_providers(self):
+            return ["gemini"]
+        async def analyze_batch(self, stocks):
+            replacement = pd.read_csv(path, dtype={"ticker": str})
+            replacement.loc[0, "score"] = 22
+            replacement.to_csv(path, index=False)
+            return {"005930": {"gemini_recommendation": recommendation}}
+    monkeypatch.setattr(analyzer_module, "get_vcp_analyzer", lambda: Analyzer())
+    status, result = service.execute_vcp_failed_ai_reanalysis(
+        target_date="2026-03-04", signals_df=frame, signals_path=str(path),
+        update_cache_files=lambda *_args: 0, logger=logging.getLogger(__name__),
+    )
+    assert status == 500 and result["status"] == "error"
+    assert pd.read_csv(path)["score"].iloc[0] == 22
+    assert not (tmp_path / "ai_analysis_results_20260304.json").exists()
