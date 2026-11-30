@@ -11,6 +11,7 @@ import sys
 import types
 
 import pandas as pd
+import pytest
 
 from services.common_update_pipeline_steps import (
     run_institutional_trend_step,
@@ -255,6 +256,11 @@ def test_run_daily_prices_step_errors_when_all_dates_missing(tmp_path, monkeypat
     assert _run_daily_prices_with_dates(tmp_path, monkeypatch, [None, None])[-1] == ("Daily Prices", "error")
 
 
+def test_run_daily_prices_step_does_not_substitute_a_later_date(tmp_path, monkeypatch):
+    statuses = _run_daily_prices_with_dates(tmp_path, monkeypatch, ["2026-03-05"])
+    assert statuses[-1] == ("Daily Prices", "error")
+
+
 def test_run_daily_prices_step_ignores_invalid_dates_in_stale_check(tmp_path, monkeypatch):
     # [INFRA-113] 결측·형식 오류는 비교에서 빠지고 유효 날짜 03-03 < 03-04 로 stale 이다
     statuses = _run_daily_prices_with_dates(tmp_path, monkeypatch, ["2026-03-03", None, "abc"])
@@ -291,11 +297,17 @@ def test_run_vcp_signals_step_returns_dataframe_and_marks_done(monkeypatch):
     assert statuses == [("VCP Signals", "running"), ("VCP Signals", "done")]
 
 
-def test_run_ai_jongga_v2_step_marks_only_ai_jongga_status(monkeypatch):
+@pytest.mark.parametrize(
+    ("result", "expected_status"),
+    [(types.SimpleNamespace(signals=[]), "done"), (None, "error")],
+)
+def test_run_ai_jongga_v2_step_distinguishes_empty_selection_from_missing_result(
+    monkeypatch, result, expected_status
+):
     statuses: list[tuple[str, str]] = []
 
     async def _run_screener(*_a, **_k):
-        return None
+        return result
 
     fake_generator = types.ModuleType("engine.generator")
     fake_generator.run_screener = _run_screener
@@ -308,4 +320,4 @@ def test_run_ai_jongga_v2_step_marks_only_ai_jongga_status(monkeypatch):
         logger=_logger(),
     )
 
-    assert statuses == [("AI Jongga V2", "running"), ("AI Jongga V2", "done")]
+    assert statuses == [("AI Jongga V2", "running"), ("AI Jongga V2", expected_status)]

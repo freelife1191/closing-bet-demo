@@ -143,3 +143,4 @@ class ScreenerResult:
     market_status: Dict[str, Any]
     market_summary: str
     trending_themes: List[str]
+    input_quality: Optional[Dict[str, Any]] = None

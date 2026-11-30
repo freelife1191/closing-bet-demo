@@ -9,8 +9,11 @@ KR Market Route Service
 from __future__ import annotations
 
 import logging
+import os
 import sys
+from datetime import datetime
 from typing import Any, Callable
+from services.selection_input_quality import KST, require_selection_inputs
 
 from services.kr_market_analytics_service import (
     build_backtest_summary_payload,
@@ -84,6 +87,8 @@ def run_jongga_v2_background_pipeline(
     if target_date:
         logger.info(f"[테스트 모드] 지정 날짜 기준 분석: {target_date}")
 
+    data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+    quality = require_selection_inputs(data_dir, target_date)
     _reload_engine_submodules()
 
     from engine.generator import run_screener
@@ -92,12 +97,14 @@ def run_jongga_v2_background_pipeline(
         run_screener(
             capital=capital,
             markets=selected_markets,
-            target_date=target_date,
+            target_date=quality.trade_date,
+            input_quality=quality.report_metadata(),
+            eligible_tickers=quality.eligible_tickers,
         ),
         logger=logger,
     )
 
-    if result:
+    if result and quality.trade_date == datetime.now(KST).date().isoformat():
         _send_jongga_notification_from_result(result, logger)
 
     logger.info("[Background] Jongga V2 Engine Completed Successfully.")

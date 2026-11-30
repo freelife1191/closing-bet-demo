@@ -18,6 +18,7 @@ from engine.market_schedule import MarketSchedule
 from services.common_update_status_service import _status_file_lock
 from services.kr_market_jongga_runtime_service import read_v2_status_uncached, write_v2_status
 from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+from services.selection_input_quality import KST, SelectionInputQuality, require_selection_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +72,12 @@ def _wait_and_claim_v2_run() -> bool:
     return False
 
 
-def run_jongga_v2_analysis(test_mode: bool = False, send_notification: bool = True) -> bool:
+def run_jongga_v2_analysis(
+    test_mode: bool = False, send_notification: bool = True, *,
+    selection: SelectionInputQuality | None = None,
+) -> bool:
     """장 마감 후 AI 종가베팅 분석."""
-    now = datetime.now()
+    now = datetime.now(KST)
 
     if not test_mode and not MarketSchedule.is_market_open(now.date()):
         set_scheduler_runtime_status(jongga_scheduling_running=False)
@@ -90,7 +94,8 @@ def run_jongga_v2_analysis(test_mode: bool = False, send_notification: bool = Tr
         if not claimed:
             return False
         init_data_functions = _load_init_data_functions()
-        analysis_ok = init_data_functions["create_jongga_v2_latest"]()
+        options = {"selection": selection} if selection is not None else {}
+        analysis_ok = init_data_functions["create_jongga_v2_latest"](**options)
         if analysis_ok is False:
             logger.error("[Scheduler] 종가베팅 결과 생성 실패 감지")
             return False
@@ -113,7 +118,7 @@ def run_jongga_v2_analysis(test_mode: bool = False, send_notification: bool = Tr
 
 def run_daily_closing_analysis(test_mode: bool = False) -> None:
     """장 마감 후 전체 데이터 수집 및 분석."""
-    now = datetime.now()
+    now = datetime.now(KST)
 
     if not test_mode and not MarketSchedule.is_market_open(now.date()):
         set_scheduler_runtime_status(
@@ -153,15 +158,29 @@ def run_daily_closing_analysis(test_mode: bool = False) -> None:
         if inst_ok is False:
             logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
 
+        failed_inputs = [
+            name for name, result in (("일별 주가", prices_ok), ("기관/외인 수급", inst_ok))
+            if result is False
+        ]
+        if failed_inputs:
+            logger.error(
+                "[Scheduler] 장 마감 정기 분석 부분 실패: %s. 분석과 알림을 보류합니다.",
+                ", ".join(failed_inputs),
+            )
+            return
+
+        input_quality = require_selection_inputs("data", now.date().isoformat())
         set_scheduler_runtime_status(vcp_scheduling_running=True)
         logger.info("[Scheduler] VCP 시그널 분석...")
-        vcp_ok = init_data_functions["create_signals_log"](run_ai=True)
+        vcp_ok = init_data_functions["create_signals_log"](
+            target_date=input_quality.trade_date, run_ai=True, eligible_tickers=input_quality.eligible_tickers,
+        )
         if vcp_ok is False:
             logger.error("[Scheduler] VCP 시그널 분석 실패 감지")
         set_scheduler_runtime_status(vcp_scheduling_running=False)
 
         logger.info(">>> [Scheduler] Chaining: 데이터 수집·VCP 단계 처리 후 AI 종가베팅 분석 즉시 시작")
-        jongga_ok = run_jongga_v2_analysis(test_mode=test_mode, send_notification=False)
+        jongga_ok = run_jongga_v2_analysis(test_mode=test_mode, send_notification=False, selection=input_quality)
 
         if jongga_ok:
             init_data_functions["send_jongga_notification"]()
@@ -172,8 +191,6 @@ def run_daily_closing_analysis(test_mode: bool = False) -> None:
         failed_steps = [
             name
             for name, failed in (
-                ("일별 주가", prices_ok is False),
-                ("기관/외인 수급", inst_ok is False),
                 ("VCP", vcp_ok is False),
                 ("종가베팅", not jongga_ok),
             )

@@ -90,7 +90,7 @@ def run_jongga_news_reanalysis_batch(
     if not items_to_analyze:
         raise ValueError("분석 대상 종목들에 뉴스가 없어 분석할 수 없습니다.")
 
-    is_analysis_llm = analyzer.provider == "gemini"
+    is_analysis_llm = analyzer.provider in {"gemini", "openai"}
     chunk_size = app_config.ANALYSIS_LLM_CHUNK_SIZE if is_analysis_llm else app_config.LLM_CHUNK_SIZE
     chunks = [items_to_analyze[i : i + chunk_size] for i in range(0, len(items_to_analyze), chunk_size)]
 
@@ -137,19 +137,27 @@ def run_jongga_news_reanalysis_batch(
             if chunk_result:
                 results_map.update(chunk_result)
     finally:
-        loop.close()
-        asyncio.set_event_loop(None)
+        try:
+            if analyzer.provider == "openai":
+                loop.run_until_complete(analyzer.close())
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
 
     return results_map
 
 
-def persist_reanalyze_payload(latest_file: Path, data: dict[str, Any]) -> None:
+def persist_reanalyze_payload(latest_file: Path, data: dict[str, Any]) -> bool:
     """재분석 반영 결과를 파일로 저장한다."""
-    data["updated_at"] = datetime.now().isoformat()
-    atomic_write_text(
-        str(latest_file),
-        json.dumps(data, indent=2, ensure_ascii=False),
-    )
+    from services.common_env_service import _env_file_lock
+
+    with _env_file_lock(str(latest_file.parent / "jongga_v2_latest.json")):
+        saved = _load_json_dict(latest_file)
+        if not saved or any(saved.get(key) != data.get(key) for key in ("date", "updated_at")):
+            return False
+        payload = {**data, "updated_at": datetime.now().isoformat()}
+        atomic_write_text(str(latest_file), json.dumps(payload, indent=2, ensure_ascii=False))
+        return True
 
 
 def _load_json_dict(path: Path, logger: logging.Logger | None = None) -> dict[str, Any]:
@@ -216,11 +224,12 @@ def execute_jongga_gemini_reanalysis(
             all_signals=all_signals,
             results_map=results_map,
         )
-        persist_reanalyze_payload(latest_file=latest_file, data=data)
+        if not persist_reanalyze_payload(latest_file=latest_file, data=data):
+            return 409, {"status": "error", "error": "재분석 중 리포트가 변경됐습니다. 다시 조회해 주세요."}
 
         return 200, {
             "status": "success",
-            "message": f"{updated_count}개 종목의 Gemini 분석이 완료되었습니다.",
+            "message": f"{updated_count}개 종목의 AI 분석이 완료되었습니다.",
         }
     except (FileNotFoundError, ValueError) as e:
         return 404, {"status": "error", "error": str(e)}

@@ -233,6 +233,24 @@ def test_toss_collector_get_prices_batch_merges_chunk_results(monkeypatch):
     assert parsed["000660"]["change_pct"] == 25.0
 
 
+def test_toss_retry_after_longer_than_budget_stops_following_calls(monkeypatch):
+    from types import SimpleNamespace
+
+    collector = TossCollector()
+    urls = []
+
+    def rate_limited(url, **kwargs):
+        urls.append(url)
+        return SimpleNamespace(status_code=429, headers={"Retry-After": "60"})
+
+    monkeypatch.setattr(collector.session, "get", rate_limited)
+    monkeypatch.setattr("engine.toss_collector.time.sleep", lambda *_: None)
+
+    assert collector.get_investor_trend("005930") is None
+    assert collector.get_investor_trend("000660") is None
+    assert len(urls) == 1
+
+
 def test_financial_periods_follow_the_exact_value_row():
     parsed = parse_financials(
         {"result": {"table": [{"period": "2025Q4", "netProfitKrw": -12}, {"period": "2026Q1", "netProfitKrw": 26, "revenueKrw": 100}]}},

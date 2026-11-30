@@ -688,7 +688,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                             {stock}
                             <button
                               onClick={() => handleRemoveStock(stock)}
-                              className="w-4 h-4 flex items-center justify-center rounded-full hover:bg-red-500/20 text-gray-500 hover:text-red-400 transition-colors"
+                              className="w-4 h-4 flex items-center justify-center rounded-full hover:bg-red-500/20 text-white hover:text-red-200 transition-colors"
                             >
                               ×
                             </button>
@@ -964,11 +964,13 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                   <h3 className="text-lg font-bold text-white mb-4">AI 모델 설정</h3>
                   <div className="bg-[#27272a] rounded-xl border border-white/5 p-5 space-y-5">
                     <div>
-                      <label className="block text-xs font-bold text-gray-500 mb-2">기본 AI 공급자</label>
-                      <div className="grid grid-cols-3 gap-3">
+                      <label className="block text-xs font-bold text-gray-500 mb-2">종가베팅 AI 리포트 공급자</label>
+                      <div className="grid grid-cols-2 gap-3">
                         <button
+                          type="button"
+                          aria-pressed={envVars['AI_PROVIDER'] !== 'openai'}
                           onClick={() => handleEnvChange('AI_PROVIDER', 'gemini')}
-                          className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${(envVars['AI_PROVIDER'] || 'gemini') === 'gemini'
+                          className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${envVars['AI_PROVIDER'] !== 'openai'
                             ? 'bg-blue-500/10 border-blue-500 text-blue-400'
                             : 'bg-[#18181b] border-white/10 text-gray-400 hover:bg-white/5'
                             }`}
@@ -978,6 +980,8 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                         </button>
 
                         <button
+                          type="button"
+                          aria-pressed={envVars['AI_PROVIDER'] === 'openai'}
                           onClick={() => handleEnvChange('AI_PROVIDER', 'openai')}
                           className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${envVars['AI_PROVIDER'] === 'openai'
                             ? 'bg-green-500/10 border-green-500 text-green-400'
@@ -988,16 +992,6 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                           <span className="text-sm font-bold">OpenAI GPT</span>
                         </button>
 
-                        <button
-                          onClick={() => handleEnvChange('AI_PROVIDER', 'anthropic')}
-                          className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${envVars['AI_PROVIDER'] === 'anthropic'
-                            ? 'bg-purple-500/10 border-purple-500 text-purple-400'
-                            : 'bg-[#18181b] border-white/10 text-gray-400 hover:bg-white/5'
-                            }`}
-                        >
-                          <i className="fas fa-magic text-xl mb-2"></i>
-                          <span className="text-sm font-bold">Claude 3.5</span>
-                        </button>
                       </div>
                     </div>
 

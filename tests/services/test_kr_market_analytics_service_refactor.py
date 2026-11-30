@@ -66,6 +66,7 @@ def test_build_stock_chart_payload_normalizes_datetime_like_date_strings():
         ticker="005930",
         period_days=365,
         load_csv_file=lambda _name: df,
+        now=datetime(2025, 11, 28),
     )
 
     assert [row["date"] for row in payload["data"]] == ["2025-11-26", "2025-11-27"]

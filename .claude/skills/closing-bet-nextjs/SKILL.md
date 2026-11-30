@@ -7,22 +7,13 @@ description: 이 저장소의 Next.js 대시보드(frontend/)를 고치거나 �
 
 이 저장소의 화면은 `frontend/src/app` 아래 App Router 위에 있다. Next 16.3.5, React 19.2.8,
 Tailwind 3, vitest 4 이며 `next dev`·`build`·`start` 는 `frontend/scripts/run-next.js` 를 거친다.
-Cache Components 는 켜져 있지 않다. 값을 다시 확인하는 명령은 `dev-cycle` 의
-`references/frontend-skills.md` §1 에 있다.
-
-이 스킬은 `dev-cycle` 을 대체하지 않는다. 작업의 시작·티어·리뷰·QA·마감은 그 절차가 정하고,
-이 문서는 화면 코드를 만질 때 지켜야 할 경계와 읽을 자료만 정한다.
+Cache Components 는 켜져 있지 않다.
 
 ## 먼저 읽을 것
 
 1. `CLAUDE.md` 와 `AGENTS.md` 의 「TypeScript / React」「하지 않을 것」「되돌릴 수 없는 조작」.
 2. `frontend/node_modules/next/dist/docs/01-app/` 아래에서 이번에 건드리는 주제의 문서.
-   `frontend/src/app` 아래 파일을 하나라도 고치면 예외 없이 읽는다. 어느 파일을 열지는
-   `frontend-skills.md` §2 의 표가 정한다. 번들 문서는 설치된 Next 와 버전이 함께 움직여서
-   별도 저장소의 스킬보다 어긋나지 않는다. 상태·폴링·클릭 핸들러만 바뀌어 표의 여섯 줄
-   어디에도 맞지 않는 순수 클라이언트 변경이면 `05-server-and-client-components.md` 를 읽고
-   그렇게 판정한 근거를 계획 보고에 적는다. 이 저장소의 화면은 전부 `'use client'` 경계 위에
-   있어서 그 문서가 가장 가까운 규약이다. 가장 비슷한 줄을 억지로 고르지 않는다.
+   관련 문서를 변경 주제에 맞춰 고른다.
 3. 고정 vendor 스킬. **전역 카탈로그의 같은 이름을 부르지 말고 아래 경로를 직접 읽는다.**
    Claude Code 는 같은 이름이면 개인 스킬을 프로젝트 스킬보다 우선하므로, 이름으로 부르면
    어느 사본이 읽혔는지 알 수 없다. 이 경로는 커밋에 고정되어 있고 해시는

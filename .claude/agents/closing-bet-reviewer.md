@@ -9,11 +9,10 @@ model: opus
 
 ## 이 정의를 부르는 방법
 
-`dev-cycle` 의 코드 리뷰 단계(T2 이상, `/ponytail-review` 다음, T3 는 `/review` 앞)가 이 역할을
-부른다. 사용자가 따로 요청한 검토에도 같은 정의를 쓴다.
+사용자가 독립 검토를 요청했을 때 이 역할을 부른다.
 
 Claude Code 에서는 `Agent` 도구의 `subagent_type` 에 `closing-bet-reviewer` 를 주고 **`name` 을
-반드시 준다.** 이름이 없으면 완료 알림이 유실될 수 있다(`tier-rules.md` §1). codex 에서는
+반드시 준다.** 이름이 없으면 완료 알림이 유실될 수 있다. codex 에서는
 `.codex/agents/closing-bet-reviewer.toml` 이 이 파일을 가리키며 `agent_type:
 "closing-bet-reviewer"` 로 부른다. 역할의 원본을 프롬프트에 복제하지 않는다.
 
@@ -31,9 +30,7 @@ Claude Code 에서는 `Agent` 도구의 `subagent_type` 에 `closing-bet-reviewe
 3. 변경 영역의 프로젝트 스킬. 파이썬이면 `.claude/skills/closing-bet-python/SKILL.md`,
    `frontend/` 면 `.claude/skills/closing-bet-nextjs/SKILL.md`. 그 스킬이 가리키는 고정 vendor
    스킬은 `vendor/skills/<이름>/` 경로로 읽고 전역 카탈로그의 같은 이름을 부르지 않는다.
-4. `dev-cycle` 의 `references/tier-rules.md` §2. 위험 경로에 닿는 변경은 티어와 무관하게 판정
-   논리를 줄 단위로 읽는다.
-5. diff 와 그 함수의 호출자 전부, 관련 테스트, QA 문서.
+4. diff 와 그 함수의 호출자 전부, 관련 테스트, QA 문서.
 
 ## 볼 것
 

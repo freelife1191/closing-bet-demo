@@ -13,7 +13,6 @@ from scripts import skill_set_lock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_SKILLS = ("closing-bet-nextjs", "closing-bet-python", "closing-bet-verify")
-LINKED_SKILLS = PROJECT_SKILLS + ("dev-cycle",)
 
 
 def _frontmatter(path: Path) -> dict[str, str]:
@@ -53,19 +52,14 @@ def test_project_skill_names_match_their_directories():
 
 
 def test_agents_skill_links_point_at_the_claude_canonical_copy():
-    for name in LINKED_SKILLS:
+    for name in PROJECT_SKILLS:
         link = REPO_ROOT / ".agents" / "skills" / name
         assert link.is_symlink(), name
         assert Path(link.readlink()).as_posix() == f"../../.claude/skills/{name}", name
         assert (link / "SKILL.md").is_file(), name
 
 
-def test_cycle_documents_wire_the_skill_set_in():
-    """정의만 있고 부르는 자리가 없는 상태로 되돌아가지 않게 한다."""
-    cycle = (REPO_ROOT / ".claude" / "skills" / "dev-cycle" / "SKILL.md").read_text(encoding="utf-8")
-    assert "| 코드 리뷰 | `closing-bet-reviewer`" in cycle
-    for name in PROJECT_SKILLS:
-        assert f"`{name}`" in cycle, name
+def test_project_skills_are_documented():
     claude_md = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     for name in PROJECT_SKILLS + ("closing-bet-reviewer",):
         assert f"`{name}`" in claude_md, name

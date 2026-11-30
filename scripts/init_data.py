@@ -17,7 +17,7 @@ import yfinance as yf
 import time
 import random
 import logging
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
 
 # [FIX] Filter out pykrx's broken logging calls
@@ -72,6 +72,10 @@ from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
+from services.selection_input_quality import (
+    SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window,
+    valid_supply_amounts,
+)
 
 # =====================================================
 # 주말/휴일 처리를 위한 유틸리티 함수
@@ -353,12 +357,14 @@ def _normalize_trend_date_token(value):
     return None
 
 
-def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetime) -> list[dict]:
+def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetime, collector=None) -> list[dict]:
     """Toss 최신 5거래일 상세를 date/ticker/foreign_buy/inst_buy 행으로 변환한다."""
     try:
-        from engine.toss_collector import TossCollector
+        if collector is None:
+            from engine.toss_collector import TossCollector
 
-        trend_payload = TossCollector().get_investor_trend(ticker, days=5) or {}
+            collector = TossCollector()
+        trend_payload = collector.get_investor_trend(ticker, days=5) or {}
     except Exception as error:
         log(f"[Supply Trend][Toss] {ticker} 조회 실패: {error}", "DEBUG")
         return []
@@ -419,48 +425,53 @@ def _backfill_institutional_trend_from_toss(
 
     Toss는 과거 arbitrary 날짜 조회가 불가능하므로, 요청 기준일 이하 최신 5거래일만 채운다.
     """
-    tickers = sorted(str(ticker).zfill(6) for ticker in tickers_set if str(ticker).strip())
-    if not tickers:
-        return False
+    from engine.toss_collector import TossCollector
+
+    target_day = expected_latest_dt.strftime("%Y-%m-%d")
+    expected_tickers = tickers_set - {"069500"}
+    if os.path.exists(file_path):
+        try:
+            existing = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
+        except pd.errors.EmptyDataError:
+            existing = pd.DataFrame()
+        complete = complete_supply_rows(existing, tickers_set, selection_supply_window(target_day))
+        if not complete.empty:
+            tickers_set = tickers_set.difference(complete["ticker"])
+    # 069500은 Market Gate 참고용으로 추가되며 주식 유니버스 수급 폴백 대상이 아니다.
+    tickers = sorted(tickers_set - {"069500"})
 
     collected_rows: list[dict] = []
-    max_workers = max(1, min(8, len(tickers)))
+    collector = TossCollector() if tickers else None
+    consecutive_empty = 0
+    for index, ticker in enumerate(tickers[:SCREENING.SUPPLY_FALLBACK_MAX_TICKERS]):
+        if shared_state.STOP_REQUESTED or getattr(collector, "cooling_down", False):
+            break
+        if index:
+            time.sleep(SCREENING.SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS)
+        ticker_rows = _collect_toss_trend_rows_for_ticker(ticker, expected_latest_dt, collector)
+        collected_rows.extend(ticker_rows)
+        consecutive_empty = 0 if ticker_rows else consecutive_empty + 1
+        if consecutive_empty >= SCREENING.SUPPLY_FALLBACK_EMPTY_LIMIT:
+            log(f"[Supply Trend][Toss] 연속 {consecutive_empty}종목 자료 없음, 백필 중단", "WARNING")
+            break
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(_collect_toss_trend_rows_for_ticker, ticker, expected_latest_dt): ticker
-            for ticker in tickers
-        }
-        total = len(futures)
-        for index, future in enumerate(as_completed(futures), start=1):
-            ticker = futures[future]
-            try:
-                ticker_rows = future.result()
-            except Exception as error:
-                log(f"[Supply Trend][Toss] {ticker} 백필 실패: {error}", "DEBUG")
-                continue
+    if collected_rows:
+        final_df = _merge_save_csv(pd.DataFrame(collected_rows), file_path, repair_supply=True)
+    elif os.path.exists(file_path):
+        try:
+            final_df = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
+        except pd.errors.EmptyDataError:
+            final_df = pd.DataFrame()
+    else:
+        final_df = pd.DataFrame()
 
-            if ticker_rows:
-                collected_rows.extend(ticker_rows)
-
-            if index % 200 == 0 or index == total:
-                log(f"[Supply Trend][Toss] {index}/{total} 종목 처리", "DEBUG")
-
-    if not collected_rows:
-        return False
-
-    # [INFRA-093] 근사값은 빈 칸만 채운다. pykrx 로 저장된 정확한 순매수거래대금을 덮지 않는다
-    final_df = _merge_save_csv(pd.DataFrame(collected_rows), file_path, keep="first")
-
-    latest_backfilled_dt = pd.to_datetime(final_df["date"], errors="coerce").max()
-    if pd.isna(latest_backfilled_dt):
-        return False
+    target_count = len(complete_supply_rows(final_df, expected_tickers, frozenset({target_day})))
 
     log(
-        f"수급 데이터 업데이트 완료 (Toss 백필): 총 {len(final_df)}행",
+        f"수급 Toss 백필 저장: {target_day} {target_count}/{len(expected_tickers)}종목",
         "WARNING",
     )
-    return latest_backfilled_dt.date() >= expected_latest_dt.date()
+    return bool(expected_tickers) and target_count >= len(expected_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE
 
 
 def _write_vcp_signals_latest_payload(
@@ -476,7 +487,16 @@ def _write_vcp_signals_latest_payload(
         "signals": signals or [],
     }
     latest_path = os.path.join(BASE_DIR, "data", "vcp_signals_latest.json")
-    atomic_write_text(latest_path, json.dumps(payload, ensure_ascii=False, indent=2, cls=NumpyEncoder))
+    with signals_log_lock(latest_path):
+        if os.path.isfile(latest_path):
+            with open(latest_path, encoding="utf-8") as latest_file:
+                try:
+                    previous = json.load(latest_file)
+                except ValueError:
+                    previous = {}
+            if isinstance(previous, dict) and str(previous.get("date", "")) > payload["date"]:
+                return
+        atomic_write_text(latest_path, json.dumps(payload, ensure_ascii=False, indent=2, cls=NumpyEncoder))
 
 def create_korean_stocks_list():
     """한국 주식 목록 생성 - pykrx로 시가총액 상위 종목 조회"""
@@ -725,7 +745,7 @@ def fetch_prices_yfinance(
         stocks_df = pd.read_csv(stocks_file, dtype={"ticker": str})
         if stocks_df.empty or "ticker" not in stocks_df.columns:
             log("종목 리스트가 비어 있어 yfinance 수집을 건너뜁니다.", "WARNING")
-            return True
+            return False
 
         stocks_df["ticker"] = stocks_df["ticker"].astype(str).str.zfill(6)
         market_by_ticker = (
@@ -840,12 +860,23 @@ def fetch_prices_yfinance(
             return False
 
         if new_data_list:
-            final_df = _merge_save_csv(pd.concat(new_data_list, ignore_index=True), file_path)
+            collected = pd.concat(new_data_list, ignore_index=True)
+            first_day, last_day = start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d")
+            collected = collected[collected["date"].between(first_day, last_day)]
+            expected_count = stocks_df["ticker"].nunique()
+            valid_closes = pd.to_numeric(collected["close"], errors="coerce").gt(0)
+            last_day_count = collected.loc[
+                collected["date"].eq(last_day) & valid_closes, "ticker"
+            ].nunique()
+            if not last_day_count or last_day_count < expected_count * 0.9:
+                log(f"yfinance 기준일 {last_day} 수집 부족 ({last_day_count}/{expected_count}), 기존 가격 보존", "WARNING")
+                return False
+            final_df = _merge_save_csv(collected, file_path)
             log(f"yfinance 백업 수집 완료 ({len(final_df)}행)", "SUCCESS")
             return True
 
         log("yfinance 수집 데이터 없음", "WARNING")
-        return True
+        return False
 
     except Exception as e:
         log(f"yfinance 폴백 실패: {e}", "ERROR")
@@ -877,7 +908,7 @@ def _all_zero_close_dates(df: pd.DataFrame) -> list[str]:
     return [str(d) for d in zero[zero].index]
 
 
-def _merge_save_csv(new_df: pd.DataFrame, file_path: str, keep: str = "last") -> pd.DataFrame:
+def _merge_save_csv(new_df: pd.DataFrame, file_path: str, *, repair_supply: bool = False) -> pd.DataFrame:
     """새 행을 (date, ticker) 기준으로 파일에 병합해 원자적으로 저장하고, 저장한 전체 프레임을 돌려준다.
 
     daily_prices.csv([INFRA-091])와 all_institutional_trend_data.csv([INFRA-092])가 함께 쓴다.
@@ -891,8 +922,7 @@ def _merge_save_csv(new_df: pd.DataFrame, file_path: str, keep: str = "last") ->
     빈 파일(0바이트)은 잃을 행이 없어 비어 있는 것으로 본다. 그 밖의 읽기 오류는 그대로 올려
     저장을 포기한다. 읽지 못한 이력을 새 행만으로 덮지 않기 위해서다.
 
-    keep="first" 이면 파일에 이미 있는 (date, ticker) 가 이긴다. Toss 백필은 이 값으로
-    빈 칸만 채워 pykrx 의 정확한 순매수거래대금을 근사값으로 덮지 않는다([INFRA-093]).
+    Toss 백필은 유효한 기존 값을 보존하고 유효한 대체 행이 있는 결측만 복구한다.
     """
     with signals_log_lock(file_path):
         existing_df = pd.DataFrame()
@@ -905,8 +935,20 @@ def _merge_save_csv(new_df: pd.DataFrame, file_path: str, keep: str = "last") ->
             if zero_dates:
                 existing_df = existing_df[~existing_df["date"].isin(zero_dates)]
 
-        final_df = pd.concat([existing_df, new_df]) if not existing_df.empty else new_df
-        final_df = final_df.drop_duplicates(subset=["date", "ticker"], keep=keep)
+        if repair_supply:
+            valid_new = new_df.drop_duplicates(["date", "ticker"], keep=False)
+            valid_new = valid_new.loc[valid_supply_amounts(valid_new)]
+            if not existing_df.empty:
+                keys = pd.MultiIndex.from_frame(valid_new[["date", "ticker"]])
+                existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
+                valid_existing = valid_supply_amounts(existing_df)
+                existing_df = existing_df.loc[valid_existing | ~existing_keys.isin(keys)]
+                existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
+                valid_new = valid_new.loc[~pd.MultiIndex.from_frame(valid_new[["date", "ticker"]]).isin(existing_keys)]
+            final_df = pd.concat([existing_df, valid_new], ignore_index=True)
+        else:
+            final_df = pd.concat([existing_df, new_df]) if not existing_df.empty else new_df
+            final_df = final_df.drop_duplicates(subset=["date", "ticker"], keep="last")
         final_df = final_df.sort_values(["ticker", "date"])
         # 기존 utf-8-sig 저장 형식을 유지한다
         atomic_write_text(file_path, "\ufeff" + final_df.to_csv(index=False))
@@ -958,7 +1000,10 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                     log(f"전 종목 종가 0 인 저장 날짜 {zero_dates} 를 제외합니다. 다음 저장 때 파일에서 빠집니다.", "WARNING")
                     existing_df = existing_df[~existing_df['date'].isin(zero_dates)]
                 if not existing_df.empty and 'date' in existing_df.columns:
-                    max_date_str = existing_df['date'].max()
+                    dates_at_or_before_target = existing_df.loc[
+                        existing_df["date"].le(end_date_obj.strftime("%Y-%m-%d")), "date"
+                    ]
+                    max_date_str = dates_at_or_before_target.max() if not dates_at_or_before_target.empty else ""
                     
                     # (중요) 종목 수 체크 - 새로 추가된 종목이 있을 수 있음
                     # 현재 등록된 종목 수(600개)와 마지막 날짜의 데이터 개수 비게
@@ -985,9 +1030,8 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                             log(f"데이터 날짜는 최신이나 종목 수가 부족합니다({last_date_count}/{total_stocks_count}). 재수집을 시작합니다.", "WARNING")
                             start_date_obj = end_date_obj - timedelta(days=lookback_days) # 부족한 경우에도 lookback_days 사용
                     else:
-                        max_date_dt = datetime.strptime(max_date_str, '%Y-%m-%d')
-                        # 마지막 저장일 다음날부터 수집
-                        start_date_obj = max_date_dt + timedelta(days=1)
+                        if max_date_str:
+                            start_date_obj = datetime.strptime(max_date_str, '%Y-%m-%d') + timedelta(days=1)
                         if force:
                              log(f"강제 업데이트: 기존 데이터 무시하고 최근 {lookback_days}일 재수집", "DEBUG")
                              start_date_obj = end_date_obj - timedelta(days=lookback_days)
@@ -1010,6 +1054,7 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
         pykrx_bulk_fetch_unavailable = False
         zero_close_days = 0  # 전 종목 종가 0 으로 건너뛴 평일(휴장일)
         missed_days = 0  # 빈 결과나 예외로 자료를 못 받은 평일
+        target_day_closed = False
 
         for dt in date_range:
             if shared_state.STOP_REQUESTED:
@@ -1075,6 +1120,7 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 df['date'] = cur_date_fmt
 
                 if _all_zero_close_dates(df):
+                    target_day_closed = cur_date_str == end_date_str
                     log(f"[Daily Prices] {cur_date_fmt} 전 종목 종가 0, 저장 생략 (휴장일 추정)", "INFO")
                     zero_close_days += 1
                     processed_days += 1
@@ -1126,6 +1172,13 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 log(f"일별 가격 저장 실패, 기존 파일 유지: {e}", "ERROR")
                 return False
             log(f"일별 가격 저장 완료: 총 {len(final_df)}행 (신규 {len(new_chunk_df)}행)", "DEBUG")
+            if shared_state.STOP_REQUESTED:
+                log("일별 가격 수집 중단: 기준일 완료를 확인할 수 없습니다.", "WARNING")
+                return False
+            target_day = end_date_obj.strftime("%Y-%m-%d")
+            if not target_day_closed and not final_df["date"].eq(target_day).any():
+                log(f"pykrx 기준일 {target_day} 시세 누락, 기준일만 yfinance 폴백합니다.", "WARNING")
+                return fetch_prices_yfinance(end_date_obj, end_date_obj, file_path)
         else:
              if start_date_obj.date() > end_date_obj.date():
                  log("pykrx 수집 데이터 없음 (이미 최신).", "SUCCESS")
@@ -1192,7 +1245,10 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 existing_df = pd.read_csv(file_path, dtype={'ticker': str, 'date': str})
                 if not existing_df.empty and 'date' in existing_df.columns:
                     # 가장 최근 데이터 날짜 확인
-                    max_date_str = existing_df['date'].max()
+                    comparable_dates = existing_df.loc[
+                        existing_df["date"].le(end_date_obj.strftime("%Y-%m-%d")), "date"
+                    ]
+                    max_date_str = comparable_dates.max() if not comparable_dates.empty else ""
                     
                     # (중요) 단순 날짜 체크만 하지 않고, 종목 수가 부족한지 확인
                     last_date_tickers = len(existing_df[existing_df['date'] == max_date_str])
@@ -1234,6 +1290,10 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             in_window = existing_df[existing_df['date'].between(window_start, end_date_obj.strftime('%Y-%m-%d'))]
             counts = in_window.groupby('date').size()
             refetch_dates = set(counts[counts < len(tickers_set) * 0.8].index)
+            refetch_dates |= {
+                day for day in selection_supply_window(end_date_obj.strftime("%Y-%m-%d"))
+                if day >= window_start and day not in counts
+            }
             if 'source' in in_window.columns:
                 refetch_dates |= set(in_window.loc[in_window['source'] == 'toss', 'date'])
         if refetch_dates:
@@ -1321,61 +1381,25 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             
             processed_days += 1
         
-        # 결과 저장
+        target_day = end_date_obj.strftime("%Y-%m-%d")
+        watch_tickers = tickers_set - {"069500"} or tickers_set
+        target_window = frozenset({target_day})
         if new_data_list:
             log("수급 데이터 병합 및 저장 중...", "DEBUG")
-            final_df = _merge_save_csv(pd.DataFrame(new_data_list), file_path)
-            log(f"수급 데이터 업데이트 완료: 총 {len(final_df)}행 (신규 {len(new_data_list)}행)", "DEBUG")
-            # [INFRA-094] 과거 날짜만 다시 받고 최신일이 비었으면 아래 Toss 백필·stale 판정으로 넘긴다
-            latest_saved_dt = pd.to_datetime(final_df["date"], errors="coerce").max()
-            if pd.notna(latest_saved_dt) and latest_saved_dt.date() >= end_date_obj.date():
-                return True
-            existing_df = final_df
-
-        expected_latest_dt = end_date_obj
-        latest_existing_dt = None
-
-        if not existing_df.empty and "date" in existing_df.columns:
-            latest_existing_dt = pd.to_datetime(
-                existing_df["date"], errors="coerce"
-            ).max()
-            if pd.isna(latest_existing_dt):
-                latest_existing_dt = None
-
-        needs_backfill = latest_existing_dt is None or latest_existing_dt.date() < expected_latest_dt.date()
-        if needs_backfill and shared_state.STOP_REQUESTED:
+            existing_df = _merge_save_csv(pd.DataFrame(new_data_list), file_path)
+            log(f"수급 자료 저장: 신규 {len(new_data_list)}행", "DEBUG")
+        if shared_state.STOP_REQUESTED:
             log("⛔️ 사용자 요청으로 중단되어 수급 Toss 백필을 건너뜁니다", "WARNING")
             return False
-
-        if latest_existing_dt is None:
-            if _backfill_institutional_trend_from_toss(
-                tickers_set=tickers_set,
-                file_path=file_path,
-                expected_latest_dt=expected_latest_dt,
-            ):
-                return True
-            log(
-                "수급 데이터: 신규 수집 데이터가 없고 기존 데이터의 최신 날짜도 확인할 수 없습니다.",
-                "ERROR",
-            )
-            return False
-
-        if latest_existing_dt.date() < expected_latest_dt.date():
-            if _backfill_institutional_trend_from_toss(
-                tickers_set=tickers_set,
-                file_path=file_path,
-                expected_latest_dt=expected_latest_dt,
-            ):
-                return True
-            log(
-                f"수급 데이터 stale 감지: latest={latest_existing_dt.strftime('%Y-%m-%d')}, "
-                f"expected>={expected_latest_dt.strftime('%Y-%m-%d')}",
-                "ERROR",
-            )
-            return False
-
-        log("수급 데이터: 신규 수집된 데이터가 없습니다.", "SUCCESS")
-        return True
+        target_rows = complete_supply_rows(existing_df, watch_tickers, target_window)
+        if len(target_rows) >= len(watch_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE:
+            return True
+        if _backfill_institutional_trend_from_toss(
+            tickers_set=watch_tickers, file_path=file_path, expected_latest_dt=end_date_obj,
+        ):
+            return True
+        log(f"수급 데이터 부족: {target_day} 기준 {len(target_rows)}/{len(watch_tickers)}종목", "ERROR")
+        return False
 
     except Exception as e:
         log(f"수급 데이터 수집 중 치명적 오류: {e}", "ERROR")
@@ -1403,7 +1427,10 @@ def _read_signals_log(file_path: str) -> pd.DataFrame:
         return pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS)
 
 
-def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_limit=None):
+def create_signals_log(
+    target_date=None, run_ai=True, max_stocks=None, signal_limit=None, *,
+    eligible_tickers: frozenset[str] | None = None,
+):
     """VCP 시그널 로그 생성 - Using SmartMoneyScreener (engine.screener)"""
     log("VCP 시그널 분석 중 (SmartMoneyScreener)...")
     try:
@@ -1446,7 +1473,8 @@ def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_li
 
         # 스크리너 실행 (KOSPI+KOSDAQ 전체 분석)
         screener = SmartMoneyScreener(target_date=target_date)
-        df_result = screener.run_screening(max_stocks=resolved_max_stocks)
+        options = {"eligible_tickers": eligible_tickers} if eligible_tickers is not None else {}
+        df_result = screener.run_screening(max_stocks=resolved_max_stocks, **options)
         
         signals = []
         if not df_result.empty:
@@ -1634,10 +1662,6 @@ def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_li
         if signals:
             df_new = pd.DataFrame(signals)
             file_path = os.path.join(BASE_DIR, 'data', 'signals_log.csv')
-            _write_vcp_signals_latest_payload(
-                target_date=str(df_new['signal_date'].iloc[0]) if 'signal_date' in df_new.columns and not df_new.empty else target_date,
-                signals=signals,
-            )
             
             # 기존 로그가 있으면 로드하여 병합 (Append & Deduplicate)
             # 읽기·병합·교체를 다른 쓰기 경로와 직렬화한다([VCP-035])
@@ -1680,6 +1704,10 @@ def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_li
                         return False
                 else:
                     write_vcp_signals_csv_atomic(df_new, file_path)
+                _write_vcp_signals_latest_payload(
+                    target_date=str(df_new["signal_date"].iloc[0]),
+                    signals=signals,
+                )
 
             log(f"VCP 시그널 분석 완료: {len(signals)} 종목 감지 (누적 저장)", "SUCCESS")
             return True
@@ -1701,12 +1729,9 @@ def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_li
                         cleaned = False
                 else:
                     write_vcp_signals_csv_atomic(pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS), file_path)
-            _write_vcp_signals_latest_payload(
-                target_date=target_date,
-                signals=[],
-            )
-            if cleaned:
-                log("VCP 조건 충족 종목 없음 - 빈 결과 저장", "INFO")
+                if cleaned:
+                    _write_vcp_signals_latest_payload(target_date=target_date, signals=[])
+                    log("VCP 조건 충족 종목 없음 - 빈 결과 저장", "INFO")
             return cleaned
             
     except Exception as e:
@@ -1723,20 +1748,11 @@ def create_signals_log(target_date=None, run_ai=True, max_stocks=None, signal_li
                     write_vcp_signals_csv_atomic(pd.DataFrame(columns=_SIGNALS_LOG_COLUMNS), file_path)
         except OSError as lock_error:
             log(f"빈 VCP 로그 준비 실패: {lock_error}", "WARNING")
-        # 최신 파일 저장이 실패해 이 갈래로 왔다면 여기서도 다시 실패한다([VCP-058])
-        try:
-            _write_vcp_signals_latest_payload(
-                target_date=target_date,
-                signals=[],
-            )
-        except OSError as latest_error:
-            log(f"빈 VCP 최신 결과 저장 실패: {latest_error}", "WARNING")
-            return False
-        log("VCP 분석 오류 - 기존 로그 보존, 빈 최신 결과 저장", "INFO")
+        log("VCP 분석 오류 - 기존 로그 및 최신 결과 보존", "INFO")
         return False
 
 
-def create_jongga_v2_latest():
+def create_jongga_v2_latest(*, selection: SelectionInputQuality | None = None) -> bool:
     """종가베팅 V2 최신 결과 생성 - Using Central SignalGenerator"""
     log("종가베팅 V2 분석 중 (SignalGenerator)...")
     try:
@@ -1744,7 +1760,11 @@ def create_jongga_v2_latest():
         import asyncio
 
         # run_screener 가 일자·최신 파일을 원자적으로 저장한다. 여기서 다시 쓰지 않는다.
-        result = asyncio.run(run_screener())
+        quality = selection or require_selection_inputs(os.path.join(BASE_DIR, "data"), None)
+        result = asyncio.run(run_screener(
+            target_date=quality.trade_date, input_quality=quality.report_metadata(),
+            eligible_tickers=quality.eligible_tickers,
+        ))
 
         if result:
             log(f"종가베팅 V2 분석 완료: {len(result.signals)} 종목 (SignalGenerator)", "SUCCESS")

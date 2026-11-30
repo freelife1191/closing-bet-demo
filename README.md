@@ -107,6 +107,8 @@ GEMINI_MODEL=gemini-3.7-flash                      # 챗봇 / 대량 사전 분�
 CHATBOT_AVAILABLE_MODELS=gemini-3.5-flash-lite,gemini-3.7-flash,gemini-3.6-flash
 
 # === 종가베팅(Phase3) 분석 모델 ===
+AI_PROVIDER=gemini                  # 관리자 설정의 종가베팅 리포트 공급자. openai 또는 gemini
+OPENAI_MODEL=gpt-6.1-terra           # AI_PROVIDER=openai 선택 시 OPENAI_API_KEY 사용
 ANALYSIS_GEMINI_MODEL=gemini-3.7-flash
 ANALYSIS_LLM_CONCURRENCY=1
 ANALYSIS_LLM_CHUNK_SIZE=2
@@ -161,6 +163,22 @@ PRICE_CACHE_TTL=300
   ```bash
   tail -f logs/backend.log logs/frontend.log
   ```
+
+### 로컬 관리자 로그인
+
+로컬 Flask와 Next에 같은 `ADMIN_EMAILS`와 `INTERNAL_IDENTITY_SECRET`을 설정합니다. 관리자 설정 API까지 시험할 경우 두 서비스에 같은 `ADMIN_API_TOKEN`도 설정합니다. 테스트에는 격리 사본과 더미 값을 사용합니다.
+
+Flask를 루프백에 띄운 뒤, zsh에서 아래 명령으로 별도 프론트엔드 개발 서버를 시작합니다. Flask 포트가 5501이면 `API_URL`은 생략해도 됩니다.
+
+```zsh
+cd frontend
+read -rs 'LOCAL_ADMIN_PASSWORD?로컬 관리자 비밀번호(16자 이상): '
+printf '\n'
+API_URL=http://127.0.0.1:5501 PORT=3519 LOCAL_ADMIN_PASSWORD="$LOCAL_ADMIN_PASSWORD" npm run dev:admin
+```
+
+[로컬 로그인](http://127.0.0.1:3519/api/auth/signin)에서 **Local Admin**을 선택하고 같은 비밀번호를 입력합니다. 기존 관리자 목록의 첫 유효 이메일을 사용합니다. 이 모드는 `127.0.0.1`에만 바인딩되고 세션 서명 키는 기동마다 새로 생성합니다. 일반 `npm run dev`와 운영 빌드·실행에는 로컬 관리자 공급자가 없습니다.
+
 ---
 
 ## 🏗 시스템 아키텍처
@@ -456,10 +474,11 @@ services/
 **스케줄러 서비스 (`scheduler.py`):**
 - **Lock File 기반 중복 방지**: `fcntl`을 활용한 파일 락(`scheduler.lock`)으로 프로세스 중복 실행 원천 차단
 - **17:00 KST(기본) - 장 마감 체인 분석 (Chain Execution)**: 일별 주가 → 수급 → VCP → 종가베팅 순서로 실행
-  1. **데이터 수집**: 일별 종가 및 투자자별 수급 데이터 확정본 동기화
-  2. **VCP 분석**: 전 종목 기술적 패턴 필터링 및 VCP 시그널 생성
-  3. **AI 종가베팅**: VCP 시그널 기반 AI(Gemini) 심층 정성적 분석 수행
+  1. **데이터 수집**: 종목 목록의 90% 이상에 기준 거래일 종가와 동일한 최근 5거래일의 기관·외국인 수급이 있어야 선정으로 넘어갑니다. 수급 0은 정상 값이며, 결측과 중복은 충족 건수에 포함하지 않습니다.
+  2. **VCP 분석**: 입력 검증을 통과한 종목에서 기술적 패턴을 찾습니다.
+  3. **AI 종가베팅**: 입력 검증을 통과한 종목에 대해 관리자 설정의 공급자로 리포트를 생성합니다.
   4. **알림 전송**: 종가베팅 결과 생성 성공 시 알림 처리 호출. 활성화·채널 설정과 중복 방지 조건에 따라 발송
+- **장애와 복구**: 수집이 불완전하면 분석·알림을 보류하고 수집된 행은 다음 실행에서 재사용합니다. 토스 근사 수급은 원천을 표시하고, 과거 결과를 재생성해도 최신 결과의 거래일은 되돌리지 않습니다.
 - **주기적 동기화**: 설정된 인터벌(`MARKET_GATE_UPDATE_INTERVAL_MINUTES`, 기본 30분)에 따라 Market Gate 및 환율 실시간 최신화
 
 **알림 서비스 (`notifier.py`):**
@@ -550,7 +569,7 @@ frontend/src/app/
 ### 1. Multi-Model AI Engine Architecture
 
 서로 다른 특성을 가진 모델을 역할별로 분리해 운용합니다.  
-VCP 분석은 **Gemini + GPT** 조합으로 실행되고, 결과는 모델별 필드로 분리 저장됩니다. 종가베팅(Phase3)은 Vertex AI Gemini 단일 경로로 실행됩니다.
+VCP 분석은 **Gemini + GPT** 조합으로 실행되고, 결과는 모델별 필드로 분리 저장됩니다. 종가베팅 리포트는 관리자 설정으로 Gemini 또는 OpenAI를 선택합니다. 저장된 설정은 다음 분석 작업부터 적용되며, 진행 중인 분석의 공급자와 모델은 바뀌지 않습니다.
 
 | 모델           | 역할                           | 사용 시나리오                                                 | 장점                                                              |
 | -------------- | ------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------- |

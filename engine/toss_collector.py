@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -31,6 +32,7 @@ class TossCollector:
     """토스증권 API를 통한 주식 상세 정보 수집기"""
 
     BASE_URL = "https://wts-info-api.tossinvest.com/api"
+    MAX_RETRY_WAIT_SECONDS = 3
     DEFAULT_HEADERS = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -45,6 +47,25 @@ class TossCollector:
         self.config = config
         self.session = requests.Session()
         self.session.headers.update(self.DEFAULT_HEADERS)
+        self._retry_deadline = 0.0
+
+    @property
+    def cooling_down(self) -> bool:
+        return time.monotonic() < self._retry_deadline
+
+    @staticmethod
+    def _retry_after_seconds(header: str | None, fallback: int) -> float:
+        if not header:
+            return fallback
+        try:
+            if header.isdecimal():
+                return int(header)
+            retry_at = parsedate_to_datetime(header)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return fallback
 
     def _format_code(self, code: str) -> str:
         """종목코드를 토스증권 형식으로 변환 (010120 -> A010120)"""
@@ -62,6 +83,9 @@ class TossCollector:
         max_retries = 3
         retry_delay = 1
 
+        if self.cooling_down:
+            return None
+
         for attempt in range(max_retries):
             try:
                 if method.upper() == "POST":
@@ -73,7 +97,12 @@ class TossCollector:
                     return response.json()
 
                 if response.status_code == 429:
-                    time.sleep(retry_delay * (attempt + 1))
+                    wait = self._retry_after_seconds(response.headers.get("Retry-After"), attempt + 1)
+                    if wait > self.MAX_RETRY_WAIT_SECONDS or attempt == max_retries - 1:
+                        self._retry_deadline = time.monotonic() + max(wait, self.MAX_RETRY_WAIT_SECONDS)
+                        logger.warning("토스증권 요청 제한: %.1f초 후 재개", wait)
+                        return None
+                    time.sleep(wait)
                     continue
 
                 if response.status_code not in [404, 400]:

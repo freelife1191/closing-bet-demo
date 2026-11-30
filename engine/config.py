@@ -6,12 +6,48 @@ Engine - Configuration for 종가베팅
 from dataclasses import dataclass
 from typing import List, Literal
 from enum import Enum
+from io import StringIO
 import os
-from dotenv import load_dotenv
+
+from dotenv import dotenv_values, load_dotenv
 
 from engine.constants_market import JONGGA_STOP_PCT, JONGGA_TARGET_PCT
 
 load_dotenv()
+
+
+def report_settings_snapshot() -> dict:
+    """읽기 한 번으로 리포트 공급자, 모델, 키를 고정한다."""
+    from services.common_env_service import resolve_env_path
+
+    path = resolve_env_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        values = dict(os.environ)
+    else:
+        with os.fdopen(fd, "r", encoding="utf-8") as file:
+            values = dict(os.environ)
+            values.pop("AI_PROVIDER", None)
+            values.pop("OPENAI_API_KEY", None)
+            values.update({
+                key: value
+                for key, value in dotenv_values(stream=StringIO(file.read()), interpolate=False).items()
+                if value is not None
+            })
+    provider = values.get("AI_PROVIDER", "").strip().lower()
+    if provider not in {"gemini", "openai"}:
+        provider = values.get("LLM_PROVIDER", "gemini").strip().lower()
+    return {
+        "provider": provider,
+        "models": {
+            "openai": values.get("OPENAI_MODEL", "gpt-6.1-terra"),
+            "gemini": values.get("ANALYSIS_GEMINI_MODEL", "gemini-3.7-flash"),
+            "zai": values.get("ZAI_MODEL", "glm-5.3-flash"),
+        },
+        "keys": {"openai": values.get("OPENAI_API_KEY", ""), "zai": values.get("ZAI_API_KEY", "")},
+        "legacy_gemini_model": values.get("GEMINI_MODEL", "gemini-3.7-flash"),
+    }
 
 
 class Grade(Enum):
@@ -143,12 +179,16 @@ class AppConfig:
 
     @property
     def OPENAI_MODEL(self):
-        return os.getenv("OPENAI_MODEL", "gpt-4o")
+        return os.getenv("OPENAI_MODEL", "gpt-6.1-terra")
 
     # Z.ai 설정
     @property
-    def LLM_PROVIDER(self):
-        return os.getenv("LLM_PROVIDER", "gemini")
+    def LLM_PROVIDER(self) -> str:
+        """관리자 리포트 공급자 설정을 우선한다."""
+        provider = os.getenv("AI_PROVIDER", "").strip().lower()
+        if provider in {"gemini", "openai"}:
+            return provider
+        return os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 
     @property
     def ZAI_API_KEY(self):

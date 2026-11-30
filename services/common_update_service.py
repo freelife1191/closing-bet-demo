@@ -8,6 +8,7 @@ Common Update Service
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any, Callable
 
@@ -22,6 +23,7 @@ from services.common_update_pipeline_steps import (
     run_market_gate_step,
     run_vcp_signals_step,
 )
+from services.selection_input_quality import require_selection_inputs
 
 
 DEFAULT_UPDATE_ITEMS = [
@@ -88,6 +90,7 @@ def run_background_update_pipeline(
     """백그라운드에서 순차적으로 데이터 업데이트 실행."""
     items = selected_items or list(DEFAULT_UPDATE_ITEMS)
     vcp_df: pd.DataFrame | None = None
+    daily_prices_ok = True
     institutional_trend_ok = True
     vcp_step_blocked = False
     watch_done = threading.Event()
@@ -112,7 +115,7 @@ def run_background_update_pipeline(
         from scripts import init_data
 
         if "Daily Prices" in items:
-            run_daily_prices_step(
+            daily_prices_ok = run_daily_prices_step(
                 init_data=init_data,
                 target_date=target_date,
                 force=force,
@@ -139,31 +142,41 @@ def run_background_update_pipeline(
                 logger=logger,
             )
 
+        inputs_ready = daily_prices_ok and institutional_trend_ok
+        input_quality = None
+        if inputs_ready and ("VCP Signals" in items or "AI Jongga V2" in items):
+            try:
+                input_quality = require_selection_inputs(os.path.join(init_data.BASE_DIR, "data"), target_date)
+            except (OSError, ValueError) as error:
+                logger.error("Selection skipped: %s", error)
+                inputs_ready = False
         if "VCP Signals" in items:
-            if not institutional_trend_ok:
+            if not inputs_ready:
                 vcp_step_blocked = True
                 logger.error(
-                    "VCP Signals skipped: Institutional Trend step failed; stale supply data cannot be used."
+                    "VCP Signals skipped: price or institutional data collection failed."
                 )
                 update_item_status("VCP Signals", "error")
             else:
                 vcp_df = run_vcp_signals_step(
                     init_data=init_data,
-                    target_date=target_date,
+                    target_date=input_quality.trade_date,
+                    eligible_tickers=input_quality.eligible_tickers,
                     update_item_status=update_item_status,
                     shared_state=shared_state,
                     logger=logger,
                 )
+                vcp_step_blocked = vcp_df is None
 
         if "AI Analysis" in items:
             if vcp_step_blocked:
                 logger.error(
-                    "AI Analysis skipped: VCP Signals step was blocked by Institutional Trend failure."
+                    "AI Analysis skipped: VCP Signals step failed."
                 )
                 update_item_status("AI Analysis", "error")
             else:
                 run_ai_analysis_step(
-                    target_date=target_date,
+                    target_date=input_quality.trade_date if input_quality is not None else target_date,
                     selected_items=items,
                     vcp_df=vcp_df,
                     update_item_status=update_item_status,
@@ -172,12 +185,18 @@ def run_background_update_pipeline(
                 )
 
         if "AI Jongga V2" in items:
-            run_ai_jongga_v2_step(
-                target_date=target_date,
-                update_item_status=update_item_status,
-                shared_state=shared_state,
-                logger=logger,
-            )
+            if not inputs_ready:
+                logger.error("AI Jongga V2 skipped: price or institutional data collection failed.")
+                update_item_status("AI Jongga V2", "error")
+            else:
+                run_ai_jongga_v2_step(
+                    target_date=input_quality.trade_date,
+                    input_quality=input_quality.report_metadata(),
+                    eligible_tickers=input_quality.eligible_tickers,
+                    update_item_status=update_item_status,
+                    shared_state=shared_state,
+                    logger=logger,
+                )
     except Exception as e:
         if str(e) == "Stopped by user" or is_stop_requested(shared_state):
             logger.info(f"Background Update Stopped: {e}")

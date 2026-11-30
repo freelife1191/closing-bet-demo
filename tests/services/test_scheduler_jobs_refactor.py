@@ -16,12 +16,17 @@ from pathlib import Path
 import pytest
 
 import services.scheduler_jobs as scheduler_jobs
+from services.selection_input_quality import SelectionInputQuality
 
 
 @pytest.fixture(autouse=True)
 def _isolated_v2_status(monkeypatch, tmp_path):
     # 원본 data/ 에 쓰지 않는다
     monkeypatch.setattr(scheduler_jobs, "V2_STATUS_FILE", str(tmp_path / "v2_screener_status.json"))
+    monkeypatch.setattr(
+        scheduler_jobs, "require_selection_inputs",
+        lambda _directory, day: SelectionInputQuality(day, 1, 1, 1, ("pykrx",), frozenset({"005930"})),
+    )
 
 
 def _open_market_scheduler(monkeypatch, create):
@@ -36,6 +41,25 @@ def _open_market_scheduler(monkeypatch, create):
 
 def _v2_running() -> bool:
     return json.loads(Path(scheduler_jobs.V2_STATUS_FILE).read_text(encoding="utf-8"))["isRunning"]
+
+
+def test_daily_analysis_does_not_run_or_notify_when_saved_inputs_are_incomplete(monkeypatch):
+    from services.selection_input_quality import require_selection_inputs
+
+    calls = []
+    monkeypatch.setattr(scheduler_jobs, "require_selection_inputs", require_selection_inputs)
+    monkeypatch.setattr(scheduler_jobs, "set_scheduler_runtime_status", lambda **_: None)
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: {
+        "create_daily_prices": lambda: True,
+        "create_institutional_trend": lambda: True,
+        "create_signals_log": lambda **_: calls.append("vcp"),
+        "send_jongga_notification": lambda: calls.append("notify"),
+    })
+    monkeypatch.setattr(scheduler_jobs, "run_jongga_v2_analysis", lambda **_: calls.append("jongga"))
+
+    scheduler_jobs.run_daily_closing_analysis(test_mode=True)
+
+    assert calls == []
 
 
 def test_run_jongga_v2_analysis_skips_when_market_closed(monkeypatch):
@@ -110,14 +134,14 @@ def test_run_daily_closing_analysis_chains_jongga(monkeypatch):
         lambda: {
             "create_daily_prices": lambda: events.append(("daily_prices", None)) or True,
             "create_institutional_trend": lambda: events.append(("institutional_trend", None)) or True,
-            "create_signals_log": lambda run_ai: events.append(("create_signals_log", run_ai)) or True,
+            "create_signals_log": lambda run_ai, **_: events.append(("create_signals_log", run_ai)) or True,
             "send_jongga_notification": lambda: events.append(("send_jongga_notification", None)),
         },
     )
     monkeypatch.setattr(
         scheduler_jobs,
         "run_jongga_v2_analysis",
-        lambda test_mode=False, send_notification=True: events.append(
+        lambda test_mode=False, send_notification=True, **_: events.append(
             ("run_jongga_v2_analysis", (test_mode, send_notification))
         )
         or True,
@@ -146,14 +170,14 @@ def test_run_daily_closing_analysis_updates_scheduler_runtime_status(monkeypatch
         lambda: {
             "create_daily_prices": lambda: True,
             "create_institutional_trend": lambda: True,
-            "create_signals_log": lambda run_ai: True,
+            "create_signals_log": lambda run_ai, **_: True,
             "send_jongga_notification": lambda: True,
         },
     )
     monkeypatch.setattr(
         scheduler_jobs,
         "run_jongga_v2_analysis",
-        lambda test_mode=False, send_notification=True: True,
+        lambda test_mode=False, send_notification=True, **_: True,
     )
 
     scheduler_updates: list[dict[str, object]] = []
@@ -202,7 +226,7 @@ def test_run_daily_closing_analysis_logs_each_failed_step_without_false_completi
         lambda: {
             "create_daily_prices": lambda: events.append("daily") or daily_result,
             "create_institutional_trend": lambda: events.append("institutional") or institutional_result,
-            "create_signals_log": lambda run_ai: events.append("vcp") or vcp_result,
+            "create_signals_log": lambda run_ai, **_: events.append("vcp") or vcp_result,
             "send_jongga_notification": lambda: events.append("notify"),
         },
     )
@@ -214,16 +238,19 @@ def test_run_daily_closing_analysis_logs_each_failed_step_without_false_completi
 
     scheduler_jobs.run_daily_closing_analysis(test_mode=True)
 
-    assert events == (["daily", "institutional", "vcp", "jongga", "notify"] if jongga_result else ["daily", "institutional", "vcp", "jongga"])
+    if daily_result is False or institutional_result is False:
+        assert events == ["daily", "institutional"]
+    else:
+        assert events == (["daily", "institutional", "vcp", "jongga", "notify"] if jongga_result else ["daily", "institutional", "vcp", "jongga"])
     assert f"부분 실패: {failed_step}" in caplog.text
     assert "장 마감 정기 분석 및 종가베팅 완료" not in caplog.text
 
 
-def test_run_daily_closing_analysis_notifies_after_compound_failure_before_partial_log(
+def test_run_daily_closing_analysis_skips_analysis_and_alerts_when_both_inputs_fail(
     monkeypatch,
     caplog,
 ):
-    """앞 단계가 복합 실패해도 종가 성공 알림 뒤에 부분 실패를 남긴다."""
+    """두 입력이 실패하면 분석과 알림을 모두 보류한다."""
     caplog.set_level("INFO", logger=scheduler_jobs.__name__)
     monkeypatch.setattr(scheduler_jobs, "set_scheduler_runtime_status", lambda **_kwargs: None)
     events: list[str] = []
@@ -245,13 +272,8 @@ def test_run_daily_closing_analysis_notifies_after_compound_failure_before_parti
 
     scheduler_jobs.run_daily_closing_analysis(test_mode=True)
 
-    messages = [record.getMessage() for record in caplog.records]
-    notification_index = messages.index("<<< [Scheduler] 종가베팅 알림 처리 종료")
-    partial_failure_index = next(
-        index for index, message in enumerate(messages) if "부분 실패: 일별 주가, 기관/외인 수급, VCP" in message
-    )
-    assert events == ["daily", "institutional", "vcp", "jongga", "notify"]
-    assert notification_index < partial_failure_index
+    assert events == ["daily", "institutional"]
+    assert "부분 실패: 일별 주가, 기관/외인 수급" in caplog.text
     assert "장 마감 정기 분석 및 종가베팅 완료" not in caplog.text
 
 
@@ -268,7 +290,7 @@ def test_run_daily_closing_analysis_treats_none_from_first_three_steps_as_succes
         lambda: {
             "create_daily_prices": lambda: None,
             "create_institutional_trend": lambda: None,
-            "create_signals_log": lambda run_ai: None,
+            "create_signals_log": lambda run_ai, **_: None,
             "send_jongga_notification": lambda: None,
         },
     )
@@ -308,7 +330,7 @@ def test_run_daily_closing_analysis_does_not_log_completion_after_exception_and_
         lambda: {
             "create_daily_prices": raise_failure if failure == "daily" else lambda: True,
             "create_institutional_trend": lambda: True,
-            "create_signals_log": lambda run_ai: True,
+            "create_signals_log": lambda run_ai, **_: True,
             "send_jongga_notification": raise_failure if failure == "notification" else lambda: None,
         },
     )
@@ -411,12 +433,12 @@ def test_run_daily_closing_analysis_clears_stale_stop_request(monkeypatch):
         lambda: {
             "create_daily_prices": lambda: seen.append(shared_state.STOP_REQUESTED) or True,
             "create_institutional_trend": lambda: True,
-            "create_signals_log": lambda run_ai: True,
+            "create_signals_log": lambda run_ai, **_: True,
             "send_jongga_notification": lambda: None,
         },
     )
     monkeypatch.setattr(
-        scheduler_jobs, "run_jongga_v2_analysis", lambda test_mode=False, send_notification=True: True
+        scheduler_jobs, "run_jongga_v2_analysis", lambda test_mode=False, send_notification=True, **_: True
     )
 
     scheduler_jobs.run_daily_closing_analysis(test_mode=True)

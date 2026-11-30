@@ -10,60 +10,23 @@ Z.ai 계열 모델을 함께 쓴다.
 
 ---
 
-## 이 파일의 자리
+## 작업 시작
 
-`AGENTS.md` 를 자동으로 읽는 도구(codex 등)의 진입점이다. **이 저장소의 규범 자체는
-`CLAUDE.md` 에 있다.** 세션을 시작하면 `CLAUDE.md` 를 먼저 읽는다. codex 는 그 파일을
-자동으로 읽지 않으므로 읽지 않으면 규범을 통째로 놓친다.
+- 답변은 한국어로 작성하고, 시각은 Asia/Seoul을 기준으로 표시한다.
+- 세션을 시작하면 `CLAUDE.md`에서 아키텍처와 운영 제약을 확인한다.
 
-역할을 이렇게 나눈다. 규범과 아키텍처와 사이클 규정은 `CLAUDE.md` 한 곳에만 두고, 이
-파일에는 진입 방법과 코드 작성 규칙만 둔다. 같은 내용을 두 파일에 적으면 반드시 어긋나기
-때문이다.
+## 개발 작업의 필수 절차
 
-읽는 순서는 다음과 같다.
+기획·설계·트러블슈팅·구현·리뷰·테스트 요청을 시작할 때 [개발·검수 절차](.agents/references/engineering-workflow.md)를 읽고 요청 범위에 적용한다. 이 프로젝트 개발에는 vidIQ와 영상·음악 제작 전용 스킬을 사용하지 않는다.
 
-1. `CLAUDE.md` — 규범, 아키텍처, ponytail 원칙, 환경 변수, 사이클 개요
-2. `.claude/skills/dev-cycle/SKILL.md` — 작업을 시작하기 전에. `## 실행 환경` 절이 지금
-   환경에서 부를 수 있는 도구의 이름을 정한다
-3. `SKILL.md` 의 `[S] status` 절차 — 최근 완료 3건과 진행 중 사이클과 다음 항목을 이
-   절차로 파악한다. 대화 맥락이 없는 새 세션이 어디까지 왔는지를 잡는 자리다. 무엇을
-   할지는 `docs/dev-cycle/TODO.md` 에서만 고른다
+1. **스킬 선택** — `using-agent-skills`로 Agent Skills와 pstack 개별 스킬을 고르고 실제 `SKILL.md`를 읽는다. 설계·구현·검수에는 Ponytail을 적용하며, `$poteto-mode`는 사용자가 메시지 맨 앞에 명시할 때 적용한다.
+2. **기획·설계·트러블슈팅** — 목표·완료 조건·영향 범위·장애 재현을 확인한다. Ponytail과 [필수 점검표](.agents/references/engineering-workflow.md#기획설계트러블슈팅-점검표)로 공통화·컴포넌트화·리팩터링, 중복·미사용 코드와 변수, 캐시·성능, 불필요한 호출·호출빈도·차단 방지, DB 적용·설계·무결성·성능을 검토한다. 적용 방법과 주요 제외 사유는 근거를 남긴다.
+3. **TDD 구현** — 새 동작과 버그 수정은 Red → Green → Refactor로 진행한다. 동작 보존 리팩터링은 변경 전 회귀 테스트로 기준을 고정한다. 환경 제약이 있으면 가장 가까운 재현·검증을 수행하고 확인하지 못한 범위를 남긴다.
+4. **리뷰와 검수** — 기획·설계·코드·데이터·UI/UX를 완료 조건과 대조한다. 정상·경계·실패·복구·중복·동시 실행 중 관련 시나리오를 설계하고 실행한다. 발견한 결함을 수정한 뒤 재검증하고, 결과와 남은 개선 항목을 보고한다.
 
----
+## 프로젝트 스킬
 
-## 개발 사이클
-
-작업은 `docs/dev-cycle/TODO.md` 의 항목 단위로 진행한다. **TODO 에 없는 작업을 즉흥으로
-시작하지 않는다.** 새로 발견한 개선점은 항목으로 추가한 뒤 순서에 따라 처리한다.
-
-| 문서 | 내용 |
-|---|---|
-| `.claude/skills/dev-cycle/SKILL.md` | 사이클 절차. `[0]` 준비부터 `[4]` 마감까지 |
-| `.claude/skills/dev-cycle/references/tier-rules.md` | 티어 판정, 위험 경로, QA 2단계 |
-| `.claude/skills/dev-cycle/references/archive-format.md` | TODO·아카이브·QA 문서 형식 |
-| `.claude/skills/dev-cycle/references/frontend-skills.md` | `frontend/` 를 건드릴 때만 |
-| `.claude/agents/dev-workflow.md` | 카테고리 감사 에이전트 정의 |
-| `.claude/skills/closing-bet-python/SKILL.md` | 파이썬을 건드릴 때. 계층·재사용 사다리·위험 경로·비밀·외부 효과 |
-| `.claude/skills/closing-bet-nextjs/SKILL.md` | `frontend/` 를 건드릴 때. API 중계·신원 헤더·환경 변수·검증 명령 |
-| `.claude/skills/closing-bet-verify/SKILL.md` | 완료를 말하기 전에. 증거 등급·격리 환경·두 관점·기록 |
-| `vendor/skills/` | Next·Vercel 스킬 넷의 고정 사본. 이름이 아니라 이 경로로 읽는다 |
-| `.claude/agents/closing-bet-reviewer.md` | T2 이상 코드 리뷰 자리의 읽기 전용 역할 정의. 대체 규칙은 `SKILL.md` 의 `## 실행 환경` |
-
-**codex 에서는 `$dev-cycle` 로 부른다.** 저장소의 `.agents/skills/dev-cycle` 링크가
-기존 `.claude/skills/dev-cycle/` 을 가리키므로 위 표의 문서가 계속 정본이다. 세 프로젝트
-스킬도 같은 방식으로 `.agents/skills/closing-bet-*` 링크가 `.claude/skills/` 의 정본을 가리킨다.
-현재 스킬 목록(`/skills` 를 제공하는 환경이면 그 목록)에 `dev-cycle` 이 없으면
-`docs/dev-cycle/codex-setup.md` 를 읽고 연결을 점검한다. 링크가 정상이지만 현재 세션에
-노출되지 않으면 위 문서를 직접 읽고 절차를 수행하며, 자동 탐색 확인과 구분해 기록한다.
-
-사이클이 부르는 리뷰와 QA 도구는 환경에 따라 있기도 하고 없기도 하다. 대응표는 `SKILL.md`
-의 `## 실행 환경` 절에 있다. 없는 도구를 부르며 멈추지 말고 그 표가 정한 대체 수단으로
-같은 판정을 내린 뒤, 무엇으로 대신했는지 마감 보고에 적는다.
-
-새 TODO 라운드는 `superpowers:brainstorming` 설계·승인을 거친다. 승인된 동일 범위의
-구현·리뷰·검증·커밋과 재개는 자동으로 이어간다. Codex QA는 `$ultraqa`를 사용하며,
-실행 환경 대응은 `.claude/skills/dev-cycle/references/ultraqa.md`를 읽는다.
-필수 검증이 미통과이면 TODO를 유지하고 완료 아카이브를 만들지 않는다.
+- Python 변경은 `.claude/skills/closing-bet-python/SKILL.md`, 프론트엔드 변경은 `.claude/skills/closing-bet-nextjs/SKILL.md`, 검증은 `.claude/skills/closing-bet-verify/SKILL.md`를 참고한다.
 
 ---
 
@@ -95,8 +58,8 @@ cd frontend && npm run dev       # Next.js 개발 서버 (3500)
 gunicorn flask_app:app --bind 127.0.0.1:5501 --workers 2 --threads 8 --timeout 120 --keep-alive 0
 ```
 
-**gunicorn 은 `--reload` 없이 돈다.** 파이썬 파일을 고쳤으면 QA 전에
-`kill -HUP <마스터 PID>` 로 워커를 재기동해야 반영된다.
+**gunicorn 은 `--reload` 없이 돈다.** 변경 확인에는 격리 환경에서 새 워커를 띄운다.
+운영 워커 재기동은 사용자가 요청한 운영 작업 범위에서 진행한다.
 
 생존 확인 경로는 `/api/kr/market-gate` 다. `/api/health` 는 존재하지 않는다.
 
@@ -146,8 +109,7 @@ from engine.constants import TRADING_VALUES, VCP_THRESHOLDS, SCORING, VOLUME, PR
 - 스타일은 Tailwind 유틸리티 클래스로 준다
 
 `frontend/src/app` 아래를 하나라도 고치면
-`frontend/node_modules/next/dist/docs/01-app/` 에서 그 주제의 문서를 예외 없이 읽는다.
-어느 문서를 읽을지는 `frontend-skills.md` §2 의 표가 정한다.
+`frontend/node_modules/next/dist/docs/01-app/` 에서 해당 주제의 문서를 읽는다.
 
 `frontend/AGENTS.md` 와 `frontend/CLAUDE.md` 는 `next dev` 가 실행될 때마다 자동으로
 만들고 되살리는 파일이다. 지우면 다음 실행에서 그대로 다시 생겨 작업 트리가 더러워지므로
@@ -159,8 +121,7 @@ from engine.constants import TRADING_VALUES, VCP_THRESHOLDS, SCORING, VOLUME, PR
 
 - **타입 억제**: `as any`, `@ts-ignore`, `@ts-expect-error` 를 쓰지 않는다
 - **빈 except**: 로그 없는 `except:` 를 쓰지 않는다
-- **테스트 손질**: 실패하는 테스트를 통과하도록 고쳐 넘기지 않는다. 지우는 기준은
-  `SKILL.md` 의 `## 테스트 정책` 에 있다
+- **테스트 손질**: 실패하는 테스트를 통과하도록 고쳐 넘기지 않는다
 - **경로 하드코딩**: `os.path` 와 `__file__` 을 쓴다
 - **패턴 혼용**: 주변 코드의 관례를 따른다
 

@@ -81,12 +81,13 @@ def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypa
     latest_path.write_text("{}", encoding="utf-8")
     daily_path.write_text("{}", encoding="utf-8")
 
-    called = {"path": None}
+    called = []
     writes: list[tuple[str, str]] = []
 
     def _loader(path: str):
-        called["path"] = path
+        called.append(path)
         return {
+            "date": "2026-02-22",
             "signals": [
                 {"stock_code": "005930", "grade": "B", "score": {"total": 1}},
                 {"stock_code": "000660", "grade": "S", "score": {"total": 3}},
@@ -107,7 +108,7 @@ def test_update_single_signal_json_uses_cached_loader_and_atomic_writer(monkeypa
         as_of_date=date(2026, 2, 22),
     )
 
-    assert called["path"] == str(latest_path)
+    assert called == [str(latest_path), str(daily_path)]
     assert len(writes) == 2
 
     latest_payload = json.loads(next(content for path, content in writes if path.endswith("jongga_v2_latest.json")))

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from os import PathLike, fspath
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+from engine.constants import SCREENING, SUPPLY
+from engine.market_schedule import MarketSchedule
+from services.kr_market_data_cache_service import load_csv_file
+
+logger = logging.getLogger(__name__)
+KST = ZoneInfo("Asia/Seoul")
+
+
+@dataclass(frozen=True)
+class SelectionInputQuality:
+    trade_date: str
+    expected_count: int
+    price_count: int
+    supply_count: int
+    supply_sources: tuple[str, ...] = ()
+    eligible_tickers: frozenset[str] = frozenset()
+
+    @property
+    def ready(self) -> bool:
+        return self.expected_count > 0 and min(self.price_count, self.supply_count) >= (
+            self.expected_count * SCREENING.SELECTION_INPUT_MIN_COVERAGE
+        )
+
+    def report_metadata(self) -> dict[str, object]:
+        return {
+            "trade_date": self.trade_date,
+            "supply_sources": list(self.supply_sources),
+            "approximate": any(source != "pykrx" for source in self.supply_sources),
+        }
+
+
+def _session_offset() -> pd.offsets.CustomBusinessDay:
+    return pd.offsets.CustomBusinessDay(holidays=MarketSchedule.known_holidays())
+
+
+def selection_trade_date(target_date: str | None, *, now: datetime | None = None) -> str:
+    if target_date:
+        return date.fromisoformat(target_date).isoformat()
+    local_now = (now or datetime.now(KST)).astimezone(KST)
+    day = local_now.date() - timedelta(days=local_now.hour < 16)
+    return _session_offset().rollback(pd.Timestamp(day)).date().isoformat()
+
+
+def selection_supply_window(trade_date: str, *, roll_back_closed: bool = False) -> frozenset[str]:
+    day = pd.Timestamp(trade_date)
+    offset = _session_offset()
+    if not offset.is_on_offset(day):
+        if not roll_back_closed:
+            return frozenset()
+        day = offset.rollback(day)
+    return frozenset(pd.date_range(end=day, periods=SUPPLY.LOOKBACK_DAYS, freq=offset).strftime("%Y-%m-%d"))
+
+
+def _normalize_tickers(values: pd.Series) -> pd.Series:
+    return values.astype("string").str.strip().str.zfill(6)
+
+
+def valid_supply_amounts(frame: pd.DataFrame) -> pd.Series:
+    if not {"foreign_buy", "inst_buy"}.issubset(frame.columns):
+        return pd.Series(False, index=frame.index)
+    return np.isfinite(pd.to_numeric(frame["foreign_buy"], errors="coerce")) & np.isfinite(
+        pd.to_numeric(frame["inst_buy"], errors="coerce")
+    )
+
+
+def complete_supply_rows(frame: pd.DataFrame, tickers: set[str], dates: frozenset[str]) -> pd.DataFrame:
+    if not dates or not {"date", "ticker", "foreign_buy", "inst_buy"}.issubset(frame.columns):
+        return pd.DataFrame()
+    rows = frame.loc[frame["date"].isin(dates)].copy()
+    rows["ticker"] = _normalize_tickers(rows["ticker"])
+    rows = rows.loc[rows["ticker"].isin(tickers)].drop_duplicates(["ticker", "date"], keep=False)
+    rows = rows.loc[valid_supply_amounts(rows)]
+    complete = rows.groupby("ticker")["date"].transform("size").eq(len(dates))
+    return rows.loc[complete]
+
+
+def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> SelectionInputQuality:
+    directory = fspath(data_dir)
+    stocks = load_csv_file(directory, "korean_stocks_list.csv", deep_copy=False)
+    tickers = _normalize_tickers(stocks.get("ticker", pd.Series(dtype="string")))
+    expected = set(tickers[tickers.str.fullmatch(r"[0-9A-Z]{6}", na=False)])
+    prices = load_csv_file(directory, "daily_prices.csv", deep_copy=False)
+    priced: set[str] = set()
+    if {"ticker", "date", "close"}.issubset(prices.columns):
+        rows = prices.loc[prices["date"].eq(trade_date), ["ticker", "close"]].copy()
+        rows["ticker"] = _normalize_tickers(rows["ticker"])
+        rows = rows.drop_duplicates("ticker", keep=False)
+        closes = pd.to_numeric(rows["close"], errors="coerce")
+        priced = expected.intersection(rows.loc[closes.gt(0) & np.isfinite(closes), "ticker"])
+    supply = load_csv_file(directory, "all_institutional_trend_data.csv", deep_copy=False)
+    complete = complete_supply_rows(supply, priced, selection_supply_window(trade_date))
+    sources = complete["source"].fillna("pykrx").unique() if "source" in complete else ["pykrx"]
+    eligible = frozenset(complete["ticker"]) if not complete.empty else frozenset()
+    return SelectionInputQuality(
+        trade_date, len(expected), len(priced), len(eligible),
+        tuple(sorted(sources)) if eligible else (), eligible,
+    )
+
+
+def require_selection_inputs(data_dir: str | PathLike[str], target_date: str | None) -> SelectionInputQuality:
+    result = inspect_selection_inputs(data_dir, selection_trade_date(target_date))
+    if not result.ready:
+        message = (
+            f"{result.trade_date} 선정 자료 부족 "
+            f"(종가 {result.price_count}/{result.expected_count}, "
+            f"5거래일 수급 {result.supply_count}/{result.expected_count})"
+        )
+        logger.warning(message)
+        raise ValueError(message)
+    return result

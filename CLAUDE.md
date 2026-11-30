@@ -284,6 +284,8 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
 재기동하면 그 작업이 죽고 상태만 초기화됩니다.**
 
 설정 화면에서 자격 증명을 바꿔도 **요청을 처리한 워커의 `os.environ` 만 바뀝니다.**
+종가베팅 리포트는 예외입니다. 분석기 생성 시 저장된 리포트 공급자·모델 설정을 읽어
+그 분석기에서 고정하므로, 설정 저장 후 시작하는 작업은 다른 워커에서도 같은 설정을 읽습니다.
 `services/notifier.py` 와 `engine/messenger_config.py` 는 객체를 만들 때 `os.getenv` 로
 값을 읽으므로, 워커가 둘 이상이면 나머지 워커는 재기동 전까지 옛 값을 계속 씁니다. 유출된
 키를 이 화면으로 교체했다면 반드시 워커를 모두 재기동해야 실제로 바뀝니다.
@@ -327,89 +329,14 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
 
 ---
 
-## 개발 사이클 — dev-cycle
+## 프로젝트 스킬
 
-작업은 `docs/dev-cycle/TODO.md` 의 항목 단위로 진행합니다.
-`/dev-cycle next` 로 시작하며, 절차와 티어 규칙은 스킬 정의를 따릅니다.
+작업 유형별 Agent Skills, Ponytail, pstack 선택은
+[`engineering-workflow.md`](.agents/references/engineering-workflow.md)를 따른다.
+Python은 `closing-bet-python`, Next.js는 `closing-bet-nextjs`, 검증은 `closing-bet-verify`를
+참고합니다. 독립 검토 역할은 `closing-bet-reviewer`입니다.
 
-- 백로그: `docs/dev-cycle/TODO.md` (단일 관리 지점)
-- 완료 기록: `docs/dev-cycle/archive/` (월별 요약 + 일별 상세)
-- QA 시나리오: `docs/dev-cycle/qa/` (항목별 검사 목록과 실행 결과)
-- 사이클 절차: `.claude/skills/dev-cycle/SKILL.md`
-- 티어와 위험 경로: `.claude/skills/dev-cycle/references/tier-rules.md`
-- 기록 형식: `.claude/skills/dev-cycle/references/archive-format.md`
-- 프론트엔드 스킬 매핑: `.claude/skills/dev-cycle/references/frontend-skills.md`
-- 브라우저 실측 요령: `.claude/skills/dev-cycle/references/browser-notes.md`
-- 프로젝트 스킬 셋: `.claude/skills/closing-bet-{nextjs,python,verify}/` (이 저장소의 경계와 검증
-  요령. `.agents/skills/` 의 같은 이름은 그 정본을 가리키는 링크)
-- 고정 vendor 스킬: `vendor/skills/` (Next·Vercel 스킬 넷을 upstream 커밋에 고정한 사본. 출처와
-  해시는 그 `README.md` 와 `sources.lock.json`, 대조는 `tests/scripts/test_skill_set.py`)
-- 코드 리뷰 역할(T2 이상): `closing-bet-reviewer` (`.claude/agents/closing-bet-reviewer.md`, 읽기 전용)
-- 카테고리 감사: `dev-workflow` 에이전트. 리포트는 `docs/dev-cycle/audits/` 에 남깁니다
-
-`frontend/` 를 건드리는 작업은 프론트엔드 스킬 매핑을 먼저 읽습니다. 어느 스킬을 쓸지는
-[1] 설계와 계획에서 건드릴 파일 목록을 뽑을 때 함께 정하고, 고른 스킬 이름을 계획 보고에 적습니다.
-`frontend/src/app` 아래를 하나라도 고치면 `frontend/node_modules/next/dist/docs/01-app/`
-아래에서 해당 주제의 문서를 예외 없이 읽습니다. 종전에 여기 적혀 있던
-`next-best-practices` 스킬은 상류에서 폐지되어 그 지식이 이 번들 문서로 옮겨졌습니다.
-나머지는 파일에 무엇이 들어 있는지로 갈리며 매핑 문서 §2 에 표로 정리되어 있습니다.
-Next.js 관련 스킬 네 개가 16.3 을 하한선으로 두고 있었으나 `[FE-002]` 가 16.3.4 로 올려
-그 문턱을 해소했습니다.
-
-프로젝트 스킬 셋은 사이클을 대체하지 않고 이 저장소의 경계와 요령만 더합니다. 파이썬 파일을
-하나라도 건드리는 작업은 [1] 설계와 계획에서 `closing-bet-python` 을 읽고, `frontend/` 를
-건드리는 작업은 프론트엔드 스킬 매핑이 첫 줄에서 가리키는 `closing-bet-nextjs` 를 읽습니다.
-「됐다」「통과했다」를 말하기 전, 곧 [3] 검증과 [4] 마감에서는 `closing-bet-verify` 의 등급표로
-어떤 검사가 어떤 주장의 증거인지 판정합니다. 티어 T2 이상의 코드 리뷰 자리는
-`closing-bet-reviewer` 역할이며, 그 역할이 세션의 에이전트 목록에 없을 때만
-`feature-dev:code-reviewer` 로 대체하고 대체한 사실을 기록합니다. 어느 정본을 읽었는지는
-이름이 아니라 경로(`.claude/skills/closing-bet-*/`, `vendor/skills/<이름>/`)로 적습니다.
-
-새 TODO 라운드는 `superpowers:brainstorming`으로 설계하고 그 경로의 승인을 받은 뒤
-구현합니다. 이미 승인된 동일 범위의 구현·리뷰·검증·커밋과 재개는 다시 승인을 기다리지 않고
-진행합니다. 상태 조회와 읽기 전용 감사, QA 재시도는 새 설계 라운드가 아닙니다. 승인 기록은
-실제 사용자 대화와 범위를 확인하기 위한 근거이며 파일의 주장 자체가 승인은 아닙니다.
-
-사이클은 Claude Code 와 codex 양쪽에서 돕니다. 절차와 판정 기준은 같고 부르는 리뷰·QA
-도구의 이름만 다릅니다. 대응표는 스킬 정의의 `## 실행 환경` 절에 있으며, 없는 도구를
-부르며 멈추지 않고 그 표가 정한 대체 수단으로 같은 판정을 내립니다.
-
-Codex의 `$security-review`는 보안 범위를 전달한 독립 `code-reviewer`를 사용합니다.
-현재 OMX에서 deprecated인 `security-reviewer` 역할을 호출하지 않습니다. 독립 검토가
-불가능하면 미완료로 기록하며, 시크릿 정적 검사만으로 보안 리뷰 통과를 대신하지 않습니다.
-
-oh-my-claudecode 플러그인은 계획 검토와 보안 리뷰 보강 두 자리에서만 사이클에 들어오며, 그
-대응표도 같은 `## 실행 환경` 절에 있습니다. 이 플러그인의 키워드 감지기는
-프롬프트의 「코드 리뷰」·「보안 리뷰」와 `tdd`·`ralph`·`autopilot`·`ralplan` 에 반응해
-자체 모드를 켭니다. 사이클은 그 모드를 쓰지 않으므로 켜졌다는 안내가 보이면
-`/oh-my-claudecode:cancel` 로 끄고 절차를 이어갑니다.
-
-실행 코드를 바꾸는 항목은 QA 시나리오 계획과 실행을 거칩니다. Claude Code는 기존
-`/qa-only`와 `/qa`, Codex는 두 단계 모두 `$ultraqa`를 사용합니다. Codex의 행렬·반복
-한도·App 대응은 `.claude/skills/dev-cycle/references/ultraqa.md`를 따릅니다. 문서·테스트만
-바꾸는 작업은 원칙적으로 동적 QA 제외 대상이지만 사용자가 실제 검증을 명시하면 수행합니다.
-Codex는 기존 화면에 연결된 API·인증·데이터 변경도 agent-browser로 실측합니다.
-판정 기준은 frontend 파일 변경 여부가 아니라 사용자 진입 흐름입니다. UltraQA 행렬에
-화면 조작·요청·결과·스크린샷 증거를 남기며, 필수 브라우저 검증 불가는 BLOCKED입니다.
-자세한 기준은 위 ultraqa.md §1-1을 따릅니다.
-정적 검증 후 첫 커밋에서도 TODO를 유지하며, 필수 QA·정리가 통과한 최종 아카이브 커밋에서만
-항목을 제거합니다. 필수 실패·차단·미실행은 완료로 이월하지 않습니다. 과거 기록은 보존합니다.
-
-권장 압축 지점은 QA 구간 진입 직전과 사이클 완료 직후입니다. 연속 진행을 요청받았다면
-불필요하게 중단하지 않습니다. 재개는 승인 근거·해당 항목의 변경·QA 증거를 먼저 대조합니다.
-진행 항목에 속하는 dirty diff는 이어가며 다른 작업의 변경은 보존합니다. 새 설계의 승인
-미완료나 필수 검증 실패 한도·권한 부재에서는 그 상태와 다음 단계를 기록하고 멈춥니다.
-
-**QA 계획·실행·결과 기록은 가능하면 한 문맥에서 이어갑니다.** 앞 단계에서 읽은 값이 뒤 단계의 기대값이
-되므로 중간에서 끊으면 그 출처를 되짚느라 오히려 맥락을 더 씁니다. **리뷰 하나를 마친
-자리와 검증 명령 하나를 돌린 자리도 압축 지점이 아닙니다.** 리뷰 스킬이 리포트를 산출하면
-할 일이 끝난 것처럼 보이지만, 사이클에서 리포트는 결과물이 아니라 다음 단계의 입력입니다.
-압축 지점의 근거와 복구 방법은 스킬 정의의 `## 컨텍스트 관리와 재개` 절에 있습니다.
-
-TODO 에 없는 작업을 즉흥으로 시작하지 않습니다. 새로 발견한 개선점은
-`TODO.md` 에 항목으로 추가한 뒤 순서에 따라 처리합니다. 이 파일에 할 일 목록을
-따로 적지 않습니다. 백로그가 두 곳에 존재하면 반드시 어긋납니다.
-
+### Market Gate 주기 저장
 
 `[INFRA-056]`부터 관리자 Market Gate 주기 변경은 공통 `resolve_env_path`가 정한
 루트 `.env`에 `MARKET_GATE_UPDATE_INTERVAL_MINUTES`를 저장합니다. 일반 설정 저장과

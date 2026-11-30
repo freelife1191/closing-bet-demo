@@ -1507,6 +1507,18 @@ def test_a_csv_window_that_misses_a_business_day_up_to_the_target_is_not_used(da
     assert bool(trend_service._build_trend_map(_one_ticker_csv(dates), target_datetime=target)) is kept
 
 
+@pytest.mark.parametrize("extra_day", ["2026-11-28", "2026-11-30"])
+def test_dated_supply_uses_the_same_window_as_selection_validation(extra_day):
+    days = ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"]
+    frame = _one_ticker_csv(days + [extra_day])
+    frame["foreign_buy"] = [10, 20, 30, 40, 50, 900]
+    result = trend_service._build_trend_map(frame, target_datetime="2026-11-30", exact_session_window=True)
+    if extra_day == "2026-11-28":
+        assert result["005930"]["foreign"] == 150
+    else:
+        assert "005930" not in result
+
+
 def test_a_target_run_without_the_target_day_in_csv_gets_the_reference_or_none(monkeypatch, tmp_path):
     """[FLOW-031] 기준일 참조도 없으면 None 이다. 종가베팅은 그 종목을 수급 결측으로 본다."""
     _one_ticker_csv(_MARCH_WEEK).to_csv(tmp_path / "all_institutional_trend_data.csv", index=False)
@@ -1528,8 +1540,8 @@ def test_a_target_run_without_the_target_day_in_csv_gets_the_reference_or_none(m
     trend_service.clear_investor_trend_5day_memory_cache()
 
 
-def test_a_trend_map_saved_under_the_v2_suffix_is_not_read(tmp_path):
-    """[FLOW-031] v2 스냅숏에는 기준일 행 없이 전날로 끝난 창이 들어 있을 수 있어 읽지 않는다."""
+@pytest.mark.parametrize("old_version", ["v2", "v3"])
+def test_a_trend_map_saved_with_an_old_window_rule_is_not_read(tmp_path, old_version):
     _one_ticker_csv(_MARCH_WEEK).to_csv(tmp_path / "all_institutional_trend_data.csv", index=False)
     trend_service.clear_investor_trend_5day_memory_cache()
     filepath, signature = trend_service._resolve_trend_file_context(
@@ -1537,7 +1549,7 @@ def test_a_trend_map_saved_under_the_v2_suffix_is_not_read(tmp_path):
     )
     stale_map = trend_service._build_trend_map(_one_ticker_csv(_MARCH_WEEK), target_datetime="2026-03-09")
     sqlite_payload_cache.save_json_payload_to_sqlite(
-        filepath=f"{filepath}::investor_trend_5day_unified_v2::20260310", signature=signature,
+        filepath=f"{filepath}::investor_trend_5day_unified_{old_version}::20260310", signature=signature,
         payload=trend_service._serialize_trend_map(stale_map),
     )
 

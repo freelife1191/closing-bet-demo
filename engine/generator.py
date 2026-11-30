@@ -108,6 +108,9 @@ async def run_screener(
     markets: List[str] = None,
     target_date: str = None,  # YYYY-MM-DD 형식 (테스트용)
     top_n: int = 300,
+    *,
+    input_quality: Optional[Dict] = None,
+    eligible_tickers: frozenset[str] | None = None,
 ) -> ScreenerResult:
     """
     스크리너 실행 (간편 함수)
@@ -118,11 +121,13 @@ async def run_screener(
     parsed_date = _parse_target_date_impl(target_date)
 
     async with SignalGenerator(capital=capital) as generator:
-        signals = await generator.generate(target_date=parsed_date, markets=markets, top_n=top_n)
+        options = {"eligible_tickers": eligible_tickers} if eligible_tickers is not None else {}
+        signals = await generator.generate(target_date=parsed_date, markets=markets, top_n=top_n, **options)
+        analyzed_date = parsed_date or getattr(generator, "analysis_trade_date", None)
         summary = generator.get_summary(signals)
 
         # 2. Market Gate 실행
-        market_status = _run_market_gate_analysis_impl(logger=logger)
+        market_status = _run_market_gate_analysis_impl(logger=logger, target_date=analyzed_date)
 
         # 3. Final Market Summary (LLM)
         market_summary = await _generate_market_summary_impl(
@@ -153,7 +158,7 @@ async def run_screener(
         total_candidates = _normalize_total_candidates(phase1_passed, filtered_count)
 
         result = ScreenerResult(
-            date=parsed_date if parsed_date else date.today(),
+            date=analyzed_date or date.today(),
             total_candidates=total_candidates,  # 1차 필터 통과 수 (CANDIDATES)
             filtered_count=filtered_count,      # 최종 선정 수 (FILTERED)
             scanned_count=generator.scan_stats.get("scanned", 0),
@@ -164,6 +169,7 @@ async def run_screener(
             market_status=market_status,
             market_summary=market_summary,
             trending_themes=trending_themes,
+            input_quality=input_quality,
         )
 
         # 결과 저장

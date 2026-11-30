@@ -7,7 +7,7 @@ run_screener 런타임 보조 유틸.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 from typing import Dict, List, Optional
 
 from engine.market_gate import MarketGate
@@ -26,14 +26,15 @@ def parse_target_date(target_date: Optional[str]) -> Optional[datetime.date]:
         return None
 
 
-def run_market_gate_analysis(*, logger) -> Dict:
+def run_market_gate_analysis(*, logger, target_date: Optional[date] = None) -> Dict:
     """Market Gate 분석 실행."""
     print("\n[Market Gate] 시장 상태 분석 중...")
     market_status = {}
     try:
         market_gate = MarketGate()
-        market_status = market_gate.analyze()
-        market_gate.save_analysis(market_status)
+        date_str = target_date.isoformat() if target_date else None
+        market_status = market_gate.analyze(target_date=date_str)
+        market_gate.save_analysis(market_status, target_date=date_str)
         print(f"  -> 상태: {market_status.get('status')} (Score: {market_status.get('total_score')})")
     except Exception as error:
         logger.error(f"Market Gate Error: {error}")

@@ -67,3 +67,14 @@ def test_get_supply_data_with_target_falls_back_to_the_verified_service(monkeypa
 
     _stub(monkeypatch, pykrx=None, unified=None)
     assert asyncio.run(KRXCollector(_Config(str(tmp_path))).get_supply_data("005930", target_date="20260304")) is None
+
+
+def test_verified_run_reads_local_supply_before_trying_a_reference(monkeypatch, tmp_path):
+    calls = _stub(monkeypatch, unified={"foreign": 1, "institution": 2})
+    collector = KRXCollector(_Config(str(tmp_path)))
+    collector.verified_tickers = frozenset({"005930"})
+    supply = asyncio.run(collector.get_supply_data("005930", target_date="20260304"))
+    assert (supply.foreign_buy_5d, supply.inst_buy_5d) == (1, 2)
+    assert calls["unified"]["target_datetime"] == "20260304"
+    assert calls["unified"]["exact_session_window"] is True
+    assert "pykrx" not in calls

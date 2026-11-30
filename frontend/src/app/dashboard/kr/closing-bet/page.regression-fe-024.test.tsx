@@ -112,6 +112,27 @@ beforeEach(() => {
 });
 
 describe('[FE-024] 버튼의 접근 가능한 이름', () => {
+  it('과거 리포트에서는 최신 리포트 재분석을 노출하지 않는다', async () => {
+    const past = '2026-09-17';
+    api.fetchAPI.mockImplementation(async (path: string) => {
+      if (path.endsWith('/dates')) return [past];
+      if (path.endsWith('/latest') || path.endsWith(`/history/${past}`)) {
+        return { date: path.endsWith('/latest') ? KST_DATE.format(new Date()) : past,
+          signals: [SIGNAL], total_candidates: 1, filtered_count: 1, updated_at: TODAY() };
+      }
+      return {};
+    });
+    await renderPage();
+    expect(screen.getByRole('button', { name: 'AI 리포트 재분석' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /이 종목만 재분석/ })).toBeTruthy();
+
+    fireEvent.change(screen.getByRole('combobox', { name: '리포트 날짜' }), { target: { value: past } });
+    await screen.findByRole('heading', { name: '태웅' });
+    expect(screen.queryByRole('button', { name: 'AI 리포트 재분석' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /이 종목만 재분석/ })).toBeNull();
+    expect(costlyCalls()).toHaveLength(0);
+  });
+
   it('종가베팅 화면의 모든 버튼이 이름을 가진다', async () => {
     await renderPage();
 
@@ -210,7 +231,7 @@ describe('[FE-024] 비용을 일으키는 조작의 확인 절차', () => {
   it('버튼을 눌러도 곧바로 API 를 부르지 않고 확인을 묻는다', async () => {
     await renderPage();
 
-    fireEvent.click(screen.getByRole('button', { name: 'GEMINI AI 재분석' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 리포트 재분석' }));
 
     expect(costlyCalls()).toEqual([]);
     expect(dialog()).toBeTruthy();
@@ -220,7 +241,7 @@ describe('[FE-024] 비용을 일으키는 조작의 확인 절차', () => {
   it('취소를 누르면 아무것도 실행하지 않는다', async () => {
     await renderPage();
 
-    fireEvent.click(screen.getByRole('button', { name: 'GEMINI AI 재분석' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 리포트 재분석' }));
     fireEvent.click(within(dialog()!).getByRole('button', { name: '취소' }));
 
     expect(costlyCalls()).toEqual([]);
@@ -230,7 +251,7 @@ describe('[FE-024] 비용을 일으키는 조작의 확인 절차', () => {
   it('실행을 눌러야 Gemini 재분석이 나간다', async () => {
     await renderPage();
 
-    fireEvent.click(screen.getByRole('button', { name: 'GEMINI AI 재분석' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI 리포트 재분석' }));
     fireEvent.click(within(dialog()!).getByRole('button', { name: '실행' }));
 
     await waitFor(() =>

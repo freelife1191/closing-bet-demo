@@ -498,11 +498,13 @@ def test_write_vcp_signals_latest_keeps_previous_file_when_write_fails(monkeypat
         )
 
     assert latest_path.read_text(encoding="utf-8") == previous
-    assert [p.name for p in data_dir.iterdir()] == ["vcp_signals_latest.json"]
+    assert {p.name for p in data_dir.iterdir()} == {
+        "vcp_signals_latest.json", "vcp_signals_latest.json.lock",
+    }
 
 
 def test_create_signals_log_returns_false_when_latest_replace_fails(monkeypatch, tmp_path):
-    # [VCP-058] 최신 파일 교체가 실패하면 기존 파일이 남고, except 갈래의 재저장도 실패하지만 False 로 끝난다
+    # 최신 파일 교체가 실패하면 기존 파일이 남고 False 로 끝난다.
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     latest_path = data_dir / "vcp_signals_latest.json"
@@ -522,7 +524,22 @@ def test_create_signals_log_returns_false_when_latest_replace_fails(monkeypatch,
 
     assert init_data.create_signals_log(target_date="2026-02-19", run_ai=False) is False
     assert latest_path.read_text(encoding="utf-8") == previous
-    assert not [p.name for p in data_dir.iterdir() if p.name.startswith("vcp_signals_latest.json.")]
+    assert [p.name for p in data_dir.iterdir() if p.name.startswith("vcp_signals_latest.json.")] == [
+        "vcp_signals_latest.json.lock",
+    ]
+
+
+def test_failed_first_vcp_run_does_not_publish_zero_signals(monkeypatch, tmp_path):
+    (tmp_path / "data").mkdir()
+
+    class FailedScreener:
+        def __init__(self, **kwargs):
+            raise RuntimeError("unavailable input")
+
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr("engine.screener.SmartMoneyScreener", FailedScreener)
+    assert init_data.create_signals_log(target_date="2026-11-30", run_ai=False) is False
+    assert not (tmp_path / "data" / "vcp_signals_latest.json").exists()
 
 
 def test_should_abort_daily_pykrx_bulk_fetch_detects_known_error_signature():
@@ -668,6 +685,20 @@ def test_create_daily_prices_holiday_only_range_does_not_fall_back(monkeypatch, 
     # 직전 거래일 행이 그대로 남고 휴장일 행은 생기지 않는다
     assert saved["date"].tolist() == ["2026-09-23", "2026-09-23"]
     assert saved["close"].tolist() == [105, 52]
+
+
+def test_create_daily_prices_uses_fallback_when_only_earlier_bars_arrive(monkeypatch, tmp_path):
+    existing = [["2026-09-21", "000001", 100, 110, 90, 100, 100, 10000]]
+    frames = {
+        "20260922": _krx_ohlcv_frame({"000001": (100, 110, 90, 105)}),
+    }
+    result, fallbacks, saved = _run_daily_prices_with_fake_krx(
+        monkeypatch, tmp_path, "2026-09-23", frames, existing
+    )
+
+    assert result is True
+    assert fallbacks == 1
+    assert sorted(saved["date"].unique()) == ["2026-09-21", "2026-09-22"]
 
 
 def test_create_daily_prices_falls_back_when_holiday_mixes_with_empty_day(monkeypatch, tmp_path):
@@ -915,6 +946,30 @@ def test_fetch_prices_yfinance_uses_chunked_download_with_timeout(monkeypatch, t
 
     saved = pd.read_csv(output_file, dtype={"ticker": str})
     assert set(saved["ticker"].unique()) == {"005930", "000660", "035420", "247540", "086520"}
+
+
+@pytest.mark.parametrize("bar_date", ["2026-03-03", "2026-03-04"])
+def test_fetch_prices_yfinance_rejects_missing_or_partial_target_day(monkeypatch, tmp_path, bar_date):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "korean_stocks_list.csv").write_text(
+        "ticker,market\n005930,KOSPI\n000660,KOSPI\n", encoding="utf-8",
+    )
+    output = data_dir / "daily_prices.csv"
+    original = "date,ticker,close\n2026-03-03,005930,100\n"
+    output.write_text(original, encoding="utf-8")
+    frame = pd.DataFrame(
+        {"Open": [100], "High": [110], "Low": [90], "Close": [105], "Volume": [1000]},
+        index=pd.DatetimeIndex([bar_date]),
+    )
+    fake_yf = types.ModuleType("yfinance")
+    fake_yf.download = lambda *_args, **_kwargs: pd.concat({"005930.KS": frame}, axis=1)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+
+    requested = datetime.datetime(2026, 3, 4)
+    assert init_data.fetch_prices_yfinance(requested, requested, str(output)) is False
+    assert output.read_text(encoding="utf-8") == original
 
 
 def test_fetch_prices_yfinance_aborts_on_max_runtime(monkeypatch, tmp_path):
@@ -1208,6 +1263,9 @@ def test_create_institutional_trend_keeps_rows_saved_by_overlapping_run(monkeypa
     saved = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
     assert result is True
     assert sorted(zip(saved["date"], saved["ticker"])) == [
+        ("2026-09-16", "000001"), ("2026-09-16", "069500"),
+        ("2026-09-17", "000001"), ("2026-09-17", "069500"),
+        ("2026-09-18", "000001"), ("2026-09-18", "069500"),
         ("2026-09-21", "000001"),
         ("2026-09-21", "000009"),
         ("2026-09-21", "069500"),
@@ -1236,7 +1294,13 @@ def test_toss_trend_backfill_does_not_overwrite_existing_rows(monkeypatch, tmp_p
     # Toss 근사값은 빈 (date, ticker) 만 채우고 pykrx 로 저장된 값은 덮지 않는다([INFRA-093])
     file_path = tmp_path / "data" / "all_institutional_trend_data.csv"
 
+    saved_once = False
+
     def _other_run_saves_exact_value():
+        nonlocal saved_once
+        if saved_once:
+            return
+        saved_once = True
         other = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
         other.loc[len(other)] = ["2026-09-22", "000001", 30, 40]
         other.to_csv(file_path, index=False)
@@ -1258,6 +1322,118 @@ def test_toss_trend_backfill_does_not_overwrite_existing_rows(monkeypatch, tmp_p
     assert values[("2026-09-21", "000001")] == (1, 2)
     assert values[("2026-09-22", "000001")] == (30, 40)
     assert values[("2026-09-18", "000001")] == (7000, 9000)
+
+
+def test_toss_backfill_repairs_invalid_row_but_preserves_valid_zero(monkeypatch, tmp_path):
+    path = tmp_path / "supply.csv"
+    path.write_text(
+        "date,ticker,foreign_buy,inst_buy\n"
+        "2026-11-30,005930,,40\n"
+        "2026-11-30,000660,0,0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: [
+        {"date": "2026-11-30", "ticker": ticker, "foreign_buy": 50, "inst_buy": 60, "source": "toss"}
+    ])
+
+    assert init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"005930", "000660"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+    assert _saved_rows_on(path, "2026-11-30") == [("000660", 0, 0), ("005930", 50, 60)]
+
+
+def test_toss_backfill_coverage_counts_existing_valid_rows_and_excludes_duplicates(monkeypatch, tmp_path):
+    path = tmp_path / "supply.csv"
+    path.write_text(
+        "date,ticker,foreign_buy,inst_buy\n"
+        "2026-11-30,000001,1,2\n"
+        "2026-11-30,000002,3,4\n"
+        "2026-11-30,000002,3,4\n"
+        "2026-11-30,000003,,4\n"
+        "2026-11-27,000003,7,8\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    monkeypatch.setattr(init_data, "SCREENING", types.SimpleNamespace(
+        SUPPLY_FALLBACK_MAX_TICKERS=10, SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS=0,
+        SUPPLY_FALLBACK_EMPTY_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=0.75,
+    ))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: (
+        [{"date": "2026-11-30", "ticker": ticker, "foreign_buy": 0, "inst_buy": 6}]
+        if ticker == "000004" else []
+    ))
+
+    result = init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"000001", "000002", "000003", "000004"},
+        file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+
+    assert result is False
+    assert _saved_rows_on(path, "2026-11-27") == [("000003", 7, 8)]
+    assert len([row for row in _saved_rows_on(path, "2026-11-30") if row[0] == "000002"]) == 2
+    assert ("000004", 0, 6) in _saved_rows_on(path, "2026-11-30")
+
+
+def test_toss_backfill_coverage_includes_complete_existing_ticker(monkeypatch, tmp_path):
+    path = tmp_path / "supply.csv"
+    pd.DataFrame([
+        {"date": day, "ticker": "000001", "foreign_buy": 0, "inst_buy": 1}
+        for day in ("2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30")
+    ]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data, "SCREENING", types.SimpleNamespace(
+        SUPPLY_FALLBACK_MAX_TICKERS=10, SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS=0,
+        SUPPLY_FALLBACK_EMPTY_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=1.0,
+    ))
+    fetched = []
+
+    def collect(ticker, *_):
+        fetched.append(ticker)
+        return [{"date": "2026-11-30", "ticker": ticker, "foreign_buy": 2, "inst_buy": 3}]
+
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", collect)
+    assert init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"000001", "000002"}, file_path=str(path),
+        expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+    assert fetched == ["000002"]
+    assert _saved_rows_on(path, "2026-11-30") == [("000001", 0, 1), ("000002", 2, 3)]
+
+
+def test_toss_backfill_does_not_replace_invalid_row_with_invalid_value(monkeypatch, tmp_path):
+    path = tmp_path / "supply.csv"
+    path.write_text("date,ticker,foreign_buy,inst_buy\n2026-11-30,005930,,40\n", encoding="utf-8")
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: [
+        {"date": "2026-11-30", "ticker": ticker, "foreign_buy": float("inf"), "inst_buy": 60}
+    ])
+
+    assert not init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"005930"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+    row = pd.read_csv(path).iloc[0]
+    assert pd.isna(row["foreign_buy"])
+    assert row["inst_buy"] == 40
+
+
+def test_toss_backfill_rejects_duplicate_collected_keys(monkeypatch, tmp_path):
+    path = tmp_path / "supply.csv"
+    path.write_text("date,ticker,foreign_buy,inst_buy\n2026-11-30,005930,,40\n", encoding="utf-8")
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: [
+        {"date": "2026-11-30", "ticker": ticker, "foreign_buy": 10, "inst_buy": 20},
+        {"date": "2026-11-30", "ticker": ticker, "foreign_buy": 30, "inst_buy": 40},
+    ])
+
+    assert not init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"005930"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+    row = pd.read_csv(path).iloc[0]
+    assert pd.isna(row["foreign_buy"])
+    assert row["inst_buy"] == 40
 
 
 def _saved_rows_on(file_path, date):
@@ -1418,7 +1594,7 @@ def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window
         )
     }
     assert result is True
-    assert called == ["20260917", "20260921"]
+    assert called == ["20260916", "20260917", "20260921"]
     assert values[("2026-09-14", "000001")] == (1, 1, "")
     assert values[("2026-09-17", "000001")] == (100, 200, "")
     assert values[("2026-09-17", "069500")] == (100, 200, "")
@@ -1589,7 +1765,8 @@ def test_create_institutional_trend_stop_request_skips_toss_backfill(monkeypatch
             state.STOP_REQUESTED = True
             return pd.DataFrame({"순매수거래대금": [100, 100]}, index=["000001", "069500"])
 
-    rows = [("2026-09-18", t, 1, 2) for t in ("000001", "069500")]
+    rows = [(day, ticker, 1, 2) for day in ("2026-09-16", "2026-09-17", "2026-09-18")
+            for ticker in ("000001", "069500")]
     toss_calls = []
     file_path, result = _run_trend_refetch_case(monkeypatch, tmp_path, rows, _StopAfterFirstDay, toss_calls)
 
@@ -1639,6 +1816,9 @@ def test_historical_vcp_analysis_keeps_latest_files(monkeypatch, tmp_path):
     data_dir.mkdir()
     for prefix in ['ai_analysis_results', 'kr_ai_analysis']:
         (data_dir / f'{prefix}.json').write_text('latest sentinel')
+    latest_vcp = data_dir / "vcp_signals_latest.json"
+    latest_bytes = b'{"date":"2026-03-06","signals":[{"ticker":"000660"}]}'
+    latest_vcp.write_bytes(latest_bytes)
     monkeypatch.setattr(init_data, 'BASE_DIR', str(tmp_path))
     monkeypatch.setattr('engine.screener.SmartMoneyScreener', _DummyScreener)
     monkeypatch.setattr('engine.market_gate.MarketGate', _DummyMarketGate)
@@ -1654,6 +1834,7 @@ def test_historical_vcp_analysis_keeps_latest_files(monkeypatch, tmp_path):
     monkeypatch.setattr('engine.collectors.EnhancedNewsCollector', News)
     monkeypatch.setattr('pykrx.stock.get_index_ohlcv', lambda *args: pd.DataFrame())
     assert init_data.create_signals_log('2026-02-19', run_ai=True) is True
+    assert latest_vcp.read_bytes() == latest_bytes
     for prefix in ['ai_analysis_results', 'kr_ai_analysis']:
         assert (data_dir / f'{prefix}.json').read_text() == 'latest sentinel'
         assert json.loads((data_dir / f'{prefix}_20260219.json').read_text())['signals'][0]['gemini_recommendation']['confidence'] == 75
@@ -1759,6 +1940,9 @@ def test_create_signals_log_keeps_unreadable_log_when_cleanup_fails(monkeypatch,
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = data_dir / "signals_log.csv"
     log_path.write_text(_RAGGED_LOG, encoding="utf-8")
+    previous = b'{"date":"2026-09-21","signals":[{"ticker":"005930"}]}'
+    latest_path = data_dir / "vcp_signals_latest.json"
+    latest_path.write_bytes(previous)
 
     monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
     monkeypatch.setattr("engine.screener.SmartMoneyScreener", _EmptyScreener)
@@ -1767,9 +1951,7 @@ def test_create_signals_log_keeps_unreadable_log_when_cleanup_fails(monkeypatch,
 
     assert result is False
     assert log_path.read_text(encoding="utf-8") == _RAGGED_LOG
-    latest = json.loads((data_dir / "vcp_signals_latest.json").read_text(encoding="utf-8"))
-    assert latest["date"] == "2026-09-22"
-    assert latest["signals"] == []
+    assert latest_path.read_bytes() == previous
 
 
 def test_create_signals_log_recovers_from_empty_log_with_signals(monkeypatch, tmp_path):

@@ -9,20 +9,28 @@ from __future__ import annotations
 import json
 import logging
 
+import pytest
+
 from scripts import init_data
 from services.kr_market_vcp_background_service import run_vcp_background_pipeline
+from services import kr_market_vcp_background_service as background
+from services.selection_input_quality import SelectionInputQuality
 
 
-def _run(monkeypatch, tmp_path, *, create_result, latest_signals):
+def _run(monkeypatch, tmp_path, *, create_result, latest_signals, failed_input=None):
     """init_data 의 네 단계를 가짜로 바꾸고 파이프라인을 돌린 뒤 상태와 가격 동기화 호출 여부를 돌려준다."""
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "vcp_signals_latest.json").write_text(
         json.dumps({"date": "2026-09-21", "signals": latest_signals}), encoding="utf-8"
     )
     monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
-    monkeypatch.setattr(init_data, "create_daily_prices", lambda target_date=None: None)
-    monkeypatch.setattr(init_data, "create_institutional_trend", lambda target_date=None: None)
+    monkeypatch.setattr(init_data, "create_daily_prices", lambda target_date=None: failed_input != "가격")
+    monkeypatch.setattr(init_data, "create_institutional_trend", lambda target_date=None: failed_input != "수급")
     monkeypatch.setattr(init_data, "create_signals_log", lambda **_kwargs: create_result)
+    if failed_input != "부분 수급":
+        monkeypatch.setattr(background, "require_selection_inputs", lambda *_: SelectionInputQuality(
+            "2026-09-21", 1, 1, 1, ("pykrx",), frozenset({"005930"}),
+        ))
     synced: list[bool] = []
     monkeypatch.setattr(init_data, "update_vcp_signals_recent_price", lambda: synced.append(True))
 
@@ -34,6 +42,23 @@ def _run(monkeypatch, tmp_path, *, create_result, latest_signals):
         logger=logging.getLogger("test.vcp_background"),
     )
     return status, synced
+
+
+@pytest.mark.parametrize("failed_input", ["가격", "수급"])
+def test_run_vcp_background_pipeline_blocks_stale_inputs(monkeypatch, tmp_path, failed_input):
+    status, synced = _run(
+        monkeypatch, tmp_path, create_result=True, latest_signals=[], failed_input=failed_input
+    )
+    assert status["status"] == "error"
+    assert f"{failed_input} 데이터" in status["message"]
+    assert synced == []
+
+
+def test_run_vcp_background_pipeline_does_not_start_without_saved_inputs(monkeypatch, tmp_path):
+    status, synced = _run(monkeypatch, tmp_path, create_result=True, latest_signals=[], failed_input="부분 수급")
+    assert status["status"] == "error"
+    assert "수급" in status["message"]
+    assert synced == []
 
 
 def test_run_vcp_background_pipeline_reports_save_failure_as_error(monkeypatch, tmp_path):
@@ -66,3 +91,30 @@ def test_run_vcp_background_pipeline_keeps_no_match_message_for_zero_signals(mon
 
     assert status["status"] == "success"
     assert status["message"] == "완료: 조건 충족 종목 없음"
+
+
+def test_historical_refresh_counts_requested_date_without_syncing_latest(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    directory = tmp_path / "data"
+    directory.mkdir()
+    latest = directory / "vcp_signals_latest.json"
+    latest.write_text(json.dumps({"date": "2026-11-30", "signals": [{}, {}, {}]}), encoding="utf-8")
+    (directory / "signals_log.csv").write_text(
+        "signal_date,ticker\n2026-11-27,005930\n2026-11-30,000660\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data, "create_daily_prices", lambda **_: True)
+    monkeypatch.setattr(init_data, "create_institutional_trend", lambda **_: True)
+    monkeypatch.setattr(init_data, "create_signals_log", lambda **_: True)
+    monkeypatch.setattr(background, "require_selection_inputs", lambda *_: SelectionInputQuality(
+        "2026-11-27", 1, 1, 1, ("pykrx",), frozenset({"005930"}),
+    ))
+    sync = Mock()
+    monkeypatch.setattr(init_data, "update_vcp_signals_recent_price", sync)
+    status = {}
+
+    run_vcp_background_pipeline("2026-11-27", None, status, logging.getLogger(__name__))
+
+    assert status["message"] == "완료: 1개 시그널 감지"
+    sync.assert_not_called()

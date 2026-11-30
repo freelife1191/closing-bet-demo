@@ -41,6 +41,8 @@ _OBSERVED_KEYS = (
     "NEXT_PUBLIC_UNSUPPORTED",
     "PORT",
     "NEXT_TELEMETRY_DISABLED",
+    "LOCAL_ADMIN_PASSWORD",
+    "LOCAL_ADMIN_ORIGIN",
 )
 
 
@@ -112,6 +114,59 @@ def _run(frontend: Path, command: str, *args: str, env: dict[str, str] | None = 
 
 def _observed(frontend: Path) -> dict[str, object]:
     return json.loads((frontend / "observed.json").read_text(encoding="utf-8"))
+
+
+def test_dev_admin_isolates_listener_session_and_upstream(tmp_path: Path) -> None:
+    frontend = _fixture(tmp_path)
+    result = _run(frontend, "dev-admin", env={
+        "ADMIN_EMAILS": "qa@example.invalid",
+        "API_URL": "http://localhost:5519",
+        "NEXTAUTH_URL": "https://production.example.invalid",
+        "NEXTAUTH_URL_INTERNAL": "https://internal.example.invalid",
+        "NEXTAUTH_SECRET": "production-secret",
+        "LOCAL_ADMIN_PASSWORD": "qa-local-password-123",
+        "PORT": "3519",
+    })
+    assert result.returncode == 0, result.stderr
+    observed = _observed(frontend)
+    assert observed["argv"] == ["dev", str(frontend), "--hostname", "127.0.0.1"]
+    child = observed["env"]
+    assert child["NODE_ENV"] == "development"
+    assert child["LOCAL_ADMIN_ORIGIN"] == child["NEXTAUTH_URL"] == "http://127.0.0.1:3519"
+    assert "NEXTAUTH_URL_INTERNAL" not in child
+    assert child["NEXTAUTH_SECRET"] != "production-secret"
+    assert child["API_URL"] == "http://localhost:5519"
+    assert child["LOCAL_ADMIN_PASSWORD"] not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("command", ["dev", "build", "start"])
+def test_default_commands_drop_local_admin_credentials(tmp_path: Path, command: str) -> None:
+    frontend = _fixture(tmp_path)
+    result = _run(frontend, command, env={
+        "LOCAL_ADMIN_PASSWORD": "qa-local-password-123",
+        "LOCAL_ADMIN_ORIGIN": "http://127.0.0.1:3519",
+    })
+    assert result.returncode == 0, result.stderr
+    assert "LOCAL_ADMIN_PASSWORD" not in _observed(frontend)["env"]
+    assert "LOCAL_ADMIN_ORIGIN" not in _observed(frontend)["env"]
+
+
+@pytest.mark.parametrize(("args", "override"), [
+    (["--hostname", "0.0.0.0"], {}),
+    ([], {"API_URL": "https://production.example.invalid"}),
+    ([], {"NEXT_PUBLIC_API_URL": "https://production.example.invalid"}),
+    ([], {"LOCAL_ADMIN_PASSWORD": ""}),
+    ([], {"ADMIN_EMAILS": ""}),
+    ([], {"ADMIN_EMAILS": "user@example.com,invalid"}),
+    ([], {"INTERNAL_IDENTITY_SECRET": ""}),
+    ([], {"PORT": "80"}),
+])
+def test_dev_admin_rejects_unusable_or_nonlocal_configuration(tmp_path: Path, args, override) -> None:
+    frontend = _fixture(tmp_path)
+    env = {"LOCAL_ADMIN_PASSWORD": "qa-local-password-123", "ADMIN_EMAILS": "qa@example.invalid"}
+    result = _run(frontend, "dev-admin", *args, env={**env, **override})
+    assert result.returncode != 0
+    assert not (frontend / "observed.json").exists()
 
 
 def _stop_owned_process_group(process: subprocess.Popen[str]) -> None:

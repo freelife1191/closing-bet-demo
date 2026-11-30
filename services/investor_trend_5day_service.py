@@ -32,13 +32,12 @@ from services.kr_market_data_cache_sqlite_payload import (
     load_json_payload_from_sqlite,
     save_json_payload_to_sqlite,
 )
+from services.selection_input_quality import selection_supply_window
 
 logger = logging.getLogger(__name__)
 
 _TREND_FILENAME = "all_institutional_trend_data.csv"
-# [FLOW-025] 종목별 마지막 5행으로 만든 스냅숏, [FLOW-028] 영문자 코드가 숫자 코드와 섞인 스냅숏을 다시 쓰지 않도록 v2 로 바꿨다.
-# [FLOW-031] 기준일 행 없이 전날로 끝난 창을 기준일 키로 둔 스냅숏을 읽지 않도록 v3 로 바꿨다
-_SQLITE_KEY_SUFFIX = "::investor_trend_5day_unified_v3"
+_SQLITE_KEY_SUFFIX = "::investor_trend_5day_unified_v4"
 _SQLITE_MAX_ROWS = 256
 _REFERENCE_SQLITE_MAX_ROWS = 20_000
 _REFERENCE_SQLITE_NAMESPACE_DIR = ".investor_trend_reference_cache"
@@ -366,6 +365,7 @@ def _build_trend_map(
     trend_df: pd.DataFrame,
     *,
     target_datetime: datetime | pd.Timestamp | str | None = None,
+    exact_session_window: bool = False,
 ) -> dict[str, dict[str, Any]]:
     if trend_df.empty:
         return {}
@@ -395,34 +395,30 @@ def _build_trend_map(
             working = working[working["date"] <= normalized_target_datetime]
         if working.empty:
             return {}
-        # [FLOW-025] 종목마다 마지막 5행을 쓰면 행이 빠진 종목은 6거래일 이상의 합이 5일 값이 된다. 모든 종목을 같은 최근 5거래일로 잰다
-        # [FLOW-031] 기준일 실행은 끝쪽 부분 수집일을 빼지 않는다. 빼면 창이 전날로 끝나 아래 판정이 맵 전체를 버리고, 그날 행이 있는
-        # 종목까지 결측이 된다. 빼지 않으면 그날 행이 없는 종목만 빠진다. 최신 창은 전날 끝 창도 「최신」이라 [FLOW-025] 대로 뺀다
-        window_dates = (
-            recent_trading_dates(working["date"]) if normalized_target_datetime is None
-            else list(pd.Index(working["date"].unique()).sort_values()[-SUPPLY.LOOKBACK_DAYS:])
-        )
-        if normalized_target_datetime is not None:
-            # [FLOW-031] 창 끝 다음 날부터 기준일까지 빈 영업일이 있으면 그 창은 기준일의 5거래일이 아니다(그날 수집 실패).
-            # 빈 맵을 돌려주면 종목마다 missing_csv 로 기준일 참조를 묻고, 참조도 없으면 None 이다(비거래일 기준일은 참조의 끝 날짜
-            # 대조에서 늘 실패해 None). 휴장일 목록에 없는 휴장일을 기준일로 주면 여기서 버려진다. pykrx 로 확정한 기준일은 실제
-            # 거래일이지만 pykrx 가 실패하면 주말만 거른 날이 되므로 engine/market_schedule.py 의 목록을 해마다 채운다
+        if normalized_target_datetime is None:
+            window_dates = recent_trading_dates(working["date"])
+        elif exact_session_window:
+            window_dates = sorted(pd.Timestamp(day) for day in selection_supply_window(
+                normalized_target_datetime.date().isoformat(), roll_back_closed=True,
+            ))
+        else:
             from engine.market_schedule import MarketSchedule
 
-            missing_days = int(np.busday_count(
+            window_dates = list(pd.Index(working["date"].unique()).sort_values()[-SUPPLY.LOOKBACK_DAYS:])
+            if np.busday_count(
                 (window_dates[-1] + pd.Timedelta(days=1)).date(),
                 (normalized_target_datetime + timedelta(days=1)).date(),
                 holidays=MarketSchedule.known_holidays(),
-            ))
-            if missing_days:
-                logger.warning(
-                    "수급 CSV 가 기준일 %s 전 %s 로 끝나 영업일 %d일이 비었다. 기준일 5일 값을 CSV 로 만들지 않는다",
-                    normalized_target_datetime.strftime("%Y-%m-%d"), window_dates[-1].strftime("%Y-%m-%d"), missing_days,
-                )
+            ):
                 return {}
         ticker_count = working["ticker"].nunique()
-        working = working[working["date"].isin(window_dates)]
-        working = working.sort_values(["ticker", "date"])
+        working = (
+            working.loc[working["date"].isin(window_dates)]
+            .drop_duplicates(["ticker", "date"], keep=False)
+            .sort_values(["ticker", "date"])
+        )
+        if working.empty:
+            return {}
     elif normalized_target_datetime is not None:
         return {}
     else:
@@ -1033,6 +1029,7 @@ def _get_or_build_trend_map(
     data_dir: str,
     filename: str,
     target_datetime: datetime | pd.Timestamp | str | None = None,
+    exact_session_window: bool = False,
 ) -> dict[str, dict[str, Any]]:
     context = _resolve_trend_file_context(data_dir=data_dir, filename=filename)
     if context is None:
@@ -1040,6 +1037,8 @@ def _get_or_build_trend_map(
 
     filepath, signature = context
     target_key = _target_token(target_datetime)
+    if exact_session_window:
+        target_key = f"{target_key}:exact"
     memory_cache_key = (filepath, int(signature[0]), int(signature[1]), target_key)
 
     with _TREND_CACHE_LOCK:
@@ -1073,7 +1072,9 @@ def _get_or_build_trend_map(
         filename=filename,
         signature=signature,
     )
-    trend_map = _build_trend_map(trend_df, target_datetime=target_datetime)
+    trend_map = _build_trend_map(
+        trend_df, target_datetime=target_datetime, exact_session_window=exact_session_window,
+    )
     with _TREND_CACHE_LOCK:
         _TREND_CACHE[memory_cache_key] = trend_map
         _TREND_CACHE.move_to_end(memory_cache_key)
@@ -1118,6 +1119,7 @@ def get_investor_trend_5day_for_ticker(
     filename: str = _TREND_FILENAME,
     target_datetime: datetime | pd.Timestamp | str | None = None,
     verify_with_references: bool = True,
+    exact_session_window: bool = False,
 ) -> dict[str, Any] | None:
     """
     단일 ticker의 5거래일 수급 합산 데이터를 반환한다.
@@ -1154,6 +1156,7 @@ def get_investor_trend_5day_for_ticker(
         data_dir=normalized_data_dir,
         filename=filename,
         target_datetime=target_datetime,
+        exact_session_window=exact_session_window,
     )
     ticker_key = str(ticker).zfill(6)
     result = trend_map.get(ticker_key)
@@ -1169,6 +1172,7 @@ def get_investor_trend_5day_for_ticker(
 def get_investor_trends_5day_for_tickers(
     *, tickers: list[str], data_dir: str,
     target_datetime: datetime | pd.Timestamp | str | None,
+    exact_session_window: bool = False,
 ) -> dict[str, dict[str, Any] | None]:
     """최대 네 후보의 참조만 병렬 조회한다. CSV 준비는 호출 스레드에서 한다."""
     if len(tickers) > 4:
@@ -1177,7 +1181,10 @@ def get_investor_trends_5day_for_tickers(
     if not keys:
         return {}
     directory = _normalize_data_dir(data_dir)
-    trend_map = _get_or_build_trend_map(data_dir=directory, filename=_TREND_FILENAME, target_datetime=target_datetime)
+    trend_map = _get_or_build_trend_map(
+        data_dir=directory, filename=_TREND_FILENAME, target_datetime=target_datetime,
+        exact_session_window=exact_session_window,
+    )
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="supply-reference") as pool:
         futures = {key: pool.submit(_resolve_best_payload, data_dir=directory, csv_payload=trend_map.get(key),
                                    ticker=key, target_datetime=target_datetime, verify_with_references=True)

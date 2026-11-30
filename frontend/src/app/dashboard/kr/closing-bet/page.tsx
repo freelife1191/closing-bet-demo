@@ -27,8 +27,8 @@ const COSTLY_ACTIONS = {
     body: '스크리너 엔진을 실행해 모든 종목의 뉴스와 수급과 점수를 다시 계산합니다.',
   },
   gemini: {
-    name: 'GEMINI AI 재분석',
-    body: '기존 데이터를 기반으로 Gemini AI 를 재호출합니다. 미분석 항목과 실패 항목만 다시 분석합니다.',
+    name: 'AI 리포트 재분석',
+    body: '설정된 AI 공급자로 미분석 항목과 실패 항목을 다시 분석합니다.',
   },
 } as const;
 
@@ -141,6 +141,8 @@ interface ScreenerResult {
   stale_warning?: string;
   latest_available_date?: string;
   message?: string;
+  input_quality?: { trade_date: string; supply_sources: string[]; approximate: boolean };
+  local_recovery?: { data_source: string; prices_source: string; recovery_not_production: boolean };
 }
 
 interface StockDetailInfo {
@@ -848,7 +850,8 @@ export default function JonggaV2Page() {
   const [dates, setDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>('latest');
   const [refreshKey, setRefreshKey] = useState(0);
-  const retryTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const [loadMessage, setLoadMessage] = useState('');
+  const dataDateRef = useRef<string | null>(null);
 
   const [chartModal, setChartModal] = useState<{ isOpen: boolean, symbol: string, name: string }>({
     isOpen: false, symbol: '', name: ''
@@ -959,9 +962,10 @@ export default function JonggaV2Page() {
   const candidatesCount = data?.total_candidates ?? 0;
   const filteredCount = data?.filtered_count ?? data?.signals?.length ?? 0;
 
-  // 이 조작은 DATA STATUS 의 「GEMINI AI 재분석」과 같은 엔드포인트를 부르므로 같은
+  // 이 조작은 DATA STATUS 의 「AI 리포트 재분석」과 같은 엔드포인트를 부르므로 같은
   // 비용이 든다. 카드마다 있어서 오히려 실수로 누르기 쉬우므로 같은 확인 절차를 거친다.
   const requestRetryAnalysis = (stockCode: string) => {
+    if (selectedDate !== 'latest') return;
     if (!isAdmin) {
       setAlertModal({
         isOpen: true,
@@ -979,6 +983,7 @@ export default function JonggaV2Page() {
 
   const handleRetryAnalysis = async (stockCode: string) => {
     setRetryConfirmCode(null);
+    if (selectedDate !== 'latest') return;
     setAnalyzingGemini(true);
     setRetryingTicker(stockCode);
     try {
@@ -1159,65 +1164,43 @@ export default function JonggaV2Page() {
   }, []);
 
   useEffect(() => {
-    // Safety Force Timeout
-    const safetyTimer = setTimeout(() => {
-      setLoading(prev => {
-        if (prev) {
-          console.error("Force safety timeout triggered for Closing Bet data load");
-          return false;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sameDate = dataDateRef.current === selectedDate;
+    if (!sameDate) setData(null);
+    setLoading(!sameDate);
+    setLoadMessage('');
+    const url = selectedDate === 'latest' ? '/api/kr/jongga-v2/latest' : `/api/kr/jongga-v2/history/${selectedDate}`;
+
+    const load = async (attempt: number) => {
+      try {
+        const result = await fetchAPI<ScreenerResult>(url);
+        if (!active) return;
+        if (selectedDate === 'latest' && (result?.status === 'initializing' || result?.message?.includes('분석 중'))) {
+          throw new Error('분석 중');
         }
-        return prev;
-      });
-    }, 15000); // 15s absolute max wait
-
-    setLoading(true);
-    let url = '/api/kr/jongga-v2/latest';
-    if (selectedDate !== 'latest') {
-      url = `/api/kr/jongga-v2/history/${selectedDate}`;
-    }
-
-    fetchAPI(url)
-      .then((data: any) => {
-        // [Auto-Recovery] If initializing, retry in 5s
-        if (selectedDate === 'latest' && (data?.status === 'initializing' || data?.message?.includes('분석 중'))) {
-          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-          retryTimerRef.current = setTimeout(() => {
-            setRefreshKey(prev => prev + 1);
-          }, 5000);
-          // Do NOT set loading to false, keep spinning
-          return;
-        }
-
-        setData(data);
+        dataDateRef.current = selectedDate;
+        setData(result);
         setLoading(false);
-      })
-      .catch((err) => {
-        console.error('Failed to fetch data:', err);
-
-        // [Fix] 404 Not Found (데이터 없음)인 경우 무한 재시도 방지
-        if (err.status === 404 || err.message?.includes('404')) {
-          console.warn('Data not found (404). Stopping retry.');
-          setLoading(false);
-          setData(null); // Explicitly set null to trigger "No Data" UI
-          return;
+        setLoadMessage('');
+      } catch (error: unknown) {
+        if (!active) return;
+        const status = typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined;
+        setLoading(false);
+        if (status === 404) {
+          setData(null);
+          dataDateRef.current = null;
+          setLoadMessage('선택한 날짜의 리포트가 없습니다.');
+        } else if (attempt < 3) {
+          setLoadMessage('리포트를 불러오지 못해 다시 시도하고 있습니다.');
+          timer = setTimeout(() => void load(attempt + 1), 1000);
+        } else {
+          setLoadMessage('리포트를 불러오지 못했습니다. 다시 시도해 주세요.');
         }
-
-        // [Auto-Recovery] Retry on other errors (e.g. timeout, 500)
-        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = setTimeout(() => {
-          setRefreshKey(prev => prev + 1);
-        }, 5000);
-        // Keep loading true so user sees spinner, not empty state
-        // setLoading(false);
-      })
-      .finally(() => {
-        clearTimeout(safetyTimer);
-      });
-
-    return () => {
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      clearTimeout(safetyTimer);
+      }
     };
+    void load(1);
+    return () => { active = false; if (timer) clearTimeout(timer); };
   }, [selectedDate, refreshKey]);
 
   if (loading) {
@@ -1245,10 +1228,10 @@ export default function JonggaV2Page() {
             AI 기반 전략
           </div>
           <h1 className="text-4xl md:text-5xl font-bold tracking-tighter text-white leading-tight mb-2">
-            종가 <span className="text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-cyan-400">베팅</span>
+            종가 <span className="text-indigo-300">베팅</span>
           </h1>
           <p className="text-gray-400 text-lg">
-            Gemini 분석 + 기관 수급 추세
+            AI 분석 + 기관 수급 추세
           </p>
         </div>
 
@@ -1257,6 +1240,26 @@ export default function JonggaV2Page() {
       </div>
 
       <div className="flex flex-col gap-6 pb-6 border-b border-white/5">
+        {loadMessage && (
+          <div role="status" className="rounded border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
+            <span>{loadMessage}{data ? ' 이전 조회 결과를 표시합니다.' : ''}</span>{' '}
+            <button type="button" onClick={() => setRefreshKey(prev => prev + 1)} className="underline">다시 시도</button>
+          </div>
+        )}
+        {(data?.input_quality || data?.local_recovery) && (
+          <section aria-label="데이터 출처" className="text-sm text-gray-300 space-y-1">
+            <h2 className="font-semibold text-white">데이터 출처</h2>
+            {data.input_quality && <>
+              <p>거래일: {data.input_quality.trade_date}</p>
+              <p>수급 원천: {data.input_quality.supply_sources.join(', ') || '정보 없음'}</p>
+              <p>수급 데이터: {data.input_quality.approximate ? '근사치' : '근사치 아님'}</p>
+            </>}
+            {data.local_recovery && <>
+              <p>복구 데이터: {data.local_recovery.data_source} / 가격: {data.local_recovery.prices_source}</p>
+              {data.local_recovery.recovery_not_production && <p>운영 데이터가 아닌 로컬 복구 결과입니다.</p>}
+            </>}
+          </section>
+        )}
         <div>
           <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-gray-500">엔진 단계</div>
           <div className="flex gap-6">
@@ -1264,6 +1267,7 @@ export default function JonggaV2Page() {
             <StatBox label="FILTERED" value={filteredCount} highlight tooltip="AI 조건에 의해 최종 선별된 종목 수입니다." />
             <DataStatusBox
               updatedAt={data?.updated_at || null}
+              showReanalysis={selectedDate === 'latest'}
               loading={loading}
               analyzingGemini={analyzingGemini}
               setAnalyzingGemini={setAnalyzingGemini}
@@ -1482,7 +1486,7 @@ export default function JonggaV2Page() {
           className="w-full flex items-center justify-between p-4 bg-[#1c1c1e] hover:bg-white/5 border border-white/5 rounded-2xl transition-all group"
         >
           <div className="flex items-center gap-3">
-            <div className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${isTipsOpen ? 'bg-indigo-500/20 text-indigo-400' : 'bg-white/5 text-gray-400 group-hover:text-yellow-400'}`}>
+            <div className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${isTipsOpen ? 'bg-indigo-500/20 text-indigo-400' : 'bg-white/5 text-white group-hover:text-yellow-400'}`}>
               <i className="fas fa-lightbulb"></i>
             </div>
             <div className="text-left">
@@ -1613,7 +1617,7 @@ export default function JonggaV2Page() {
                 }}
                 onRetry={requestRetryAnalysis}
                 isRetrying={retryingTicker === signal.stock_code}
-                isAdmin={isAdmin}
+                canReanalyze={isAdmin && selectedDate === 'latest'}
                 buyDisabledReason={buyDisabledReason}
               />
             ))
@@ -1621,7 +1625,7 @@ export default function JonggaV2Page() {
       </div>
 
       <div className="text-center text-xs text-gray-600 pt-8">
-        Engine: v2.0.1 (Gemini Flash) • Updated: {data?.updated_at || '-'}
+        Engine: v2.0.1 • Updated: {data?.updated_at || '-'}
       </div>
 
       {chartModal.isOpen && (
@@ -1686,9 +1690,9 @@ export default function JonggaV2Page() {
 
       {/* 카드별 재분석의 확인 모달. DATA STATUS 의 두 조작과 같은 비용이 든다 */}
       <ConfirmationModal
-        isOpen={retryConfirmCode !== null}
+        isOpen={selectedDate === 'latest' && retryConfirmCode !== null}
         title="이 종목만 재분석"
-        message={costlyMessage(`${retryConfirmCode ?? ''} 한 종목을 Gemini AI 로 다시 분석합니다.`)}
+        message={costlyMessage(`${retryConfirmCode ?? ''} 한 종목을 설정된 AI 공급자로 다시 분석합니다.`)}
         confirmText="실행"
         onCancel={() => setRetryConfirmCode(null)}
         onConfirm={() => retryConfirmCode && handleRetryAnalysis(retryConfirmCode)}
@@ -1724,8 +1728,9 @@ export default function JonggaV2Page() {
   );
 }
 
-function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini, onRefresh }: {
+function DataStatusBox({ updatedAt, showReanalysis, loading, analyzingGemini, setAnalyzingGemini, onRefresh }: {
   updatedAt: string | null,
+  showReanalysis: boolean,
   loading: boolean,
   analyzingGemini: boolean,
   setAnalyzingGemini: (v: boolean) => void,
@@ -1912,7 +1917,7 @@ function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini
   const runCostlyAction = (action: CostlyAction) => {
     setConfirmAction(null);
     if (action === 'update') runUpdate();
-    else runGeminiReanalyze();
+    else if (showReanalysis) runGeminiReanalyze();
   };
 
   return (
@@ -1929,7 +1934,7 @@ function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini
             <i className="fas fa-sync-alt text-[10px]"></i>
           </button>
         </Tooltip>
-        <Tooltip content="기존 데이터를 기반으로 Gemini AI를 재호출합니다. 전체 실행 시 미분석/실패 항목만 재분석됩니다." position="bottom" align="right" size="md">
+        {showReanalysis && <Tooltip content="설정된 AI 공급자로 미분석·실패 항목을 다시 분석합니다." position="bottom" align="right" size="md">
           <button
             onClick={() => requestCostlyAction('gemini')}
             disabled={updating || analyzingGemini}
@@ -1938,7 +1943,7 @@ function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini
           >
             <i className={`fas fa-brain text-[10px] ${analyzingGemini ? 'animate-spin' : ''}`}></i>
           </button>
-        </Tooltip>
+        </Tooltip>}
       </span>
       <div className="flex items-center gap-2">
         <span className={`w-2 h-2 rounded-full ${(isToday && !updating && !analyzingGemini) ? 'bg-emerald-500 animate-pulse' : 'bg-gray-500'}`}></span>
@@ -1953,7 +1958,7 @@ function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini
 
       {/* 비용을 일으키는 조작의 확인 모달 */}
       <ConfirmationModal
-        isOpen={confirmAction !== null}
+        isOpen={confirmAction !== null && (confirmAction !== 'gemini' || showReanalysis)}
         title={confirmAction ? COSTLY_ACTIONS[confirmAction].name : ''}
         message={confirmAction ? costlyMessage(COSTLY_ACTIONS[confirmAction].body) : ''}
         confirmText="실행"
@@ -2004,7 +2009,7 @@ function DataStatusBox({ updatedAt, loading, analyzingGemini, setAnalyzingGemini
   )
 }
 
-function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, isRetrying, isAdmin, buyDisabledReason }: {
+function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, isRetrying, canReanalyze, buyDisabledReason }: {
   signal: Signal,
   index: number,
   onOpenChart: () => void,
@@ -2012,7 +2017,7 @@ function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, 
   onBuy: () => void,
   onRetry: (code: string) => void,
   isRetrying: boolean,
-  isAdmin: boolean,
+  canReanalyze: boolean,
   buyDisabledReason: string
 }) {
   const buyReasonId = useId();
@@ -2235,8 +2240,7 @@ function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, 
                   </span>
                 )}
               </span>
-              {/* Retry Button - Only for Admin */}
-              {isAdmin && (
+              {canReanalyze && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2315,10 +2319,10 @@ function SignalCard({ signal, index, onOpenChart, onOpenDetail, onBuy, onRetry, 
             <div>
               <h4 className="text-[10px] text-gray-500 mb-2 font-bold">체크리스트</h4>
               <div className="space-y-1">
-                <div className={`text-[10px] px-2 py-1 rounded w-fit ${signal.checklist?.has_news ? 'bg-emerald-500/10 text-emerald-400' : 'bg-gray-500/10 text-gray-500'}`}>
+                <div className={`text-[10px] px-2 py-1 rounded w-fit ${signal.checklist?.has_news ? 'bg-emerald-500/10 text-emerald-400' : 'bg-white/5 text-white'}`}>
                   {signal.checklist?.has_news ? '뉴스/호재 있음' : '특별한 호재 없음'}
                 </div>
-                <div className={`text-[10px] px-2 py-1 rounded w-fit ${signal.checklist?.supply_positive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-gray-500/10 text-gray-500'}`}>
+                <div className={`text-[10px] px-2 py-1 rounded w-fit ${signal.checklist?.supply_positive ? 'bg-emerald-500/10 text-emerald-400' : 'bg-white/5 text-white'}`}>
                   {signal.checklist?.supply_positive ? '수급 양호 (외인/기관)' : '수급 보통'}
                 </div>
               </div>

@@ -94,6 +94,7 @@ class SmartMoneyScreener:
         self._prices_by_ticker: dict[str, pd.DataFrame] = {}
         self._prices_by_ticker_target: dict[str, pd.DataFrame] = {}
         self._data_mtimes: dict[str, tuple[int, int]] = {}
+        self._verified_supply = False
 
     @staticmethod
     def _build_ticker_index(df: pd.DataFrame | None) -> dict[str, pd.DataFrame]:
@@ -180,13 +181,14 @@ class SmartMoneyScreener:
         except Exception as e:
             logger.error(f"데이터 로드 실패: {e}")
 
-    def run_screening(self, max_stocks: int = 50) -> pd.DataFrame:
+    def run_screening(self, max_stocks: int = 50, *, eligible_tickers: frozenset[str] | None = None) -> pd.DataFrame:
         """스크리닝 실행. 빈 프레임은 「조건 충족 종목 없음」만 뜻하고, 실패는 예외로 올린다([VCP-049]).
 
         호출자(create_signals_log)는 빈 결과를 받으면 그 날짜의 기존 시그널을 지운다. 실패를 빈 결과로
         돌려주면 저장된 시그널이 사라지므로, 예외를 올려 [VCP-028] 의 보존 갈래로 보낸다.
         """
         try:
+            self._verified_supply = eligible_tickers is not None
             # Load Data First
             self._load_data()
             # 파일이 없으면 로더는 None 이 아니라 빈 프레임을 준다. 수급은 없어도 분석한다
@@ -194,7 +196,7 @@ class SmartMoneyScreener:
                 raise RuntimeError("필수 데이터(종목 목록·일별 가격)가 없거나 비어 있습니다.")
 
             # Market Gate 확인
-            gate_status = self.market_gate.analyze()
+            gate_status = self.market_gate.analyze(self.target_date) if self.target_date else self.market_gate.analyze()
             logger.info(f"=== Market Gate Status: {gate_status['status']} (Open: {gate_status['is_gate_open']}) ===")
             if not gate_status['is_gate_open']:
                 logger.warning(f"⚠️ 시장 경보: {gate_status['gate_reason']} - 보수적 접근 필요")
@@ -212,6 +214,8 @@ class SmartMoneyScreener:
             # 구성에서 패턴 통과 종목이 그 문턱을 넘는 일이 실측 40거래일 동안 한 번도 없어 시그널이 늘 0건이었다.
             results = []
 
+            if eligible_tickers is not None:
+                prioritized_stocks = prioritized_stocks[prioritized_stocks["ticker"].isin(eligible_tickers)]
             candidates = [build_stock_candidate(row) for row in prioritized_stocks.head(max(0, max_stocks)).itertuples(index=False)]
             analyzed = 0
             for result in self._analyze_candidates(candidates):
@@ -254,6 +258,7 @@ class SmartMoneyScreener:
             trends = get_investor_trends_5day_for_tickers(
                 tickers=[item[0]["ticker"] for item in prepared], data_dir=os.path.join(BASE_DIR, "data"),
                 target_datetime=self._target_datetime,
+                exact_session_window=getattr(self, "_verified_supply", False),
             )
             for item in prepared:
                 try:
@@ -337,9 +342,11 @@ class SmartMoneyScreener:
         )
 
     def _should_use_csv_supply_for_target_date(self) -> bool:
-        """과거 target_date 분석은 CSV 5일 수급만 사용한다."""
+        """검증된 실행과 과거 분석은 CSV 5일 수급을 우선한다."""
         if self._target_datetime is None:
             return False
+        if getattr(self, "_verified_supply", False):
+            return True
 
         try:
             return self._target_datetime.date() < datetime.now().date()
@@ -369,6 +376,7 @@ class SmartMoneyScreener:
             data_dir=os.path.join(BASE_DIR, "data"),
             target_datetime=self._target_datetime,
             verify_with_references=True,
+            exact_session_window=getattr(self, "_verified_supply", False),
         )
         if not trend_data:
             return dict(MISSING_SUPPLY)

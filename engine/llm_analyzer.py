@@ -18,7 +18,7 @@ try:
 except ImportError:
     genai = None
 
-from engine.config import app_config
+from engine.config import app_config, report_settings_snapshot
 from engine.exceptions import LLMResponseParseError
 from engine.llm_analyzer_parsers import (
     build_result_map as build_result_map_impl,
@@ -57,13 +57,14 @@ logger = logging.getLogger(__name__)
 
 class LLMAnalyzer:
     """
-    LLM 분석기 (Gemini / Z.ai 지원)
+    LLM 분석기 (Gemini / OpenAI / Z.ai 지원)
 
     Refactored to extract duplicate retry logic into strategy classes.
     """
 
     def __init__(self, api_key: str = None):
-        self.provider = app_config.LLM_PROVIDER.lower()
+        self._settings = report_settings_snapshot()
+        self.provider = self._settings["provider"]
         self._client = None
         self._api_key_source = api_key
         self._last_loaded_key = None
@@ -106,6 +107,8 @@ class LLMAnalyzer:
 
     def _get_api_key(self) -> str | None:
         """Get current API key"""
+        if self.provider in ("openai", "zai"):
+            return self._api_key_source or self._settings["keys"][self.provider]
         return resolve_api_key_impl(
             provider=self.provider,
             api_key_source=self._api_key_source,
@@ -120,6 +123,7 @@ class LLMAnalyzer:
             genai_module=genai,
             app_config=app_config,
             logger=logger,
+            model_name=self._settings["models"].get(self.provider, self._settings["models"]["gemini"]),
         )
 
     # ========================================================================
@@ -128,8 +132,7 @@ class LLMAnalyzer:
 
     @property
     def client(self):
-        """Dynamic Client Accessor - always refreshes before returning"""
-        self._init_client()
+        """Return the client fixed at initialization."""
         return self._client
 
     # ========================================================================
@@ -141,6 +144,8 @@ class LLMAnalyzer:
         try:
             if self._client and hasattr(self._client, 'aclose'):
                 await self._client.aclose()
+            elif self.provider == "openai" and self._client:
+                await asyncio.to_thread(self._client.close)
         except Exception as e:
             logger.warning(f"Error closing LLM client: {e}")
 
@@ -267,8 +272,8 @@ class LLMAnalyzer:
                     if attempt:
                         raise
                     prompt += "\n재작성: 모든 종목을 빠짐없이 반환하고 reason에는 ①~⑤ 외 숫자·금액·가격·배수·퍼센트 표현을 쓰지 마세요. 제품명 숫자도 생략하세요."
-        except LLMResponseParseError:
-            logger.error("종가 응답 검증 재시도 실패: 결과 저장 차단")
+        except LLMResponseParseError as error:
+            logger.error("종가 응답 검증 재시도 실패: %s", error)
             raise
         except Exception as e:
             logger.error("종가 배치 분석 처리 실패: %s", type(e).__name__)
@@ -393,7 +398,7 @@ class LLMAnalyzer:
         if not hasattr(self._client, "models") or not hasattr(self._client.models, "generate_content"):
             raise RuntimeError("Retry strategy not initialized")
 
-        model_name = getattr(app_config, "GEMINI_MODEL", "gemini-3.7-flash")
+        model_name = self._settings["legacy_gemini_model"]
         max_retries = RetryConfig.MAX_RETRIES
 
         for attempt in range(max_retries):

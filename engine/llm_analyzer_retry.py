@@ -10,7 +10,7 @@ import asyncio
 import logging
 import random
 from abc import ABC, abstractmethod
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 
 logger = logging.getLogger(__name__)
@@ -211,6 +211,36 @@ class GeminiRetryStrategy(LLMRetryStrategy):
         return self._current_model
 
 
+class OpenAIReportStrategy(LLMRetryStrategy):
+    """OpenAI Responses API를 통한 리포트 생성."""
+
+    def __init__(self, client: Any, model: str) -> None:
+        self.client = client
+        self.model = model
+
+    async def execute(self, prompt: str, timeout: float, model: str) -> str:
+        """기존 분석기의 호출 제한 안에서 응답 텍스트를 반환한다."""
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                self.client.responses.create,
+                model=model,
+                instructions="당신은 주식 투자 전문가입니다.",
+                input=prompt,
+                store=False,
+                timeout=timeout,
+            ),
+            timeout=timeout,
+        )
+        if response.status != "completed":
+            logger.warning("OpenAI 리포트 응답이 완료되지 않았습니다: %s", response.status)
+            return ""
+        return response.output_text or ""
+
+    def get_model_name(self) -> str:
+        """설정된 OpenAI 모델 ID를 반환한다."""
+        return self.model
+
+
 class ZAIRetryStrategy(LLMRetryStrategy):
     """Z.ai (OpenAI 호환) 재시도 전략."""
 
@@ -249,5 +279,6 @@ __all__ = [
     "RetryConfig",
     "LLMRetryStrategy",
     "GeminiRetryStrategy",
+    "OpenAIReportStrategy",
     "ZAIRetryStrategy",
 ]

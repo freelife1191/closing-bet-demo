@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from engine.llm_analyzer import LLMAnalyzer
+from engine.exceptions import LLMResponseParseError
 
 
 def _valid_reason():
@@ -52,6 +53,19 @@ def analyzer():
 
 
 class TestAnalyzeNewsBatchJongga:
+    def test_validation_retries_only_failed_batch_and_logs_final_reason(self, analyzer, caplog):
+        calls = []
+
+        async def fake_execute(prompt, timeout):
+            calls.append(prompt)
+            return json.dumps([{"name": "삼성전자", "reason": "short"}])
+
+        with patch.object(analyzer, "_execute_llm_call", side_effect=fake_execute):
+            with pytest.raises(LLMResponseParseError):
+                asyncio.run(analyzer.analyze_news_batch_jongga([_sample_item()]))
+        assert len(calls) == 2
+        assert "필수 섹션/내용이 불완전함" in caplog.text
+
     def test_uses_jongga_prompt(self, analyzer):
         captured = {}
 
@@ -75,6 +89,14 @@ class TestAnalyzeNewsBatchJongga:
         # reason 길이 강제 (전체 350자 + 섹션별 60자)
         assert "350" in prompt
         assert "60" in prompt
+
+    def test_successful_batch_is_not_retried(self, analyzer):
+        async def fake_execute(prompt, timeout):
+            return json.dumps([{"name":"삼성전자","score":2,"action":"BUY","confidence":80,"reason":_valid_reason()}])
+
+        with patch.object(analyzer, "_execute_llm_call", side_effect=fake_execute) as execute:
+            assert "삼성전자" in asyncio.run(analyzer.analyze_news_batch_jongga([_sample_item()]))
+        assert execute.call_count == 1
 
     def test_empty_items_returns_empty_dict(self, analyzer):
         with patch.object(analyzer, "_execute_llm_call") as mock:

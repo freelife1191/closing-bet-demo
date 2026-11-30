@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import sys
 import types
+from unittest.mock import Mock
 
 import pandas as pd
+import pytest
 
 from engine.collectors.krx import KRXCollector
 from engine.collectors.krx_data_mixin import KRXCollectorDataMixin
@@ -225,3 +227,34 @@ def test_get_latest_market_date_reuses_sqlite_snapshot_after_memory_clear(monkey
     second = collector._get_latest_market_date()
     assert second == "20260225"
     assert calls["count"] == 1
+def test_verified_top_gainers_use_saved_prices_and_rank_only_eligible_stocks(monkeypatch, tmp_path):
+    from pykrx import stock
+
+    (tmp_path / "korean_stocks_list.csv").write_text(
+        "ticker,name,market\n005930,Eligible,KOSPI\n000660,Excluded,KOSPI\n", encoding="utf-8",
+    )
+    (tmp_path / "daily_prices.csv").write_text(
+        "ticker,date,open,close,volume,change_pct,trading_value\n"
+        "005930,2026-11-30,1000,1100,1000000,10,10000000000\n"
+        "000660,2026-11-30,1000,1200,1000000,20,10000000000\n", encoding="utf-8",
+    )
+    collector = KRXCollector(types.SimpleNamespace(DATA_DIR=str(tmp_path), USE_TOSS_DATA=True))
+    collector.verified_tickers = frozenset({"005930"})
+    remote = Mock(side_effect=OSError("provider unavailable"))
+    monkeypatch.setattr(stock, "get_market_ohlcv_by_ticker", remote)
+    toss = Mock()
+    monkeypatch.setattr(collector, "_load_from_toss_prices", toss)
+
+    result = asyncio.run(collector.get_top_gainers("KOSPI", top_n=1, target_date="20261130"))
+
+    assert [(item.code, item.close) for item in result] == [("005930", 1100)]
+    remote.assert_not_called()
+    toss.assert_not_called()
+
+
+def test_verified_candidate_read_does_not_treat_missing_saved_prices_as_zero_matches(tmp_path):
+    collector = KRXCollector(types.SimpleNamespace(DATA_DIR=str(tmp_path)))
+    collector.verified_tickers = frozenset({"005930"})
+
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(collector.get_top_gainers("KOSPI", top_n=1, target_date="20261130"))

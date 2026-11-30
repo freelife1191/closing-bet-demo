@@ -93,10 +93,10 @@ def _validate_latest_date_not_stale(
         logger.error(f"{step_name} Failed: no valid date in {file_path}")
         return False
 
-    latest_date = valid_dates.max().strftime("%Y-%m-%d")
-    if latest_date < expected_date_str:
+    if not valid_dates.eq(pd.Timestamp(expected_date_str)).any():
         logger.error(
-            f"{step_name} Failed: stale data detected ({latest_date} < {expected_date_str})"
+            "%s Failed: stale or missing data for %s (latest=%s)",
+            step_name, expected_date_str, valid_dates.max().strftime("%Y-%m-%d"),
         )
         return False
 
@@ -226,9 +226,13 @@ def run_vcp_signals_step(
     update_item_status: Callable[[str, str], None],
     shared_state: Any,
     logger: Any,
+    eligible_tickers: frozenset[str] | None = None,
 ) -> pd.DataFrame | None:
-    def _execute() -> pd.DataFrame | None:
-        vcp_df = init_data.create_signals_log(target_date)
+    def _execute() -> pd.DataFrame | bool | None:
+        options = {"eligible_tickers": eligible_tickers} if eligible_tickers is not None else {}
+        vcp_df = init_data.create_signals_log(target_date, **options)
+        if vcp_df is False:
+            return False
 
         try:
             from engine.signal_tracker import SignalTracker
@@ -256,14 +260,20 @@ def run_ai_jongga_v2_step(
     update_item_status: Callable[[str, str], None],
     shared_state: Any,
     logger: Any,
+    input_quality: dict[str, object] | None = None,
+    eligible_tickers: frozenset[str] | None = None,
 ) -> None:
-    def _execute() -> None:
+    def _execute() -> bool:
         from engine.generator import run_screener
 
-        async def run_async_screener() -> None:
-            await run_screener(capital=50_000_000, target_date=target_date)
-
-        asyncio.run(run_async_screener())
+        options = {"input_quality": input_quality} if input_quality is not None else {}
+        if eligible_tickers is not None:
+            options["eligible_tickers"] = eligible_tickers
+        result = asyncio.run(run_screener(capital=50_000_000, target_date=target_date, **options))
+        if result is None:
+            logger.error("종가베팅 스크리너 결과가 없습니다: target_date=%s", target_date)
+            return False
+        return True
 
     _run_update_step(
         step_name="AI Jongga V2",

@@ -82,12 +82,20 @@ def test_run_background_update_pipeline_honors_stop_request(monkeypatch):
     assert shared_state.STOP_REQUESTED is False
 
 
-def test_run_background_update_pipeline_ai_jongga_does_not_touch_ai_analysis_status(monkeypatch):
+def test_run_background_update_pipeline_ai_jongga_does_not_touch_ai_analysis_status(monkeypatch, tmp_path):
+    from services import common_update_service
+    from services.selection_input_quality import SelectionInputQuality
+
+    monkeypatch.setattr(
+        common_update_service, "require_selection_inputs",
+        lambda *_: SelectionInputQuality("2026-11-30", 1, 1, 1, ("pykrx",), frozenset({"005930"})),
+    )
     statuses: list[tuple[str, str]] = []
     calls = {"finish": 0, "screener": 0}
 
     fake_scripts = types.ModuleType("scripts")
     fake_scripts.init_data = types.SimpleNamespace(
+        BASE_DIR=str(tmp_path),
         create_daily_prices=lambda *_a, **_k: None,
         create_institutional_trend=lambda *_a, **_k: None,
         create_signals_log=lambda *_a, **_k: None,
@@ -96,6 +104,7 @@ def test_run_background_update_pipeline_ai_jongga_does_not_touch_ai_analysis_sta
 
     async def _run_screener(*_a, **_k):
         calls["screener"] += 1
+        return types.SimpleNamespace(signals=[])
 
     fake_generator = types.ModuleType("engine.generator")
     fake_generator.run_screener = _run_screener
@@ -167,7 +176,7 @@ def test_run_background_update_pipeline_skips_vcp_when_institutional_trend_faile
     assert ("AI Analysis", "error") in statuses
 
 
-def test_run_background_update_pipeline_preserves_ai_analysis_error_when_ai_jongga_runs(
+def test_run_background_update_pipeline_blocks_vcp_and_jongga_when_prices_fail(
     monkeypatch,
 ):
     statuses: list[tuple[str, str]] = []
@@ -185,9 +194,11 @@ def test_run_background_update_pipeline_preserves_ai_analysis_error_when_ai_jong
 
     monkeypatch.setattr(
         update_service,
-        "run_institutional_trend_step",
+        "run_daily_prices_step",
         lambda **_kwargs: False,
     )
+    monkeypatch.setattr(update_service, "run_vcp_signals_step", lambda **_: None)
+    monkeypatch.setattr(update_service, "run_ai_analysis_step", lambda **_: None)
 
     async def _run_screener(*_a, **_k):
         calls["screener"] += 1
@@ -198,7 +209,7 @@ def test_run_background_update_pipeline_preserves_ai_analysis_error_when_ai_jong
 
     run_background_update_pipeline(
         target_date="2026-03-06",
-        selected_items=["Institutional Trend", "VCP Signals", "AI Analysis", "AI Jongga V2"],
+        selected_items=["Daily Prices", "VCP Signals", "AI Analysis", "AI Jongga V2"],
         force=True,
         update_item_status=lambda name, status: statuses.append((name, status)),
         finish_update=lambda: calls.__setitem__("finish", calls["finish"] + 1),
@@ -206,10 +217,39 @@ def test_run_background_update_pipeline_preserves_ai_analysis_error_when_ai_jong
         logger=_noop_logger(),
     )
 
-    assert calls["screener"] == 1
+    assert calls["screener"] == 0
     assert calls["finish"] == 1
+    assert ("VCP Signals", "error") in statuses
+    assert ("AI Jongga V2", "error") in statuses
     assert ("AI Analysis", "error") in statuses
     assert ("AI Analysis", "done") not in statuses
+
+
+def test_vcp_persistence_failure_does_not_reuse_old_ai_results(monkeypatch, tmp_path):
+    from services import common_update_service as service
+    from services.selection_input_quality import SelectionInputQuality
+    from unittest.mock import Mock
+
+    fake_scripts = types.ModuleType("scripts")
+    fake_scripts.init_data = types.SimpleNamespace(
+        BASE_DIR=str(tmp_path), create_signals_log=lambda *_a, **_k: False,
+    )
+    monkeypatch.setitem(sys.modules, "scripts", fake_scripts)
+    monkeypatch.setattr(service, "require_selection_inputs", lambda *_: SelectionInputQuality(
+        "2026-11-30", 1, 1, 1, ("pykrx",), frozenset({"005930"}),
+    ))
+    analyze = Mock()
+    monkeypatch.setattr(service, "run_ai_analysis_step", analyze)
+    statuses = []
+    run_background_update_pipeline(
+        target_date="2026-11-30", selected_items=["VCP Signals", "AI Analysis"], force=False,
+        update_item_status=lambda *status: statuses.append(status), finish_update=lambda: None,
+        shared_state=types.SimpleNamespace(STOP_REQUESTED=False), logger=_noop_logger(),
+    )
+
+    assert ("VCP Signals", "error") in statuses
+    assert ("AI Analysis", "error") in statuses
+    analyze.assert_not_called()
 
 
 def test_stop_update_records_request_in_shared_status_not_local_flag(tmp_path):

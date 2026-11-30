@@ -116,6 +116,8 @@ class SignalGeneratorRuntimeMixin:
         target_date: date = None,
         markets: List[str] = None,
         top_n: int = 300,
+        *,
+        eligible_tickers: frozenset[str] | None = None,
     ) -> List[Signal]:
         """
         시그널 생성 (Refactored to use SignalGenerationPipeline)
@@ -132,9 +134,11 @@ class SignalGeneratorRuntimeMixin:
         if target_date is None:
             latest_str = self._collector._get_latest_market_date()
             target_date = datetime.strptime(latest_str, '%Y%m%d').date()
+        self.analysis_trade_date = target_date
 
         markets = markets or ["KOSPI", "KOSDAQ"]
         all_signals = []
+        self._collector.verified_tickers = eligible_tickers
 
         # 스캔 통계 초기화 (run 당 1회)
         self.scan_stats = {
@@ -172,8 +176,8 @@ class SignalGeneratorRuntimeMixin:
                 print(f"  - No candidates for {market}")
                 continue
 
-            # Toss 데이터 동기화 (Hybrid 모드)
-            await self._sync_toss_data(candidates, target_date)
+            if eligible_tickers is None:
+                await self._sync_toss_data(candidates, target_date)
 
             phase1_pass_before = 0
             phase2_pass_before = 0

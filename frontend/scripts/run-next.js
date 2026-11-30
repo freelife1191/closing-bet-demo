@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { randomUUID } = require('crypto');
+const { randomBytes, randomUUID } = require('crypto');
 
 const NEXT_BINARY = require.resolve('next/dist/bin/next');
 const { processEnv, updateInitialEnv } = require(require.resolve('@next/env', {
@@ -245,14 +245,41 @@ function childEnvironment(command) {
   return child;
 }
 
+function configureLocalAdmin(environment, password) {
+  const port = environment.PORT || '3500';
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) failConfiguration();
+  if (typeof password !== 'string' || password.trim().length < 16) failConfiguration();
+  const adminEmails = (environment.ADMIN_EMAILS || '').split(',').map((entry) => entry.trim().toLowerCase());
+  if (!adminEmails.some((email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email !== 'user@example.com')) failConfiguration();
+  if (!environment.INTERNAL_IDENTITY_SECRET?.trim()) failConfiguration();
+
+  for (const value of [environment.API_URL, environment.NEXT_PUBLIC_API_URL].filter(Boolean)) {
+    const url = new URL(value);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.pathname !== '/' || url.search || url.hash
+    ) failConfiguration();
+  }
+
+  const origin = `http://127.0.0.1:${port}`;
+  environment.LOCAL_ADMIN_PASSWORD = password;
+  environment.LOCAL_ADMIN_ORIGIN = origin;
+  environment.NEXTAUTH_URL = origin;
+  environment.NEXTAUTH_SECRET = randomBytes(32).toString('base64url');
+  delete environment.NEXTAUTH_URL_INTERNAL;
+}
+
 function run() {
-  const [command, ...options] = process.argv.slice(2);
+  const [requestedCommand, ...options] = process.argv.slice(2);
+  const localAdmin = requestedCommand === 'dev-admin';
+  const command = localAdmin ? 'dev' : requestedCommand;
   if (!['dev', 'build', 'start'].includes(command)) {
-    process.stderr.write('Usage: run-next.js <dev|build|start> [...Next args]\n');
+    process.stderr.write('Usage: run-next.js <dev|dev-admin|build|start> [...Next args]\n');
     process.exitCode = 1;
     return;
   }
-  if (!validNextOptions(options)) {
+  if ((localAdmin && options.length > 0) || !validNextOptions(options)) {
     process.stderr.write('Invalid Next arguments.\n');
     process.exitCode = 1;
     return;
@@ -260,9 +287,16 @@ function run() {
 
   let environment;
   try {
+    const localPassword = localAdmin ? process.env.LOCAL_ADMIN_PASSWORD : undefined;
     environment = childEnvironment(command);
+    if (localAdmin) {
+      configureLocalAdmin(environment, localPassword);
+      options.push('--hostname', '127.0.0.1');
+    }
   } catch {
-    process.stderr.write('Next configuration error.\n');
+    process.stderr.write(localAdmin
+      ? 'Local admin requires PORT 1024–65535, LOCAL_ADMIN_PASSWORD (16+ characters), ADMIN_EMAILS, INTERNAL_IDENTITY_SECRET, and loopback API URLs.\n'
+      : 'Next configuration error.\n');
     process.exitCode = 1;
     return;
   }

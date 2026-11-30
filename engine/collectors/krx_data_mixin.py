@@ -42,6 +42,11 @@ class KRXCollectorDataMixin(KRXCollectorLocalDataMixin):
             top_n: 조회할 종목 수
             target_date: (Optional) 특정 날짜 기준 데이터 조회 (YYYYMMDD 형식, 테스트용)
         """
+        if self.verified_tickers is not None:
+            if not target_date:
+                raise ValueError("검증된 종목의 후보 조회에는 기준 거래일이 필요합니다.")
+            return self._load_from_local_csv(market, top_n, target_date)
+
         min_change_pct = float(getattr(self.config, "min_change_pct", 0.0))
         explicit_target_requested = bool(target_date)
         if target_date:

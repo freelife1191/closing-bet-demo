@@ -58,6 +58,18 @@ def test_second_market_failure_propagates_instead_of_returning_first_market_part
         asyncio.run(generator.generate(target_date=date(2026, 9, 1), markets=["KOSPI", "KOSDAQ"]))
 
 
+def test_verified_session_does_not_overwrite_close_with_realtime_quote():
+    from unittest.mock import AsyncMock
+
+    generator = _Generator()
+    generator._collector.get_top_gainers = AsyncMock(return_value=[SimpleNamespace(code="005930", close=1000)])
+    generator._sync_toss_data = AsyncMock()
+    asyncio.run(generator.generate(
+        target_date=date(2026, 11, 30), markets=["KOSPI"], eligible_tickers=frozenset({"005930"}),
+    ))
+    generator._sync_toss_data.assert_not_called()
+
+
 def test_failed_run_does_not_replace_existing_daily_or_latest(monkeypatch, tmp_path):
     from engine import generator as module
     from unittest.mock import Mock

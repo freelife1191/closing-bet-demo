@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 class KRXCollectorLocalDataMixin:
+    verified_tickers: frozenset[str] | None = None
+
     def _get_data_dir(self) -> str:
         directory = str(getattr(getattr(self, "config", None), "DATA_DIR", "data") or "data")
         return directory if os.path.isabs(directory) else os.path.join(BASE_DIR, directory)
@@ -53,8 +55,7 @@ class KRXCollectorLocalDataMixin:
         )
         path_token = cls._stable_token_to_int(normalized_path)
         cache_key = os.path.join(
-            BASE_DIR,
-            "data",
+            os.path.dirname(normalized_path),
             cls._market_date_sqlite_namespace_dir,
             "stock_lookup",
             f"{path_token}__{sig0}__{sig1}.snapshot",
@@ -709,21 +710,26 @@ class KRXCollectorLocalDataMixin:
         csv_path = os.path.join(data_dir, 'daily_prices.csv')
         stocks_path = os.path.join(data_dir, 'korean_stocks_list.csv')
         csv_signature = _shared_file_signature(csv_path)
+        verified_tickers = self.verified_tickers
 
         if csv_signature is None:
             logger.error(f"daily_prices.csv 파일 없음: {csv_path}")
+            if verified_tickers is not None:
+                raise FileNotFoundError(csv_path)
             return []
 
         stocks_signature = _shared_file_signature(stocks_path)
         min_change_pct = float(getattr(self.config, "min_change_pct", 0.0))
-        cached_results = self._load_cached_top_gainers(
-            market=market,
-            top_n=top_n,
-            target_date=target_date,
-            min_change_pct=min_change_pct,
-            csv_signature=csv_signature,
-            stocks_signature=stocks_signature,
-        )
+        cached_results = None
+        if verified_tickers is None:
+            cached_results = self._load_cached_top_gainers(
+                market=market,
+                top_n=top_n,
+                target_date=target_date,
+                min_change_pct=min_change_pct,
+                csv_signature=csv_signature,
+                stocks_signature=stocks_signature,
+            )
         if cached_results is not None:
             logger.debug(
                 "KRX local top gainers cache hit (market=%s, top_n=%s, target=%s)",
@@ -815,6 +821,8 @@ class KRXCollectorLocalDataMixin:
                 latest_df = df[df['date'].dt.date == dt.date()].copy()
                 if latest_df.empty:
                     logger.warning(f"로컬 CSV에 {target_date} 데이터 없음. 과거 날짜로 대체하지 않습니다.")
+                    if verified_tickers is not None:
+                        raise ValueError(f"{target_date} 검증 종가 자료가 없어 후보 조회를 중단합니다.")
                     return []
             else:
                 latest_date = df['date'].max()
@@ -824,7 +832,11 @@ class KRXCollectorLocalDataMixin:
 
             # 마켓 필터링
             latest_df['ticker'] = latest_df['ticker'].astype(str).str.zfill(6)
+            if verified_tickers is not None:
+                latest_df = latest_df.loc[latest_df["ticker"].isin(verified_tickers)].copy()
             latest_df['market_actual'] = latest_df['ticker'].map(market_map)
+            if verified_tickers is not None and latest_df["market_actual"].isna().any():
+                raise ValueError("검증 종목의 시장 정보가 없어 후보 조회를 중단합니다.")
 
             logger.info(f"Market Map Size: {len(market_map)}")
             logger.info(f"Before Market Filter: {len(latest_df)} rows")
@@ -889,19 +901,22 @@ class KRXCollectorLocalDataMixin:
                 for i, s in enumerate(results[:5]):
                     logger.info(f"  [{i+1}] {s.name}: {s.change_pct}%")
 
-            self._save_cached_top_gainers(
-                market=market,
-                top_n=top_n,
-                target_date=target_date,
-                min_change_pct=min_change_pct,
-                csv_signature=csv_signature,
-                stocks_signature=stocks_signature,
-                results=results,
-            )
+            if verified_tickers is None:
+                self._save_cached_top_gainers(
+                    market=market,
+                    top_n=top_n,
+                    target_date=target_date,
+                    min_change_pct=min_change_pct,
+                    csv_signature=csv_signature,
+                    stocks_signature=stocks_signature,
+                    results=results,
+                )
             return results
 
         except Exception as e:
             logger.error(f"로컬 CSV 로드 실패: {e}")
+            if verified_tickers is not None:
+                raise
             return []
 
     async def get_stock_detail(self, code: str) -> Optional[Dict]:
@@ -992,7 +1007,7 @@ class KRXCollectorLocalDataMixin:
         code: str,
         target_date: str | date | datetime | None = None,
     ) -> Optional[SupplyData]:
-        """수급 5일 합계. 기준일이 있으면 pykrx, 없거나 pykrx 가 5일 값을 못 주면 검증 켠 통합 서비스. 없으면 None."""
+        """수급 5일 합계. 수집 검증을 마친 작업은 로컬 수급을 먼저 사용한다."""
         try:
             data_dir = str(getattr(getattr(self, "config", None), "DATA_DIR", "data") or "data")
             if not os.path.isabs(data_dir):
@@ -1005,13 +1020,13 @@ class KRXCollectorLocalDataMixin:
             target_datetime = None if normalized_target_date == "latest" else normalized_target_date
             ticker = str(code).zfill(6)
             trend_data = None
-            if target_datetime is not None:
-                # 기준일을 준 실행(정규 종가베팅 포함)은 수급 CSV 수집이 실패해도 돌므로 pykrx 를 먼저 본다.
-                # [FLOW-026] 예전 자체 경로는 부분합과 빈 프레임의 0 을 5일 값으로 써서 요약 캐시에 남겼다
+            verified_inputs = self.verified_tickers is not None
+            if target_datetime is not None and not verified_inputs:
                 trend_data = get_pykrx_trend_5day(ticker=ticker, data_dir=data_dir, target_datetime=target_datetime)
             if trend_data is None:
                 trend_data = get_investor_trend_5day_for_ticker(
                     ticker=ticker, data_dir=data_dir, target_datetime=target_datetime,
+                    exact_session_window=verified_inputs,
                 )
             if not isinstance(trend_data, dict):
                 return None

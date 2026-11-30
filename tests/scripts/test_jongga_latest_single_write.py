@@ -14,6 +14,7 @@ import pytest
 from scripts import init_data
 from services import kr_market_jongga_runtime_service as runtime_service
 from services import kr_market_route_service as route_service
+from services.selection_input_quality import SelectionInputQuality
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +35,14 @@ def _fake_generator(monkeypatch, save):
     module.run_screener = _run_screener
     module.save_result_to_json = save
     monkeypatch.setitem(sys.modules, "engine.generator", module)
+
+
+@pytest.fixture(autouse=True)
+def _complete_selection(monkeypatch):
+    for module in (init_data, route_service, runtime_service):
+        monkeypatch.setattr(module, "require_selection_inputs", lambda *_: SelectionInputQuality(
+            "2026-09-23", 1, 1, 1, ("pykrx",), frozenset({"005930"}),
+        ))
 
 
 def test_create_jongga_v2_latest_does_not_rewrite_latest_file(monkeypatch, tmp_path):

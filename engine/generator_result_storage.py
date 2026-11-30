@@ -13,6 +13,7 @@ from typing import Optional
 
 from engine.models import ScreenerResult, Signal
 from numpy_json_encoder import NumpyEncoder
+from services.common_env_service import _env_file_lock
 from services.kr_market_data_cache_service import (
     atomic_write_text,
     load_json_payload_from_path,
@@ -47,16 +48,21 @@ def save_result_to_json(
         "scanned_count": getattr(result, "scanned_count", 0),
         "updated_at": datetime.now().isoformat(),
     }
+    if getattr(result, "input_quality", None) is not None:
+        data["input_quality"] = result.input_quality
 
     date_str = result.date.strftime("%Y%m%d")
     daily_path = os.path.join(data_dir, f"jongga_v2_results_{date_str}.json")
     latest_path = os.path.join(data_dir, "jongga_v2_latest.json")
 
-    _write_result_json(daily_path, data)
-    _write_result_json(latest_path, data)
+    with _env_file_lock(latest_path):
+        _write_result_json(daily_path, data)
+        latest = load_json_payload_from_path(latest_path) if os.path.exists(latest_path) else None
+        latest_date = latest.get("date") if isinstance(latest, dict) else None
+        if not isinstance(latest_date, str) or latest_date <= data["date"]:
+            _write_result_json(latest_path, data)
 
     print(f"\n[저장 완료] Daily: {daily_path}")
-    print(f"[저장 완료] Latest: {latest_path}")
 
 
 def _sort_key_signal_dict(signal_obj: dict) -> tuple[int, float]:
@@ -84,26 +90,22 @@ def update_single_signal_json(
 ) -> None:
     """latest/daily JSON에서 특정 종목 시그널만 교체 후 저장."""
     latest_path = os.path.join(data_dir, "jongga_v2_latest.json")
-    if not os.path.exists(latest_path):
-        return
-
-    data = load_json_payload_from_path(latest_path)
-    if not isinstance(data, dict):
-        return
-    if not isinstance(data.get("signals"), list):
-        return
-
-    data["signals"] = [
-        signal.to_dict() if row["stock_code"] == code else row
-        for row in data["signals"]
-    ]
-    data["signals"].sort(key=_sort_key_signal_dict, reverse=True)
-    data["updated_at"] = datetime.now().isoformat()
-
-    _write_result_json(latest_path, data)
-
     target_day = as_of_date or date.today()
     date_str = target_day.strftime("%Y%m%d")
     daily_path = os.path.join(data_dir, f"jongga_v2_results_{date_str}.json")
-    if os.path.exists(daily_path):
-        _write_result_json(daily_path, data)
+    with _env_file_lock(latest_path):
+        for path in (latest_path, daily_path):
+            if not os.path.exists(path):
+                continue
+            data = load_json_payload_from_path(path)
+            if not isinstance(data, dict) or data.get("date") != target_day.isoformat():
+                continue
+            if not isinstance(data.get("signals"), list):
+                continue
+            data["signals"] = [
+                signal.to_dict() if row.get("stock_code") == code else row
+                for row in data["signals"]
+            ]
+            data["signals"].sort(key=_sort_key_signal_dict, reverse=True)
+            data["updated_at"] = datetime.now().isoformat()
+            _write_result_json(path, data)

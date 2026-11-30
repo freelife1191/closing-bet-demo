@@ -9,19 +9,11 @@ Python 3.11, Flask 3.1, gunicorn(loopback 5501, `--reload` 없음), pandas·nump
 openai·httpx, pytest 다. pydantic 은 전이 의존성으로만 설치되어 있고 직접 쓰지 않는다. 의존성의
 정본은 `requirements.txt` 이며 새 패키지는 `[INFRA-070]` 의 고정 규칙을 따른다.
 
-이 스킬은 `dev-cycle` 을 대체하지 않는다. 시작·티어·리뷰·QA·마감은 그 절차가 정하고, 이
-문서는 파이썬 코드를 만질 때 지켜야 할 경계와 읽을 자료만 정한다.
-
 ## 먼저 읽을 것
 
 1. `CLAUDE.md` 의 「Code Philosophy — ponytail」「Environment Variables」「Important Notes」,
    `AGENTS.md` 의 「코드 스타일」「하지 않을 것」「되돌릴 수 없는 조작」. 원문이 정본이다.
-2. `dev-cycle` 의 `references/tier-rules.md` §2 위험 경로. 거기 적힌 파일에 **한 줄이라도 닿으면
-   T3** 다. 판정은 절 이름이 아니라 파일 목록을 `grep` 으로 대조해서 한다. 이름에 vcp 가 들어간
-   `services/kr_market_vcp_background_service.py` 는 목록에 없고, 그 함수가 부르는
-   `scripts/init_data.py` 는 있다. 그래서 무엇을 함께 고치느냐에 따라 티어가 갈린다. TODO 에
-   적힌 티어를 그대로 믿지 말고 건드릴 파일 목록으로 다시 판정한다.
-3. 바꾸려는 함수의 호출자 전부. `grep` 으로 세고 나서 고친다.
+2. 바꾸려는 함수의 호출자 전부. `grep` 으로 세고 나서 고친다.
 
 ## 계층
 
@@ -95,8 +87,7 @@ openai·httpx, pytest 다. pydantic 은 전이 의존성으로만 설치되어 �
 세션이 끝날 때 저장소 `data/`·`logs/` 의 수정 시각이 바뀌었으면 실행을 실패로 끝낸다. 저장소
 파일을 읽는 테스트는 cwd 가 아니라 `__file__` 기준 경로를 쓰고, 이 검사가 실패하면 그 파일을
 쓰는 모듈의 경로를 `monkeypatch` 로 돌린다. 분기·반복·파서·판정에는 검사 하나를 남기고 한 줄 변경에는 만들지
-않는다. 실패하는 테스트의 기대값을 손질해 넘기지 않으며, 삭제 기준은 `dev-cycle` 의
-「테스트 정책」이다.
+않는다. 실패하는 테스트의 기대값을 손질해 넘기지 않는다.
 
 서버 동작을 실측하려면 원본이 아니라 격리 사본에서 `SCHEDULER_ENABLED=false` 로 gunicorn 을
 띄운다. 환경 구성과 증거 기록은 `closing-bet-verify` 스킬에 있다.

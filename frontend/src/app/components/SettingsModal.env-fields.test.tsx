@@ -95,6 +95,21 @@ function savedEnvPayload(): Record<string, string> {
 }
 
 describe('SettingsModal 저장 환경값 입력', () => {
+  it('종가베팅 리포트 공급자를 OpenAI로 바꾸고 저장한다', async () => {
+    renderModal();
+    fireEvent.click(screen.getByText('시스템'));
+
+    const gemini = await screen.findByRole('button', { name: 'Google Gemini' });
+    const openai = screen.getByRole('button', { name: 'OpenAI GPT' });
+    expect(gemini).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(openai);
+    expect(openai).toHaveAttribute('aria-pressed', 'true');
+    expect(gemini).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+
+    await waitFor(() => expect(savedEnvPayload().AI_PROVIDER).toBe('openai'));
+  });
+
   it('마스킹된 알림 값을 입력값 대신 고정 안내로 보여 준다', async () => {
     await openNotificationTab();
 
