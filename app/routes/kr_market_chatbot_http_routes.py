@@ -125,7 +125,6 @@ def _register_chatbot_stream_route(
     def kr_chatbot():
         usage_key = None
         try:
-            from chatbot import get_chatbot
             from engine.config import app_config
             from engine.openai_profiles import read_ai_settings
             from chatbot.openai_chat import AISettingsSnapshot
@@ -140,15 +139,7 @@ def _register_chatbot_stream_route(
             )
             user_api_key = context["user_api_key"]
             usage_key = context["usage_key"]
-            accept_header = (request.headers.get("Accept") or "").lower()
             content_type = (request.content_type or "").lower()
-            legacy_sync_mode = (
-                chatbot_provider != 'openai'
-                and "text/event-stream" not in accept_header
-                and "application/json" in content_type
-                and not user_api_key
-                and not usage_key
-            )
             if "multipart/form-data" in content_type:
                 request_json = None
                 command_message = request.form.get("message", "")
@@ -157,25 +148,20 @@ def _register_chatbot_stream_route(
                 request_json = request.get_json(silent=True)
                 command_message = request_json.get("message", "") if isinstance(request_json, dict) else ""
                 has_files = False
-            if legacy_sync_mode:
-                use_free_tier, quota_error = False, None
-            else:
-                use_free_tier, quota_error = check_chatbot_quota_guard(
-                    user_api_key=user_api_key,
-                    usage_key=usage_key,
-                    max_free_usage=max_free_usage,
-                    get_user_usage_fn=get_user_usage_fn,
-                    server_key_available=bool(ai_settings.get('OPENAI_API_KEY')) if chatbot_provider == 'openai' else bool(
-                        (app_config.GOOGLE_GENAI_USE_VERTEXAI and app_config.GOOGLE_CLOUD_PROJECT)
-                        or app_config.ZAI_API_KEY
-                    ),
-                    requires_model_response=requires_chatbot_model_response(
-                        command_message, has_files
-                    ),
-                )
-                if quota_error:
-                    status_code, payload = quota_error
-                    return jsonify(payload), int(status_code)
+            use_free_tier, quota_error = check_chatbot_quota_guard(
+                user_api_key=user_api_key,
+                usage_key=usage_key,
+                max_free_usage=max_free_usage,
+                get_user_usage_fn=get_user_usage_fn,
+                server_key_available=bool(ai_settings.get('OPENAI_API_KEY')) if chatbot_provider == 'openai' else bool(
+                    (app_config.GOOGLE_GENAI_USE_VERTEXAI and app_config.GOOGLE_CLOUD_PROJECT)
+                    or app_config.ZAI_API_KEY
+                ),
+                requires_model_response=requires_chatbot_model_response(command_message, has_files),
+            )
+            if quota_error:
+                status_code, payload = quota_error
+                return jsonify(payload), int(status_code)
 
             payload = parse_chatbot_request_payload(
                 content_type=content_type,
@@ -185,24 +171,9 @@ def _register_chatbot_stream_route(
                 default_session_id=context["header_session_id"],
                 logger=logger,
             )
-            bot = get_chatbot()
+            from chatbot import get_chatbot
 
-            if legacy_sync_mode:
-                if chatbot_provider == 'openai':
-                    legacy_response = bot.chat(payload['message'], model=payload['model_name'], ai_settings=ai_settings)
-                else:
-                    legacy_response = bot.chat(payload['message'], model_name=payload['model_name'])
-                if isinstance(legacy_response, dict):
-                    response_payload: dict[str, Any] = {
-                        "response": legacy_response.get("response", ""),
-                    }
-                    if legacy_response.get("session_id"):
-                        response_payload["session_id"] = legacy_response["session_id"]
-                    if legacy_response.get("usage_metadata"):
-                        response_payload["usage_metadata"] = legacy_response["usage_metadata"]
-                else:
-                    response_payload = {"response": legacy_response}
-                return jsonify(response_payload), 200
+            bot = get_chatbot()
 
             def _log_activity(
                 full_response: str,

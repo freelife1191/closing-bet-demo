@@ -401,7 +401,7 @@ graph TD
 - `POST /api/kr/refresh`: Market Gate 와 AI 분석 전체 갱신을 백그라운드로 시작. **관리자 전용**
 - `POST /api/kr/signals/run`: VCP 시그널 생성 엔진 백그라운드 실행. **관리자 전용**
 - `POST /api/kr/jongga-v2/run`: AI 종가베팅 V2 엔진 백그라운드 실행. **관리자 전용**
-- `POST /api/kr/chatbot`: AI 투자 어드바이저(스마트머니봇)와 대화
+- `POST /api/kr/chatbot`: 검증된 로그인 신원 또는 `X-Session-Id`로 AI 상담을 요청합니다. 정상 응답은 SSE 스트림이며 식별 정보가 없으면 HTTP 400(`SESSION_REQUIRED`)을 반환합니다.
 
 > 관리자 전용 라우트의 전체 목록은 `tests/app/test_admin_gated_routes.py` 의 `GATED_ROUTES`
 > 가 정본이다. 같은 파일의 목록 불변식 검사가 코드와 어긋나는 순간 실패하므로, 라우트를

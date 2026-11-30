@@ -113,27 +113,39 @@ class TestChatbotFeature(unittest.TestCase):
                 self.assertEqual(data['current'], 'model-A')
 
     def test_api_chat_endpoint(self):
-        """Test POST /api/kr/chatbot"""
-        with patch('chatbot.get_chatbot') as mock_get_bot:
+        """유효한 익명 세션으로 모델을 선택하고 SSE 답변을 받는다."""
+        quota_file = str(Path(self._data_dir.name) / "user_quota.json")
+        with (
+            patch.dict(os.environ, {
+                "CHATBOT_AI_PROVIDER": "gemini",
+                "GOOGLE_GENAI_USE_VERTEXAI": "true",
+                "GOOGLE_CLOUD_PROJECT": "isolated-test-project",
+            }),
+            patch("app.routes.kr_market.QUOTA_FILE", quota_file),
+            patch("chatbot.get_chatbot") as mock_get_bot,
+        ):
             mock_bot_instance = MagicMock()
-            mock_bot_instance.chat.return_value = "AI Response"
+            mock_bot_instance.chat_stream.return_value = iter([{"chunk": "AI Response"}, {"done": True}])
             mock_get_bot.return_value = mock_bot_instance
-            
-            payload = {
-                'message': 'Test Message',
-                'model': 'test-model'
-            }
-            
-            response = self.client.post('/api/kr/chatbot', 
-                                      data=json.dumps(payload),
-                                      content_type='application/json')
-            
+
+            response = self.client.post(
+                "/api/kr/chatbot",
+                json={"message": "Test Message", "model": "test-model"},
+                headers={"X-Session-Id": "anon_feature-test"},
+            )
+
             self.assertEqual(response.status_code, 200)
-            data = json.loads(response.data)
-            self.assertEqual(data['response'], "AI Response")
-            
-            # Verify verify model name was passed to chat method
-            mock_bot_instance.chat.assert_called_with('Test Message', model_name='test-model')
+            self.assertEqual(response.mimetype, "text/event-stream")
+            events = [
+                json.loads(line.removeprefix("data: "))
+                for line in response.get_data(as_text=True).splitlines() if line.startswith("data: ")
+            ]
+            self.assertEqual(events, [{"chunk": "AI Response"}, {"done": True}])
+            mock_bot_instance.chat_stream.assert_called_once()
+            args, kwargs = mock_bot_instance.chat_stream.call_args
+            self.assertEqual(args, ("Test Message",))
+            self.assertEqual(kwargs["model"], "test-model")
+            self.assertEqual(kwargs["owner_id"], "anon_feature-test")
 
     @patch("chatbot.core._create_genai_client_impl")
     @patch("chatbot.core.genai.GenerativeModel")

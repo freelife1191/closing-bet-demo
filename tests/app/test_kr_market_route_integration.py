@@ -398,7 +398,10 @@ def test_get_jongga_v2_history_sorts_signals_with_shared_helper(monkeypatch, tmp
     assert [s["stock_code"] for s in payload["signals"]] == ["000002", "000001"]
 
 
-def test_chatbot_free_tier_success_stream_increments_quota(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("accept", [None, "application/json", "text/event-stream"])
+def test_chatbot_free_tier_success_stream_increments_quota(
+    monkeypatch, tmp_path: Path, accept: str | None,
+):
     _prepare_quota_store(monkeypatch, tmp_path)
     monkeypatch.setenv("GOOGLE_API_KEY", "test-server-key")
 
@@ -412,10 +415,13 @@ def test_chatbot_free_tier_success_stream_increments_quota(monkeypatch, tmp_path
     _install_chatbot_module(monkeypatch, bot)
 
     client = _create_client()
+    headers = {"X-Session-Id": "anon_session-abc"}
+    if accept:
+        headers["Accept"] = accept
     response = client.post(
         "/api/kr/chatbot",
         json={"message": "테스트 메시지"},
-        headers={"X-Session-Id": "anon_session-abc"},
+        headers=headers,
     )
 
     assert response.status_code == 200
@@ -462,7 +468,16 @@ def test_openai_anonymous_session_stream_still_counts_usage(monkeypatch, tmp_pat
     assert bot.calls[0]['owner_id'] == 'anon_session-openai'
 
 
-def test_gemini_legacy_json_without_session_remains_compatible(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("headers", "extra_body"),
+    [
+        ({}, {}),
+        ({"Accept": "application/json"}, {"session_id": "anon_body-only"}),
+    ],
+)
+def test_gemini_legacy_json_without_verified_session_cannot_call_model(
+    monkeypatch, tmp_path: Path, headers: dict[str, str], extra_body: dict[str, str],
+):
     _prepare_quota_store(monkeypatch, tmp_path)
     monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
         'CHATBOT_AI_PROVIDER': 'gemini',
@@ -475,10 +490,12 @@ def test_gemini_legacy_json_without_session_remains_compatible(monkeypatch, tmp_
 
     bot = Bot([])
     _install_chatbot_module(monkeypatch, bot)
-    response = _create_client().post('/api/kr/chatbot', json={'message': '테스트'})
-    assert response.status_code == 200
-    assert response.get_json()['response'] == '기존 응답'
-    assert bot.calls == ['테스트']
+    response = _create_client().post(
+        "/api/kr/chatbot", json={"message": "테스트", **extra_body}, headers=headers,
+    )
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "SESSION_REQUIRED"
+    assert bot.calls == []
 
 
 def test_chatbot_warning_response_skips_quota_increment(monkeypatch, tmp_path: Path):
