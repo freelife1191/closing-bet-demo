@@ -9,6 +9,27 @@ from chatbot.openai_chat import AISettingsSnapshot, build_openai_input, stream_o
 from chatbot.chat_handlers import handle_chat_stream
 
 
+def test_gemini_stream_preparation_uses_supplied_snapshot(monkeypatch):
+    import chatbot.chat_handlers as handlers
+
+    snapshot = AISettingsSnapshot({'CHATBOT_AI_PROVIDER': 'gemini'})
+    seen = []
+    client = object()
+    bot = SimpleNamespace(
+        current_model_name='gemini-model', user_id='test',
+        _prepare_chat_request=lambda **kwargs: (seen.append(kwargs.get('ai_settings')) or client, 'session', None, None, None),
+        _build_chat_payload=lambda **kwargs: ([], ['질문']),
+        _persist_chat_history=lambda *args: None,
+        _normalize_markdown_response=lambda text: text,
+    )
+    def fake_stream(**kwargs):
+        yield {'chunk': '답변'}
+        return '답변', {}, None
+    monkeypatch.setattr(handlers, 'run_stream_response', fake_stream)
+    assert list(handle_chat_stream(bot, '질문', ai_settings=snapshot))[-1]['done'] is True
+    assert seen == [snapshot]
+
+
 def test_openai_input_preserves_history_and_image():
     messages = build_openai_input(
         [{'role': 'user', 'parts': ['질문']}, {'role': 'model', 'parts': ['답변']}],

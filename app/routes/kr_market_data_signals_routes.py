@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from flask import jsonify, request
+from flask import current_app, jsonify, request
 
 from app.routes.route_execution import execute_json_route as _execute_json_route
 from app.routes.route_guards import require_admin
@@ -176,8 +176,14 @@ def _register_vcp_status_route(
     @kr_bp.route('/signals/status')
     def get_vcp_status():
         """VCP 스크리너 상태 조회"""
-        scheduler_status = get_scheduler_runtime_status(data_dir=data_dir_getter())
-        scheduler_running = bool(scheduler_status.get("is_vcp_scheduling_running"))
+        try:
+            scheduler_status = get_scheduler_runtime_status(data_dir=data_dir_getter())
+            scheduler_running = bool(scheduler_status.get("is_vcp_scheduling_running"))
+            scheduler_status_error = False
+        except (OSError, ValueError):
+            current_app.logger.warning("스케줄러 상태를 읽지 못했습니다.")
+            scheduler_running = None
+            scheduler_status_error = True
 
         payload = dict(vcp_status)
         if scheduler_running and not bool(payload.get("running")):
@@ -191,6 +197,8 @@ def _register_vcp_status_route(
                 }
             )
         payload["schedulerRunning"] = scheduler_running
+        if scheduler_status_error:
+            payload["scheduler_status_error"] = True
 
         response = jsonify(payload)
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"

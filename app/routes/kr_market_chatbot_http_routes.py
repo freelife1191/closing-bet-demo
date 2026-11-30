@@ -120,10 +120,12 @@ def _register_chatbot_stream_route(
     get_user_usage_fn: Callable[[str | None], int],
     increment_user_usage_fn: Callable[[str | None], int],
     log_chatbot_activity: Callable[..., None],
+    reserve_user_usage_fn: Callable[[str], Any] | None = None,
 ) -> None:
     @kr_bp.route("/chatbot", methods=["POST"])
     def kr_chatbot():
         usage_key = None
+        reservation = None
         try:
             from engine.config import app_config
             from engine.openai_profiles import read_ai_settings
@@ -163,6 +165,14 @@ def _register_chatbot_stream_route(
                 status_code, payload = quota_error
                 return jsonify(payload), int(status_code)
 
+            if use_free_tier and reserve_user_usage_fn:
+                reservation = reserve_user_usage_fn(usage_key)
+                if reservation is None:
+                    return jsonify({
+                        "error": "무료 사용량(10회)을 초과했습니다. 잠시 후 다시 시도하시거나 관리자에게 문의해 주세요.",
+                        "code": "QUOTA_EXCEEDED",
+                    }), 402
+
             payload = parse_chatbot_request_payload(
                 content_type=content_type,
                 form_data=request.form,
@@ -191,9 +201,9 @@ def _register_chatbot_stream_route(
                     has_files=bool(payload["files"]),
                 )
 
-            response = Response(
-                stream_with_context(
-                    stream_chatbot_response(
+            def _reserved_stream():
+                try:
+                    yield from stream_chatbot_response(
                         bot=bot,
                         payload=payload,
                         user_api_key=user_api_key,
@@ -202,16 +212,25 @@ def _register_chatbot_stream_route(
                         logger=logger,
                         increment_user_usage_fn=increment_user_usage_fn,
                         log_activity_fn=_log_activity,
-                        ai_settings=ai_settings if chatbot_provider == 'openai' else None,
+                        ai_settings=ai_settings,
                     )
-                ),
+                finally:
+                    if reservation is not None:
+                        reservation.close()
+
+            response = Response(
+                stream_with_context(_reserved_stream()),
                 content_type="text/event-stream",
             )
+            if reservation is not None:
+                response.call_on_close(reservation.close)
             response.headers["Cache-Control"] = "no-cache, no-transform"
             response.headers["X-Accel-Buffering"] = "no"
             response.headers["Connection"] = "keep-alive"
             return response
         except Exception as e:
+            if reservation is not None:
+                reservation.close()
             logger.error(f"[{usage_key or 'anonymous'}] Chatbot API Error: {e}")
             return jsonify({"error": str(e)}), 500
 
@@ -223,6 +242,7 @@ def _register_chatbot_core_routes(
     max_free_usage: int,
     get_user_usage_fn: Callable[[str | None], int],
     increment_user_usage_fn: Callable[[str | None], int],
+    reserve_user_usage_fn: Callable[[str], Any] | None = None,
 ) -> None:
     log_chatbot_activity = _build_chatbot_activity_logger(logger)
     _register_chatbot_welcome_session_routes(kr_bp, logger=logger)
@@ -232,6 +252,7 @@ def _register_chatbot_core_routes(
         max_free_usage=max_free_usage,
         get_user_usage_fn=get_user_usage_fn,
         increment_user_usage_fn=increment_user_usage_fn,
+        reserve_user_usage_fn=reserve_user_usage_fn,
         log_chatbot_activity=log_chatbot_activity,
     )
 
@@ -318,6 +339,7 @@ def register_chatbot_routes(
     max_free_usage: int,
     get_user_usage_fn: Callable[[str | None], int],
     increment_user_usage_fn: Callable[[str | None], int],
+    reserve_user_usage_fn: Callable[[str], Any] | None = None,
 ) -> None:
     _register_chatbot_core_routes(
         kr_bp,
@@ -325,5 +347,6 @@ def register_chatbot_routes(
         max_free_usage=max_free_usage,
         get_user_usage_fn=get_user_usage_fn,
         increment_user_usage_fn=increment_user_usage_fn,
+        reserve_user_usage_fn=reserve_user_usage_fn,
     )
     _register_chatbot_meta_routes(kr_bp, logger=logger)

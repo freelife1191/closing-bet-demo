@@ -157,7 +157,7 @@ def test_reset_startup_status_files_keeps_v2_and_scheduler_status_of_live_other_
 
 
 def test_reset_startup_status_files_resets_v2_and_scheduler_when_not_live_sibling(monkeypatch, tmp_path: Path):
-    # [INFRA-114] 소유자 사망·자기 pid·마스터 불일치·pid 없는 옛 파일·깨진 파일은 종전처럼 초기화한다
+    # [INFRA-114] 소유자 사망·자기 pid·마스터 불일치·pid 없는 옛 파일은 초기화한다
     monkeypatch.chdir(tmp_path)
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -182,6 +182,10 @@ def test_reset_startup_status_files_resets_v2_and_scheduler_when_not_live_siblin
         app_module._reset_startup_status_files()
 
         assert json.loads((data_dir / "v2_screener_status.json").read_text(encoding="utf-8")) == {"isRunning": False}, owner
+        if owner is None:
+            # 실행 이력을 복원할 수 없으면 파일을 보존하고 이후 자동 실행을 차단한다.
+            assert (data_dir / "scheduler_runtime_status.json").read_text(encoding="utf-8") == "{broken"
+            continue
         sched = json.loads((data_dir / "scheduler_runtime_status.json").read_text(encoding="utf-8"))
         assert not any(sched[k] for k in running_keys), owner
 

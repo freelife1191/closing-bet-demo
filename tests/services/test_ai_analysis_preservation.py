@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 import json
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 import pytest
 from services import common_update_ai_analysis_service as service
@@ -147,3 +148,49 @@ def test_mixed_signal_dates_use_calendar_order(tmp_path, date, expected):
     frame, selected_date=service._resolve_ai_target_dataframe(target_date=date,selected_items=[],vcp_df=None,signals_path=str(path),logger=logging.getLogger('test'))
     assert [str(value).zfill(6) for value in frame['ticker']]==[expected]
     assert selected_date==('2026-02-11' if date else '2026-03-01')
+
+
+def test_ai_only_rejects_signal_replacement_during_analysis(tmp_path, monkeypatch):
+    path = tmp_path / 'signals_log.csv'
+    path.write_text('signal_date,ticker,name,score,entry_price\n2026-02-11,005930,삼성전자,88,71000\n')
+    monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: object())
+    def run(_analyzer, _stocks):
+        path.write_text('signal_date,ticker,name,score,entry_price\n2026-02-11,005930,삼성전자,55,71000\n')
+        return {'005930': {'gemini_recommendation': GOOD}}
+    monkeypatch.setattr(service, 'run_async_analyzer_batch', run)
+    result = service.run_ai_analysis_step(target_date='2026-02-11', selected_items=['AI Analysis'], vcp_df=None, update_item_status=lambda *_: None, shared_state=SimpleNamespace(STOP_REQUESTED=False), logger=logging.getLogger('test'), data_dir=str(tmp_path))
+    assert result.get('error')
+    assert not (tmp_path / 'ai_analysis_results_20260211.json').exists()
+
+
+@pytest.mark.parametrize(
+    ("day", "price_sent", "published"),
+    [("2026-12-01", 71000, False), ("2026-11-30", 70000, True)],
+)
+def test_ai_only_checks_the_effective_price_used_for_analysis(tmp_path, monkeypatch, day, price_sent, published):
+    from engine import signal_tracker_ai_helpers
+
+    class AnalysisClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 1, 17, tzinfo=tz)
+
+    monkeypatch.setattr(signal_tracker_ai_helpers, "datetime", AnalysisClock)
+    path = tmp_path / "signals_log.csv"
+    header = "signal_date,ticker,name,score,entry_price,current_price\n"
+    path.write_text(f"{header}{day},005930,삼성전자,88,70000,71000\n")
+    monkeypatch.setattr(service, "get_vcp_analyzer", lambda: object())
+
+    def run(_analyzer, stocks):
+        assert stocks[0]["current_price"] == price_sent
+        path.write_text(f"{header}{day},005930,삼성전자,88,70000,72000\n")
+        return {"005930": {"gemini_recommendation": GOOD}}
+
+    monkeypatch.setattr(service, "run_async_analyzer_batch", run)
+    result = service.run_ai_analysis_step(
+        target_date=day, selected_items=["AI Analysis"], vcp_df=None,
+        update_item_status=lambda *_: None, shared_state=SimpleNamespace(STOP_REQUESTED=False),
+        logger=logging.getLogger("test"), data_dir=str(tmp_path),
+    )
+    assert result["count"] == int(published)
+    assert (tmp_path / f"ai_analysis_results_{day.replace('-', '')}.json").exists() is published

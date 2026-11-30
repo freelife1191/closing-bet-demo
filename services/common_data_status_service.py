@@ -13,10 +13,13 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from contextlib import ExitStack
 from datetime import datetime
 from typing import Any, Callable
 
 import pandas as pd
+
+from services.result_publication import is_result_filename, result_publication_lock
 
 from services.file_row_count_cache import (
     clear_file_row_count_cache,
@@ -64,6 +67,8 @@ def _normalize_data_date_token(value: Any) -> str | None:
 def _extract_csv_data_date(path: str) -> str | None:
     for column_name in ("date", "signal_date"):
         try:
+            if hasattr(path, "seek"):
+                path.seek(0)
             frame = pd.read_csv(path, usecols=[column_name], dtype={column_name: str})
         except Exception:
             continue
@@ -89,6 +94,10 @@ def _extract_json_data_metadata(path: str) -> tuple[str | None, str | None]:
     with open(path, encoding="utf-8") as handle:
         payload = json.load(handle)
 
+    return _json_metadata(payload)
+
+
+def _json_metadata(payload: Any) -> tuple[str | None, str | None]:
     if not isinstance(payload, dict):
         return None, None
 
@@ -150,6 +159,92 @@ def _cached_data_metadata(path: str, signature: tuple[int, int], logger: Any) ->
     return result
 
 
+def _snapshot_result_files(data_files_to_check: list[dict[str, Any]], stack: ExitStack) -> dict[str, tuple[Any, os.stat_result] | None]:
+    """잠금 중 파일 핸들만 열고, 파싱과 행 집계는 잠금 밖에서 수행한다."""
+    grouped: dict[str, set[str]] = {}
+    for item in data_files_to_check:
+        path = os.path.abspath(item["path"])
+        if is_result_filename(os.path.basename(path)):
+            grouped.setdefault(os.path.dirname(path), set()).add(path)
+            if os.path.basename(path) == "signals_log.csv":
+                grouped[os.path.dirname(path)].add(os.path.join(os.path.dirname(path), "vcp_signals_latest.json"))
+    snapshots = {}
+    for directory, paths in grouped.items():
+        with result_publication_lock(directory):
+            for path in paths:
+                try:
+                    handle = stack.enter_context(open(path, "r", encoding="utf-8-sig"))
+                    snapshots[path] = (handle, os.fstat(handle.fileno()))
+                except OSError:
+                    try:
+                        snapshots[path] = (None, os.stat(path))
+                    except OSError:
+                        snapshots[path] = None
+    return snapshots
+
+
+def _snapshot_file_status(file_info: dict[str, Any], snapshots: dict[str, tuple[Any, os.stat_result] | None], logger: Any) -> dict[str, Any]:
+    path = os.path.abspath(file_info["path"])
+    snapshot = snapshots[path]
+    status = {"name": file_info["name"], "path": file_info["path"], "link": file_info.get("link", ""), "menu": file_info.get("menu", "")}
+    if snapshot is None:
+        return {**status, "exists": False, "lastModified": "", "size": "-", "rowCount": None, "dataDate": None, "dataTimestamp": None}
+    handle, stat = snapshot
+    if handle is None:
+        return {**status, "exists": True, "lastModified": datetime.fromtimestamp(stat.st_mtime_ns / 1_000_000_000).isoformat(),
+                "size": _format_size(stat.st_size), "rowCount": None, "dataDate": None, "dataTimestamp": None}
+    signature = (int(stat.st_ctime_ns), int(stat.st_size))
+    fallback_path = os.path.join(os.path.dirname(path), "vcp_signals_latest.json")
+    fallback = snapshots.get(fallback_path) if os.path.basename(path) == "signals_log.csv" else None
+    fallback_signature = (int(fallback[1].st_ctime_ns), int(fallback[1].st_size)) if fallback else None
+    cache_signature = (signature, fallback_signature)
+    now = time.monotonic()
+    with _METADATA_CACHE_LOCK:
+        cached = _METADATA_CACHE.get(path)
+        metadata = cached[2] if cached and cached[0] == cache_signature and now < cached[1] else None
+    payload = None
+    try:
+        if metadata is None:
+            if path.lower().endswith(".csv"):
+                data_date = _extract_csv_data_date(handle)
+                metadata = (data_date, None)
+                if not data_date and fallback and fallback[0] is not None:
+                    fallback[0].seek(0)
+                    metadata = _json_metadata(json.load(fallback[0]))
+            else:
+                handle.seek(0)
+                payload = json.load(handle)
+                metadata = _json_metadata(payload)
+            if metadata != (None, None):
+                with _METADATA_CACHE_LOCK:
+                    _METADATA_CACHE[path] = (cache_signature, now + _METADATA_CACHE_TTL_SECONDS, metadata)
+                    _METADATA_CACHE.move_to_end(path)
+                    while len(_METADATA_CACHE) > _METADATA_CACHE_MAX_ENTRIES:
+                        _METADATA_CACHE.popitem(last=False)
+    except (OSError, ValueError, TypeError) as error:
+        logger.debug("Failed to extract snapshot data date (%s): %s", path, error)
+        metadata = (None, None)
+
+    def count_snapshot(_path: str, _logger: Any) -> int | None:
+        nonlocal payload
+        handle.seek(0)
+        if path.lower().endswith(".csv"):
+            return max(0, sum(1 for _ in handle) - 1)
+        if payload is None:
+            payload = json.load(handle)
+        if isinstance(payload, dict) and "signals" in payload:
+            return len(payload["signals"]) if isinstance(payload["signals"], list) else 0
+        return len(payload) if isinstance(payload, list) else None
+
+    try:
+        row_count = get_cached_file_row_count(path=path, signature=signature, logger=logger, count_rows_fn=count_snapshot)
+    except (OSError, ValueError, TypeError) as error:
+        logger.debug("Failed to count snapshot rows (%s): %s", path, error)
+        row_count = None
+    return {**status, "exists": True, "lastModified": datetime.fromtimestamp(stat.st_mtime_ns / 1_000_000_000).isoformat(),
+            "size": _format_size(stat.st_size), "rowCount": row_count, "dataDate": metadata[0], "dataTimestamp": metadata[1]}
+
+
 def build_common_data_status_payload(
     *,
     data_files_to_check: list[dict[str, Any]],
@@ -160,8 +255,29 @@ def build_common_data_status_payload(
 ) -> dict[str, Any]:
     files_status: list[dict[str, Any]] = []
 
+    with ExitStack() as stack:
+        snapshots = _snapshot_result_files(data_files_to_check, stack)
+        files_status = _build_file_statuses(data_files_to_check, snapshots, logger)
+
+    try:
+        current_status = load_update_status(deep_copy=False)
+    except TypeError:
+        current_status = load_update_status()
+    update_status = {
+        "isRunning": current_status.get("isRunning", False),
+        "lastRun": current_status.get("startTime"),
+        "progress": current_status.get("currentItem") or "",
+    }
+    return {"files": files_status, "update_status": update_status, "closing_run": scheduler_closing_run}
+
+
+def _build_file_statuses(data_files_to_check: list[dict[str, Any]], snapshots: dict[str, tuple[Any, os.stat_result] | None], logger: Any) -> list[dict[str, Any]]:
+    files_status = []
     for file_info in data_files_to_check:
         path = file_info["path"]
+        if os.path.abspath(path) in snapshots:
+            files_status.append(_snapshot_file_status(file_info, snapshots, logger))
+            continue
         signature = file_signature(path)
         if signature is None:
             files_status.append(
@@ -202,13 +318,4 @@ def build_common_data_status_payload(
             }
         )
 
-    try:
-        current_status = load_update_status(deep_copy=False)
-    except TypeError:
-        current_status = load_update_status()
-    update_status = {
-        "isRunning": current_status.get("isRunning", False),
-        "lastRun": current_status.get("startTime"),
-        "progress": current_status.get("currentItem") or "",
-    }
-    return {"files": files_status, "update_status": update_status, "closing_run": scheduler_closing_run}
+    return files_status

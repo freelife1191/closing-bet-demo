@@ -299,3 +299,44 @@ def test_metadata_read_failure_is_retried_without_waiting_for_ttl(tmp_path, monk
     kwargs = dict(data_files_to_check=[{"name": "price", "path": str(path)}], load_update_status=lambda **_: {}, logger=logging.getLogger(__name__))
     assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] is None
     assert build_common_data_status_payload(**kwargs)["files"][0]["dataDate"] == "2026-11-20"
+
+
+def test_status_reads_result_files_from_single_publication_snapshot(tmp_path, monkeypatch):
+    from services.result_publication import commit_result_files
+    csv_path = tmp_path / 'signals_log.csv'
+    json_path = tmp_path / 'vcp_signals_latest.json'
+    commit_result_files(str(tmp_path), {'signals_log.csv': 'signal_date,ticker\n2026-11-20,000001\n', 'vcp_signals_latest.json': json.dumps({'date': '2026-11-20', 'signals': []})})
+    original = common_data_status_service._snapshot_result_files
+    def publish_after_snapshot(files, stack):
+        snapshots = original(files, stack)
+        commit_result_files(str(tmp_path), {'signals_log.csv': 'signal_date,ticker\n2026-11-21,000001\n', 'vcp_signals_latest.json': json.dumps({'date': '2026-11-21', 'signals': []})})
+        return snapshots
+    monkeypatch.setattr(common_data_status_service, '_snapshot_result_files', publish_after_snapshot)
+    payload = build_common_data_status_payload(data_files_to_check=[{'name': 'csv', 'path': str(csv_path)}, {'name': 'json', 'path': str(json_path)}], load_update_status=lambda **_: {}, logger=logging.getLogger(__name__))
+    assert payload['files'][0]['dataDate'] == payload['files'][1]['dataDate']
+
+
+def test_status_parsing_and_update_status_run_outside_publication_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    result_file = tmp_path / 'signals_log.csv'
+    result_file.write_text('signal_date,ticker\n2026-11-20,000001\n')
+    large_file = tmp_path / 'daily_prices.csv'
+    large_file.write_text('date,ticker\n2026-11-20,000001\n')
+    locked = [False]
+    @contextmanager
+    def tracked_lock(_directory):
+        locked[0] = True
+        try:
+            yield
+        finally:
+            locked[0] = False
+    original = common_data_status_service.pd.read_csv
+    def check_read(*args, **kwargs):
+        assert not locked[0]
+        return original(*args, **kwargs)
+    def load_status(**_kwargs):
+        assert not locked[0]
+        return {}
+    monkeypatch.setattr(common_data_status_service, 'result_publication_lock', tracked_lock)
+    monkeypatch.setattr(common_data_status_service.pd, 'read_csv', check_read)
+    build_common_data_status_payload(data_files_to_check=[{'name': 'signals', 'path': str(result_file)}, {'name': 'prices', 'path': str(large_file)}], load_update_status=load_status, logger=logging.getLogger(__name__))

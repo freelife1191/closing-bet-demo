@@ -69,6 +69,7 @@ def stream_chatbot_response_chunks(
     full_response = ""
     usage_metadata: dict[str, Any] = {}
     stream_has_error = False
+    stream_completed = False
 
     try:
         extra = {'ai_settings': ai_settings} if ai_settings is not None else {}
@@ -89,8 +90,13 @@ def stream_chatbot_response_chunks(
                 usage_metadata = chunk["usage_metadata"]
             if chunk.get("error"):
                 stream_has_error = True
+            if chunk.get("done") is True:
+                stream_completed = True
 
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        if not stream_completed:
+            stream_has_error = True
+            logger.warning("[%s] Chat stream ended without completion", usage_key)
     except GeneratorExit:
         # 클라이언트가 떠나 쓰기가 실패하면 gunicorn 이 생성기를 닫는다. 받지 못한 답에 무료 횟수를 쓰지 않는다.
         # ponytail: 쓰기 실패로만 감지한다. 마지막 쓰기(done) 뒤에 끊기면 응답 길이와 무관하게 차감된다

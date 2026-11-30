@@ -1233,6 +1233,8 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
 
         # 마지막 개장일 확인 (주말/휴일 자동 처리)
         end_date, end_date_obj = get_last_trading_date(reference_date=target_date_obj)
+        target_day = end_date_obj.strftime("%Y-%m-%d")
+        watch_tickers = tickers_set - {"069500"} or tickers_set
         
         # 기존 데이터 로드
         file_path = os.path.join(BASE_DIR, 'data', 'all_institutional_trend_data.csv')
@@ -1286,12 +1288,22 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         refetch_dates = set()
         if not existing_df.empty and 'date' in existing_df.columns:
             window_start = (end_date_obj - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
-            required_sessions = selection_supply_window(end_date_obj.strftime('%Y-%m-%d'))
+            required_sessions = selection_supply_window(target_day)
             window_start = min(window_start, min(required_sessions, default=window_start))
-            in_window = existing_df[existing_df['date'].between(window_start, end_date_obj.strftime('%Y-%m-%d'))]
+            in_window = existing_df[existing_df['date'].between(window_start, target_day)]
             counts = in_window.groupby('date').size()
             refetch_dates = set(counts[counts < len(tickers_set) * 0.8].index)
             refetch_dates.update(required_sessions.difference(counts.index))
+            # 아직 없는 오늘 행 때문에 정상 과거 데이터를 매일 다시 받지 않는다.
+            observed_sessions = required_sessions.intersection(counts.index)
+            if observed_sessions:
+                complete = complete_supply_rows(in_window, watch_tickers, observed_sessions)
+                required_rows = len(watch_tickers) * len(observed_sessions) * SCREENING.SELECTION_INPUT_MIN_COVERAGE
+                if len(complete) < required_rows:
+                    refetch_dates.update(
+                        day for day in observed_sessions
+                        if len(complete_supply_rows(in_window, watch_tickers, frozenset({day}))) < len(watch_tickers)
+                    )
             if 'source' in in_window.columns:
                 refetch_dates |= set(in_window.loc[in_window['source'] == 'toss', 'date'])
         if refetch_dates:
@@ -1361,7 +1373,8 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                         'date': cur_date_fmt,
                         'ticker': ticker,
                         'foreign_buy': int(f_val),
-                        'inst_buy': int(i_val)
+                        'inst_buy': int(i_val),
+                        'source': 'pykrx',
                     })
                 
                 if combined_rows:
@@ -1374,8 +1387,6 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 log(f"수급 데이터 날짜별 수집 실패 ({cur_date_str}): {e}", "WARNING")
             
         
-        target_day = end_date_obj.strftime("%Y-%m-%d")
-        watch_tickers = tickers_set - {"069500"} or tickers_set
         target_window = frozenset({target_day})
         if new_data_list:
             log("수급 데이터 병합 및 저장 중...", "DEBUG")

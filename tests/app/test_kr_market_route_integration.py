@@ -67,6 +67,8 @@ class _DummyChatbot:
         self.calls.append({"message": message, **kwargs})
         for chunk in self._chunks:
             yield chunk
+        if not any(chunk.get("error") or chunk.get("done") for chunk in self._chunks):
+            yield {"done": True}
 
 
 def _create_client():
@@ -108,6 +110,8 @@ def _install_chatbot_module(monkeypatch, bot):
 def _prepare_quota_store(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(kr_market, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(kr_market, "QUOTA_FILE", str(tmp_path / "user_quota.json"))
+    from services.kr_market_quota_runtime_service import QuotaFileLock
+    monkeypatch.setattr(kr_market, "_quota_lock", QuotaFileLock(str(tmp_path / "user_quota.json.lock")))
 
 
 def _count_rules(client, path: str, method: str) -> int:
@@ -430,6 +434,66 @@ def test_chatbot_free_tier_success_stream_increments_quota(
 
     assert kr_market.get_user_usage("anon_session-abc") == 1
     assert bot.calls[0]["owner_id"] == "anon_session-abc"
+
+
+def test_chatbot_last_slot_is_reserved_until_disconnect(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-server-key')
+    (tmp_path / 'user_quota.json').write_text(json.dumps({'anon_session-quota': 9}), encoding='utf-8')
+    bot = _DummyChatbot([{'chunk': '첫 부분'}, {'chunk': '다음 부분'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client()
+    headers = {'X-Session-Id': 'anon_session-quota'}
+
+    first = client.post('/api/kr/chatbot', json={'message': '질문'}, headers=headers)
+    assert first.status_code == 200
+    blocked = client.post('/api/kr/chatbot', json={'message': '질문'}, headers=headers)
+    assert blocked.status_code == 402
+    assert blocked.get_json()['code'] == 'QUOTA_EXCEEDED'
+    assert len(bot.calls) == 1
+    first.close()
+    assert kr_market.get_user_usage('anon_session-quota') == 9
+
+    retry = client.post('/api/kr/chatbot', json={'message': '질문'}, headers=headers)
+    assert retry.status_code == 200
+    retry.get_data(as_text=True)
+    retry.close()
+    assert kr_market.get_user_usage('anon_session-quota') == 10
+    assert list((tmp_path / 'quota_slots').glob('*.lock')) == []
+
+
+def test_chatbot_failed_stream_releases_last_slot(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setenv('GOOGLE_API_KEY', 'test-server-key')
+    (tmp_path / 'user_quota.json').write_text(json.dumps({'anon_session-failure': 9}), encoding='utf-8')
+    bot = _DummyChatbot([{'error': 'synthetic failure'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client()
+    headers = {'X-Session-Id': 'anon_session-failure'}
+
+    response = client.post('/api/kr/chatbot', json={'message': '질문'}, headers=headers)
+    response.get_data(as_text=True)
+    response.close()
+    assert kr_market.get_user_usage('anon_session-failure') == 9
+    retry = client.post('/api/kr/chatbot', json={'message': '다시 질문'}, headers=headers)
+    assert retry.status_code == 200
+    retry.close()
+
+
+def test_gemini_request_passes_initial_settings_snapshot(monkeypatch, tmp_path: Path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    values = {'CHATBOT_AI_PROVIDER': 'gemini', 'OPENAI_API_KEY': 'old-key'}
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: dict(values))
+    bot = _DummyChatbot([{'chunk': '답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client().post(
+        '/api/kr/chatbot', json={'message': '질문'},
+        headers={'X-Session-Id': 'anon_session-snapshot'},
+    )
+    values.update({'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'new-key'})
+    response.get_data(as_text=True)
+    assert bot.calls[0]['ai_settings']['CHATBOT_AI_PROVIDER'] == 'gemini'
+    assert bot.calls[0]['ai_settings']['OPENAI_API_KEY'] == 'old-key'
 
 
 def test_openai_json_without_session_cannot_call_paid_model(monkeypatch, tmp_path: Path):

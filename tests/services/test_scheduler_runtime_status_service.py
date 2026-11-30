@@ -10,6 +10,11 @@ import json
 import os
 import sys
 import threading
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
 
 
 sys.path.insert(
@@ -17,6 +22,83 @@ sys.path.insert(
 )
 
 import services.scheduler_runtime_status_service as runtime_status_service
+
+
+@pytest.mark.parametrize("content", ['{"closing_run":', '["invalid"]', '{"closing_run":"invalid"}'])
+def test_reset_preserves_unreadable_or_invalid_run_ledger(tmp_path, content):
+    status_file = tmp_path / "scheduler_runtime_status.json"
+    status_file.write_text(content, encoding="utf-8")
+    with pytest.raises((ValueError, OSError)):
+        runtime_status_service.reset_scheduler_runtime_status(data_dir=str(tmp_path))
+    assert status_file.read_text(encoding="utf-8") == content
+    with pytest.raises((ValueError, OSError)):
+        runtime_status_service.get_scheduler_runtime_status(data_dir=str(tmp_path))
+
+
+def test_reset_preserves_ledger_when_loading_fails(monkeypatch, tmp_path):
+    status_file = tmp_path / "scheduler_runtime_status.json"
+    status_file.write_text('{"closing_run":{"status":"running"}}', encoding="utf-8")
+
+    def fail_read(*_args, **_kwargs):
+        raise OSError("unreadable ledger")
+
+    monkeypatch.setattr(runtime_status_service, "load_json_payload_from_path", fail_read)
+    with pytest.raises(OSError):
+        runtime_status_service.reset_scheduler_runtime_status(data_dir=str(tmp_path))
+    assert status_file.read_text(encoding="utf-8") == '{"closing_run":{"status":"running"}}'
+
+
+def test_concurrent_worker_reset_cannot_erase_starting_scheduler(tmp_path):
+    writer_script = '''
+import pathlib, sys, time
+from services import scheduler_runtime_status_service as runtime
+folder = pathlib.Path(sys.argv[1])
+(folder / 'writer-ready').touch()
+runtime.set_scheduler_runtime_status(data_dir=str(folder), data_scheduling_running=True,
+    closing_run={'trade_date':'2026-12-01','status':'running'})
+(folder / 'writer-done').touch()
+while not (folder / 'reset-done').exists():
+    time.sleep(.01)
+'''
+    reset_script = '''
+import pathlib, sys, time
+from services import scheduler_runtime_status_service as runtime
+folder = pathlib.Path(sys.argv[1])
+real_write = runtime.atomic_write_text
+def delayed_write(path, content):
+    (folder / 'reset-ready').touch()
+    while not (folder / 'release-reset').exists():
+        time.sleep(.01)
+    real_write(path, content)
+runtime.atomic_write_text = delayed_write
+runtime.reset_scheduler_runtime_status(data_dir=str(folder))
+(folder / 'reset-done').touch()
+'''
+    project_dir = str(Path(__file__).resolve().parents[2])
+    reset = subprocess.Popen([sys.executable, '-c', reset_script, str(tmp_path)], cwd=project_dir)
+    writer = None
+    try:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / 'reset-ready').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert (tmp_path / 'reset-ready').exists()
+        writer = subprocess.Popen([sys.executable, '-c', writer_script, str(tmp_path)], cwd=project_dir)
+        deadline = time.monotonic() + 5
+        while not (tmp_path / 'writer-ready').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert (tmp_path / 'writer-ready').exists()
+        time.sleep(.2)
+        (tmp_path / 'release-reset').touch()
+        assert reset.wait(timeout=5) == 0
+        assert writer.wait(timeout=5) == 0
+        status = runtime_status_service.get_scheduler_runtime_status(data_dir=str(tmp_path))
+        assert status['is_data_scheduling_running'] is True
+        assert status['closing_run']['status'] == 'running'
+    finally:
+        for process in (writer, reset):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 def test_closing_entry_lock_serializes_competing_threads(tmp_path):

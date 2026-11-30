@@ -78,7 +78,8 @@ def should_increment_free_quota(use_free_tier: bool, stream_has_error: bool, ful
         return False
     if stream_has_error:
         return False
-    return not str(full_response).startswith("⚠️")
+    response_text = full_response.strip()
+    return bool(response_text) and not response_text.startswith("⚠️")
 
 
 def maybe_increment_chatbot_usage(

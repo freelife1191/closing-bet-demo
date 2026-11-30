@@ -73,7 +73,7 @@ def handle_chat(
         files=files,
         api_key=api_key,
         owner_id=owner_id,
-        ai_settings=settings if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai' else None,
+        ai_settings=settings,
     )
 
     if client_error:
@@ -182,7 +182,7 @@ def handle_chat_stream(
         files=files,
         api_key=api_key,
         owner_id=owner_id,
-        ai_settings=settings if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai' else None,
+        ai_settings=settings,
     )
 
     if client_error:

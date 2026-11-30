@@ -7,6 +7,7 @@ Common Update AI Analysis Service
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime
 from typing import Any, Callable
@@ -115,7 +116,10 @@ def _signal_date_of(path: str) -> Any:
         return None
 
 
-def _write_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict[str, Any]) -> int:
+def _write_ai_analysis_files(
+    *, data_dir: str, analysis_date: str, results: dict[str, Any],
+    expected_inputs: tuple[int, list[dict[str, Any]]] | None = None,
+) -> int:
     """유효 추천만 병합한다. 실패·과거 실행은 최신 정상 자료를 덮지 않는다."""
     analysis_date = _analysis_date(analysis_date)
     rows = results.get("signals", [])
@@ -128,6 +132,15 @@ def _write_ai_analysis_files(*, data_dir: str, analysis_date: str, results: dict
 
     latest_path = os.path.join(data_dir, "vcp_signals_latest.json")
     with result_publication_lock(data_dir):
+        if expected_inputs is not None:
+            limit, expected_stocks = expected_inputs
+            logger = logging.getLogger(__name__)
+            current, _ = _resolve_ai_target_dataframe(
+                target_date=analysis_date, selected_items=[], vcp_df=None,
+                signals_path=os.path.join(data_dir, "signals_log.csv"), logger=logger,
+            )
+            if _build_ranked_ai_batch(current, limit, logger) != expected_stocks:
+                raise ValueError("AI 분석 중 VCP 시그널이 변경되어 결과 저장을 중단했습니다.")
         with ai_analysis_lock(latest_path):
             with ai_analysis_lock(os.path.join(data_dir, "kr_ai_analysis.json")):
                 latest = _read_analysis(latest_path) if os.path.exists(latest_path) else None
@@ -202,6 +215,15 @@ def _normalize_ai_target_dataframe(target_df: pd.DataFrame, logger: Any) -> pd.D
     return normalized.drop_duplicates(subset=["ticker"])
 
 
+def _build_ranked_ai_batch(targets: pd.DataFrame, limit: int, logger: Any) -> list[dict[str, Any]]:
+    normalized = _normalize_ai_target_dataframe(targets, logger)
+    stocks = build_ai_batch_payload(_select_top_ai_targets(normalized, limit))
+    for stock in stocks:
+        if not isinstance(stock.get("name"), str) or not stock["name"].strip():
+            stock["name"] = stock["ticker"]
+    return stocks
+
+
 def run_ai_analysis_step(
     *, target_date: str | None, selected_items: list[str], vcp_df: pd.DataFrame | None,
     update_item_status: Callable[[str, str], None], shared_state: Any, logger: Any,
@@ -217,15 +239,12 @@ def run_ai_analysis_step(
             signals_path=os.path.join(data_dir, "signals_log.csv"), logger=logger,
         )
         analysis_date = _analysis_date(analysis_date)
-        targets = _select_top_ai_targets(_normalize_ai_target_dataframe(targets, logger), _resolve_ai_target_limit())
-        if targets.empty:
+        limit = _resolve_ai_target_limit()
+        stocks = _build_ranked_ai_batch(targets, limit, logger)
+        if not stocks:
             logger.info("AI 분석 대상 없음: 기존 저장 자료 유지")
             update_item_status("AI Analysis", "done")
             return {"count": 0}
-        stocks = build_ai_batch_payload(targets)
-        for stock in stocks:
-            if not isinstance(stock.get("name"), str) or not stock["name"].strip():
-                stock["name"] = stock["ticker"]
         if "VCP Signals" in selected_items:
             path = os.path.join(data_dir, f"ai_analysis_results_{analysis_date.replace('-', '')}.json")
             cached = _read_analysis(path)
@@ -258,10 +277,13 @@ def run_ai_analysis_step(
             logger.info("저장된 VCP 분석 결과 재사용: 추가 모델 호출 없음")
             update_item_status("AI Analysis", "done")
             return {"count": count, "reused": True}
+        expected_inputs = (limit, [stock.copy() for stock in stocks])
         results = run_async_analyzer_batch(get_vcp_analyzer(), stocks)
         raise_if_stopped(shared_state)
         rows = [{**stock, **_valid_recommendations(results.get(stock["ticker"]))} for stock in stocks] if isinstance(results, dict) else []
-        count = _write_ai_analysis_files(data_dir=data_dir, analysis_date=analysis_date, results={"signals": rows})
+        count = _write_ai_analysis_files(
+            data_dir=data_dir, analysis_date=analysis_date, results={"signals": rows}, expected_inputs=expected_inputs,
+        )
         if not count:
             raise ValueError("유효한 AI 분석 결과가 없어 기존 자료를 유지합니다.")
         update_item_status("AI Analysis", "done")

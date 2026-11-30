@@ -175,6 +175,26 @@ def test_vcp_status_route_reflects_scheduler_vcp_running(monkeypatch):
     assert payload["schedulerRunning"] is True
 
 
+def test_vcp_status_preserves_manual_state_when_scheduler_status_invalid(monkeypatch):
+    def invalid_status(**kwargs):
+        raise ValueError("invalid status")
+    monkeypatch.setattr(signals_routes, "get_scheduler_runtime_status", invalid_status)
+    app = Flask(__name__)
+    app.testing = True
+    bp = Blueprint("vcp_invalid_scheduler", __name__)
+    signals_routes._register_vcp_status_route(
+        bp, vcp_status={"running": True, "status": "running", "message": "수동 분석 중"},
+        data_dir_getter=lambda: "/tmp",
+    )
+    app.register_blueprint(bp, url_prefix="/api/kr")
+    response = app.test_client().get("/api/kr/signals/status")
+    assert response.status_code == 200
+    assert response.get_json()["running"] is True
+    assert response.get_json()["message"] == "수동 분석 중"
+    assert response.get_json()["scheduler_status_error"] is True
+    assert response.get_json()["schedulerRunning"] is None
+
+
 def test_signal_dates_route_requests_only_signal_judgement_columns():
     """날짜와 시그널 판정에 쓰는 두 열만 요청한다.
 

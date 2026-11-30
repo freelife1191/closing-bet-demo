@@ -17,6 +17,43 @@ import services.scheduler as scheduler_module
 import pytest
 
 
+def test_catchup_check_retries_after_transient_error_same_day(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    class FakeDateTime:
+        @staticmethod
+        def now(_zone):
+            return datetime(2026, 12, 1, 16, tzinfo=ZoneInfo("Asia/Seoul"))
+
+    times = iter([0.0, 30.0, 61.0])
+    attempts = []
+    monkeypatch.setattr(scheduler_module, "datetime", FakeDateTime)
+    monkeypatch.setattr(scheduler_module, "_catchup_checked_date", None)
+    monkeypatch.setattr(scheduler_module, "_is_schedule_available", lambda: True)
+    monkeypatch.setattr(scheduler_module, "_resolve_daily_schedule_time", lambda *_: "17:00")
+    monkeypatch.setattr(scheduler_module.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(scheduler_module, "_retry_manual_block", lambda now, deadline, clock: deadline)
+
+    def check(_):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("temporary failure")
+
+    monkeypatch.setattr(scheduler_module, "_catch_up_closing", check)
+    ticks = iter([None, None, SystemExit()])
+
+    def tick():
+        result = next(ticks)
+        if isinstance(result, BaseException):
+            raise result
+
+    monkeypatch.setattr(scheduler_module, "_run_scheduler_tick", tick)
+    with pytest.raises(SystemExit):
+        scheduler_module._scheduler_loop()
+    assert len(attempts) == 2
+
+
 @pytest.mark.parametrize("prior_status", ["running", "success", "failed", "interrupted"])
 def test_missed_closing_requires_a_prior_arm_and_no_attempt(monkeypatch, tmp_path, prior_status):
     from datetime import datetime

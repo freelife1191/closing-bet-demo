@@ -108,23 +108,30 @@ def _register_jongga_run_status_routes(
         updated_at = latest_data.get("updated_at") if latest_data else None
         status = load_v2_status()
         manual_running = bool(status.get("isRunning", False))
-        scheduler_status = get_scheduler_runtime_status(data_dir=data_dir)
-        scheduler_running = bool(scheduler_status.get("is_jongga_scheduling_running"))
-        is_running = manual_running or scheduler_running
+        try:
+            scheduler_status = get_scheduler_runtime_status(data_dir=data_dir)
+            scheduler_running = bool(scheduler_status.get("is_jongga_scheduling_running"))
+            scheduler_status_error = False
+        except (OSError, ValueError):
+            logger.error("스케줄러 상태를 읽지 못했습니다.")
+            scheduler_running = None
+            scheduler_status_error = True
+        is_running = manual_running or bool(scheduler_running)
         message = ""
         if scheduler_running:
             message = "종가베팅 스케쥴링 진행 중인 상태"
         elif manual_running:
             message = "종가베팅 분석 진행 중..."
-        return jsonify(
-            {
-                "isRunning": is_running,
-                "updated_at": updated_at,
-                "status": "RUNNING" if is_running else "IDLE",
-                "message": message,
-                "schedulerRunning": scheduler_running,
-            }
-        )
+        payload = {
+            "isRunning": is_running,
+            "updated_at": updated_at,
+            "status": "RUNNING" if is_running else "IDLE",
+            "message": message,
+            "schedulerRunning": scheduler_running,
+        }
+        if scheduler_status_error:
+            payload["scheduler_status_error"] = True
+        return jsonify(payload)
 
 
 def _register_jongga_analysis_routes(

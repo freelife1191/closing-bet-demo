@@ -43,6 +43,20 @@ def closing_entry_lock(data_dir: str = "data"):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def _runtime_status_lock(data_dir: str):
+    """여러 워커의 상태 읽기·갱신과 기동 초기화를 직렬화한다."""
+    directory = str(data_dir or "data")
+    os.makedirs(directory, exist_ok=True)
+    with _SCHEDULER_RUNTIME_STATUS_LOCK:
+        with open(os.path.join(directory, "scheduler_runtime_status.lock"), "a", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def manual_work_running(data_dir: str = "data") -> bool:
     for name, flag in (("update_status.json", "isRunning"), ("vcp_status.json", "running"),
                        ("v2_screener_status.json", "isRunning")):
@@ -115,6 +129,13 @@ def _resolve_status_file_path(data_dir: str) -> str:
 
 
 def _normalize_scheduler_runtime_status(raw_status: Any) -> dict[str, Any]:
+    if not isinstance(raw_status, dict):
+        logger.error("스케줄러 실행 상태 파일 형식이 올바르지 않습니다.")
+        raise ValueError("스케줄러 실행 상태 파일 형식 오류")
+    for key, expected_type in (("closing_run", dict), ("closing_blocked", dict), ("catchup_armed_date", str)):
+        if key in raw_status and not isinstance(raw_status[key], expected_type):
+            logger.error("스케줄러 실행 상태의 %s 형식이 올바르지 않습니다.", key)
+            raise ValueError("스케줄러 실행 상태 파일 형식 오류")
     base = _build_default_status()
     if isinstance(raw_status, dict):
         base["is_data_scheduling_running"] = bool(raw_status.get("is_data_scheduling_running", False))
@@ -148,7 +169,7 @@ def set_scheduler_runtime_status(
     closing_blocked: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """스케줄러 런타임 상태를 부분 업데이트한다."""
-    with _SCHEDULER_RUNTIME_STATUS_LOCK:
+    with _runtime_status_lock(data_dir):
         current = get_scheduler_runtime_status(data_dir=data_dir)
 
         if data_scheduling_running is not None:
@@ -177,12 +198,17 @@ def set_scheduler_runtime_status(
 
 def reset_scheduler_runtime_status(*, data_dir: str = "data") -> dict[str, Any]:
     """기동 때 스케줄러 런타임 상태를 초기화한다. 살아 있는 다른 워커(리더)가 실행 중이면 그대로 둔다."""
-    with _SCHEDULER_RUNTIME_STATUS_LOCK:
+    with _runtime_status_lock(data_dir):
         status_file = _resolve_status_file_path(data_dir)
         try:
             raw = load_json_payload_from_path(status_file, deep_copy=False)
         except Exception:
-            raw = None
+            logger.exception("스케줄러 실행 상태를 읽지 못해 초기화를 중단합니다.")
+            raise
+        if not isinstance(raw, dict):
+            logger.error("스케줄러 실행 상태 파일 형식이 잘못되어 초기화를 중단합니다.")
+            raise ValueError("스케줄러 실행 상태 파일 형식 오류")
+        _normalize_scheduler_runtime_status(raw)
         # [INFRA-114] 리더가 아닌 워커가 다시 떠도 리더의 체인 실행 표시를 끄지 않는다
         if owned_by_live_sibling(raw) and any(raw.get(k) for k in _RUNNING_KEYS):
             return _normalize_scheduler_runtime_status(raw)

@@ -33,6 +33,7 @@ interface FileStatus {
 
 interface DataStatusResponse {
   files: FileStatus[];
+  scheduler_status_error?: boolean;
   update_status: {
     isRunning: boolean;
     lastRun: string | null;
@@ -69,6 +70,8 @@ interface UpdateStatusResponse {
   startTime: string | null;
   currentItem: string | null;
   items: UpdateItem[];
+  closing_run?: DataStatusResponse['closing_run'];
+  scheduler_status_error?: boolean;
 }
 
 // getLastBusinessDay helper function
@@ -102,6 +105,8 @@ export default function DataStatusPage() {
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
   const pollInFlightRef = useRef(false);
   const pollFailuresRef = useRef(0);
+  const pollPausedRef = useRef(false);
+  const latestClosingRef = useRef<{ value: DataStatusResponse['closing_run']; error?: boolean; version: number } | null>(null);
   // startPolling 과 전체 업데이트 클릭이 올린다. 이전 세션에 보낸 조회의 응답은 반영하지 않는다([INFRA-110])
   const pollSessionRef = useRef(0);
 
@@ -114,6 +119,7 @@ export default function DataStatusPage() {
 
   // 데이터 로드 (전체)
   const loadData = useCallback(async () => {
+    const closingVersion = latestClosingRef.current?.version ?? 0;
     // Safety Force Stop
     const timer = setTimeout(() => {
       setLoading(prev => prev ? false : prev);
@@ -121,7 +127,10 @@ export default function DataStatusPage() {
 
     try {
       const data: DataStatusResponse = await fetchAPI('/api/system/data-status', { timeout: 30000 });
-      setData(data);
+      const latestClosing = latestClosingRef.current;
+      setData(latestClosing && latestClosing.version !== closingVersion
+        ? { ...data, closing_run: latestClosing.value, scheduler_status_error: latestClosing.error }
+        : data);
     } catch (error) {
       console.error('Failed to load data status:', error);
     } finally {
@@ -139,6 +148,10 @@ export default function DataStatusPage() {
       const status: UpdateStatusResponse = await fetchAPI('/api/system/update-status', { timeout: 30000 });
       if (session !== pollSessionRef.current) return;
       pollFailuresRef.current = 0;
+      if ('closing_run' in status) {
+        latestClosingRef.current = { value: status.closing_run, error: status.scheduler_status_error, version: (latestClosingRef.current?.version ?? 0) + 1 };
+        setData(previous => previous ? { ...previous, closing_run: status.closing_run, scheduler_status_error: status.scheduler_status_error } : previous);
+      }
 
       // 로컬 updating 상태를 우선시하되, 백엔드가 실행 중이고 로컬이 아니면 동기화 (선택적)
       // 여기서는 handleUpdateAll이 클라이언트 주도이므로 백엔드 isRunning을 강제로 반영하지 않음
@@ -194,6 +207,7 @@ export default function DataStatusPage() {
       if (pollFailuresRef.current >= POLL_FAILURE_LIMIT && pollingRef.current) {
         clearInterval(pollingRef.current);
         pollingRef.current = null;
+        pollPausedRef.current = true;
         setUpdating(false);
         setUpdateItems([]);
         setUpdateProgress('');
@@ -215,7 +229,10 @@ export default function DataStatusPage() {
     if (pollingRef.current) return;
     pollSessionRef.current += 1;
     pollFailuresRef.current = 0;
-    pollingRef.current = setInterval(pollUpdateStatus, 500);
+    pollPausedRef.current = false;
+    pollingRef.current = setInterval(() => {
+      if (document.visibilityState === 'visible') void pollUpdateStatus();
+    }, 500);
   }, [pollUpdateStatus]);
 
   useEffect(() => {
@@ -232,6 +249,20 @@ export default function DataStatusPage() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // 마운트 시 한 번만 실행 (의존성 배열 비움)
+
+  useEffect(() => {
+    const check = () => {
+      if (document.visibilityState === 'visible' && !pollingRef.current && !pollPausedRef.current) void pollUpdateStatus();
+    };
+    const interval = setInterval(check, 30000);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', check);
+    };
+    // 폴링 콜백은 기존 마운트 시점 계약을 따른다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [modal, setModal] = useState<{
     isOpen: boolean;
@@ -641,7 +672,9 @@ export default function DataStatusPage() {
 
       {data && (
         <div className="rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-gray-300">
-          <p>장 마감 자동 분석 · {closingStatusLabels[data.closing_run?.status || ''] || '실행 기록 없음'}</p>
+          {data.scheduler_status_error
+            ? <p role="status">장 마감 자동 분석 상태를 확인할 수 없습니다.</p>
+            : <p>장 마감 자동 분석 · {closingStatusLabels[data.closing_run?.status || ''] || '실행 기록 없음'}</p>}
           {data.closing_run?.trade_date && <p>기준일 {data.closing_run.trade_date}</p>}
           {data.closing_run?.stage && <p>단계 {CLOSING_STAGE_LABELS[data.closing_run.stage] || data.closing_run.stage}</p>}
           {!!data.closing_run?.failed_steps?.length && (

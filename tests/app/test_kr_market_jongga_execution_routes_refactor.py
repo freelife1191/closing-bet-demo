@@ -209,6 +209,18 @@ def test_get_jongga_v2_status_route_reflects_scheduler_jongga_running(monkeypatc
     assert payload["schedulerRunning"] is True
 
 
+def test_jongga_status_preserves_manual_state_when_scheduler_status_invalid(monkeypatch, tmp_path):
+    (tmp_path / "v2_screener_status.json").write_text('{"isRunning": true}', encoding="utf-8")
+    def invalid_status(**kwargs):
+        raise ValueError("invalid status")
+    monkeypatch.setattr(jongga_routes, "get_scheduler_runtime_status", invalid_status)
+    response = _create_client(str(tmp_path), _build_deps()).get("/api/kr/jongga-v2/status")
+    assert response.status_code == 200
+    assert response.get_json()["isRunning"] is True
+    assert response.get_json()["scheduler_status_error"] is True
+    assert response.get_json()["schedulerRunning"] is None
+
+
 def test_get_jongga_v2_status_route_requests_latest_json_without_deep_copy(tmp_path: Path):
     captured = {"filename": None, "kwargs": None}
 

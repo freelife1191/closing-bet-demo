@@ -359,17 +359,21 @@ def _scheduler_loop() -> None:
     if not _is_schedule_available():
         return
     next_manual_check = 0.0
+    next_catchup_check = 0.0
     while True:
         now = datetime.now(KST)
         today = now.date()
-        if _catchup_checked_date != today:
-            _catchup_checked_date = today
+        monotonic_now = time.monotonic()
+        if _catchup_checked_date != today and monotonic_now >= next_catchup_check:
             try:
                 _catch_up_closing(_resolve_daily_schedule_time("CLOSING_SCHEDULE_TIME", "17:00"))
             except Exception:
+                next_catchup_check = monotonic_now + 60
                 logger.exception("[Scheduler] 장 마감 보충 판정 실패")
+            else:
+                _catchup_checked_date = today
         try:
-            next_manual_check = _retry_manual_block(now, next_manual_check, time.monotonic())
+            next_manual_check = _retry_manual_block(now, next_manual_check, monotonic_now)
         except Exception:
             next_manual_check = time.monotonic() + 60
             logger.exception("[Scheduler] 수동 작업 보류 상태 재확인 실패")

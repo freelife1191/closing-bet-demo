@@ -124,6 +124,33 @@ def test_system_update_status_merges_scheduler_running_message(monkeypatch):
     assert payload["currentItem"] == "전체 스케쥴링 작업 진행 중인 상태"
 
 
+def test_system_update_status_includes_closing_stage(monkeypatch):
+    closing_run = {"trade_date": "2026-12-01", "status": "running", "stage": "vcp"}
+    monkeypatch.setattr(
+        common_update_routes,
+        "get_scheduler_runtime_status",
+        lambda data_dir="data": {"is_data_scheduling_running": True, "closing_run": closing_run},
+    )
+    response = _create_client().get("/api/system/update-status")
+    assert response.status_code == 200
+    assert response.get_json()["closing_run"] == closing_run
+
+
+@pytest.mark.parametrize("endpoint", ["/api/system/update-status", "/api/system/data-status"])
+def test_status_reads_report_scheduler_corruption_without_blocking_other_data(monkeypatch, endpoint):
+    def invalid_scheduler(**kwargs):
+        raise ValueError("synthetic invalid status")
+
+    monkeypatch.setattr(common_update_routes, "get_scheduler_runtime_status", invalid_scheduler)
+    response = _create_client().get(endpoint)
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload["scheduler_status_error"] is True
+    assert payload["closing_run"] is None
+    if endpoint.endswith("data-status"):
+        assert isinstance(payload["files"], list)
+
+
 def test_system_update_status_passes_context_data_dir_to_scheduler_status(monkeypatch):
     captured = {"data_dir": None}
 

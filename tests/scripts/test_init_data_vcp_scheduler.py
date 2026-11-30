@@ -1653,6 +1653,48 @@ def test_institutional_trend_repairs_required_day_beyond_seven_calendar_days(mon
     assert set(pd.read_csv(file_path)["date"]) == required
 
 
+@pytest.mark.parametrize("missing_latest_only", [False, True])
+def test_institutional_trend_repairs_missing_required_rows(monkeypatch, tmp_path, missing_latest_only):
+    from services.selection_input_quality import complete_supply_rows
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    signal_tickers = [f"{number:06d}" for number in range(1, 101)]
+    tickers = [*signal_tickers, "069500"]
+    sessions = ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"]
+    pd.DataFrame({"ticker": tickers}).to_csv(data_dir / "korean_stocks_list.csv", index=False)
+    path = data_dir / "all_institutional_trend_data.csv"
+    pd.DataFrame([
+        {"date": day, "ticker": ticker, "foreign_buy": 0, "inst_buy": 0}
+        for index, day in enumerate(sessions)
+        for ticker in tickers
+        if (day != sessions[-1] if missing_latest_only else ticker not in signal_tickers[index * 4:index * 4 + 4])
+    ]).to_csv(path, index=False)
+    calls = []
+
+    def collect(day, _end, _market, investor):
+        calls.append((day, investor))
+        return pd.DataFrame({"순매수거래대금": [0] * len(tickers)}, index=tickers)
+
+    fake_pykrx = types.ModuleType("pykrx")
+    fake_pykrx.stock = types.SimpleNamespace(get_market_net_purchases_of_equities_by_ticker=collect)
+    monkeypatch.setitem(sys.modules, "pykrx", fake_pykrx)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        init_data, "get_last_trading_date",
+        lambda **_: ("20261130", datetime.datetime(2026, 11, 30)),
+    )
+
+    assert init_data.create_institutional_trend(target_date="2026-11-30") is True
+    saved = pd.read_csv(path, dtype={"ticker": str})
+    complete = complete_supply_rows(saved, set(signal_tickers), frozenset(sessions))
+    assert set(complete["ticker"]) == set(signal_tickers)
+    fetched_days = sessions[-1:] if missing_latest_only else sessions
+    assert set(complete.loc[complete["date"].isin(fetched_days), "source"]) == {"pykrx"}
+    assert calls == [(day.replace("-", ""), investor) for day in fetched_days for investor in ("외국인", "기관합계")]
+
+
 def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window(monkeypatch, tmp_path):
     # 창 안의 Toss 근사 날짜와 종목이 모자란 날짜는 pykrx 로 다시 받고, 나머지는 Skip 한다([INFRA-094])
     data_dir = tmp_path / "data"
@@ -1706,10 +1748,10 @@ def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window
     assert result is True
     assert called == ["20260916", "20260917", "20260921"]
     assert values[("2026-09-14", "000001")] == (1, 1, "")
-    assert values[("2026-09-17", "000001")] == (100, 200, "")
-    assert values[("2026-09-17", "069500")] == (100, 200, "")
+    assert values[("2026-09-17", "000001")] == (100, 200, "pykrx")
+    assert values[("2026-09-17", "069500")] == (100, 200, "pykrx")
     assert values[("2026-09-18", "000001")] == (1, 2, "")
-    assert values[("2026-09-21", "000001")] == (100, 200, "")
+    assert values[("2026-09-21", "000001")] == (100, 200, "pykrx")
     assert values[("2026-09-22", "069500")] == (5, 6, "")
 
 
@@ -1765,7 +1807,7 @@ def test_create_institutional_trend_backfills_latest_date_after_refetching_past_
         )
     }
     assert result is True
-    assert values[("2026-09-22", "000001")] == (100, 100, "")
+    assert values[("2026-09-22", "000001")] == (100, 100, "pykrx")
     assert values[("2026-09-23", "000001")] == (7000, 9000, "toss")
 
 
@@ -1807,7 +1849,7 @@ def test_create_institutional_trend_refetch_keeps_rows_missing_from_one_frame(mo
         for t, f, i, s in zip(saved["ticker"], saved["foreign_buy"], saved["inst_buy"], saved["source"].fillna(""))
     }
     assert result is True
-    assert values["000001"] == (100, 200, "")
+    assert values["000001"] == (100, 200, "pykrx")
     assert values["069500"] == (7000, 9000, "toss")
 
 

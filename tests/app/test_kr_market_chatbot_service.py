@@ -497,6 +497,8 @@ def test_device_ip_and_quota_increment_helpers():
     assert should_increment_free_quota(True, False, "정상 응답") is True
     assert should_increment_free_quota(True, True, "정상 응답") is False
     assert should_increment_free_quota(True, False, "⚠️ 경고") is False
+    assert should_increment_free_quota(True, False, "") is False
+    assert should_increment_free_quota(True, False, " \n") is False
 
     increments = {"count": 0}
 
@@ -529,6 +531,7 @@ def test_stream_chatbot_response_chunks_success_calls_finalize():
             {"chunk": "안녕"},
             {"usage_metadata": {"prompt_tokens": 11}},
             {"chunk": " 반가워"},
+            {"done": True},
         ]
     )
     finalized = {}
@@ -556,7 +559,7 @@ def test_stream_chatbot_response_chunks_success_calls_finalize():
         )
     )
 
-    assert len(chunks) == 3
+    assert len(chunks) == 4
     assert all(item.startswith("data: ") for item in chunks)
     assert finalized["full_response"] == "안녕 반가워"
     assert finalized["usage_metadata"] == {"prompt_tokens": 11}
@@ -600,7 +603,7 @@ def test_stream_chatbot_response_chunks_yields_error_event_when_exception():
 
 
 def test_stream_chatbot_response_runs_finalize_hooks():
-    bot = _StreamBot([{"chunk": "hello"}])
+    bot = _StreamBot([{"chunk": "hello"}, {"done": True}])
     logged = {"calls": 0}
     increments = {"calls": 0}
 
@@ -634,9 +637,21 @@ def test_stream_chatbot_response_runs_finalize_hooks():
         )
     )
 
-    assert len(chunks) == 1
+    assert len(chunks) == 2
     assert logged["calls"] == 1
     assert increments["calls"] == 1
+
+
+def test_incomplete_chat_stream_does_not_charge():
+    bot = _StreamBot([{"chunk": "부분 응답"}])
+    increments = []
+    payload = {"message": "hi", "session_id": "s", "model_name": "m", "files": [], "watchlist": None, "persona": None}
+    list(stream_chatbot_response(
+        bot=bot, payload=payload, user_api_key=None, usage_key="session", use_free_tier=True,
+        logger=logging.getLogger("test"), increment_user_usage_fn=lambda key: increments.append(key),
+        log_activity_fn=lambda *_args: None,
+    ))
+    assert increments == []
 
 
 def test_chatbot_sessions_ignores_forged_email_header(monkeypatch):

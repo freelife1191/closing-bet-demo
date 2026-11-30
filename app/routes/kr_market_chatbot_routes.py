@@ -22,6 +22,7 @@ def register_chatbot_and_quota_routes(
     get_user_usage_fn: Callable[[str | None], int],
     increment_user_usage_fn: Callable[[str | None], int],
     recharge_usage_fn: Callable[[str | None, int], tuple[int, bool]],
+    reserve_user_usage_fn: Callable[[str], Any] | None = None,
 ) -> None:
     register_chatbot_routes(
         kr_bp,
@@ -29,6 +30,7 @@ def register_chatbot_and_quota_routes(
         max_free_usage=max_free_usage,
         get_user_usage_fn=get_user_usage_fn,
         increment_user_usage_fn=increment_user_usage_fn,
+        reserve_user_usage_fn=reserve_user_usage_fn,
     )
     register_quota_routes(
         kr_bp,

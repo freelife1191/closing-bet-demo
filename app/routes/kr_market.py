@@ -23,10 +23,12 @@ from services.kr_market_interval_http_service import (
     handle_interval_config_request as handle_interval_config_request_service,
 )
 from services.kr_market_quota_runtime_service import (
+    QuotaFileLock,
     delete_user_usage as delete_user_usage_service,
     get_user_usage as get_user_usage_service,
     increment_user_usage as increment_user_usage_service,
     recharge_user_usage as recharge_user_usage_service,
+    reserve_user_usage as reserve_user_usage_service,
 )
 from services.kr_market_data_cache_service import (
     BACKTEST_PRICE_SNAPSHOT_CACHE as _BACKTEST_PRICE_SNAPSHOT_CACHE,
@@ -247,7 +249,7 @@ def calculate_scenario_return(ticker, entry_price, signal_date, current_price, p
 
 QUOTA_FILE = os.path.join(DATA_DIR, 'user_quota.json')
 MAX_FREE_USAGE = 10
-_quota_lock = threading.Lock()
+_quota_lock = QuotaFileLock(QUOTA_FILE + '.lock')
 
 
 def get_user_usage(email):
@@ -270,6 +272,14 @@ def increment_user_usage(email):
         load_json_file=load_json_file,
         atomic_write_text=_atomic_write_text,
         quota_file_path=QUOTA_FILE,
+    )
+
+
+def reserve_user_usage(email):
+    return reserve_user_usage_service(
+        usage_key=email, max_free_usage=MAX_FREE_USAGE, quota_lock=_quota_lock,
+        load_quota_data_unlocked=load_quota_data_unlocked_service,
+        load_json_file=load_json_file, data_dir=DATA_DIR,
     )
 
 
@@ -311,6 +321,7 @@ register_chatbot_and_quota_routes(
     max_free_usage=MAX_FREE_USAGE,
     get_user_usage_fn=get_user_usage,
     increment_user_usage_fn=increment_user_usage,
+    reserve_user_usage_fn=reserve_user_usage,
     recharge_usage_fn=_recharge_user_usage,
 )
 

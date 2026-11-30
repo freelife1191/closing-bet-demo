@@ -120,7 +120,14 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
             status.pop("ownerPid", None)
             status.pop("ownerPpid", None)
             scheduler_data_dir = os.path.dirname(ctx.update_status_file) or "data"
-            scheduler_status = get_scheduler_runtime_status(data_dir=scheduler_data_dir)
+            try:
+                scheduler_status = get_scheduler_runtime_status(data_dir=scheduler_data_dir)
+                status["scheduler_status_error"] = False
+            except (OSError, ValueError):
+                ctx.logger.warning("스케줄러 상태를 읽지 못했습니다.")
+                scheduler_status = {}
+                status["scheduler_status_error"] = True
+            status["closing_run"] = scheduler_status.get("closing_run")
             if scheduler_status.get("is_data_scheduling_running"):
                 status["isRunning"] = True
                 status["currentItem"] = "전체 스케쥴링 작업 진행 중인 상태"
@@ -222,14 +229,22 @@ def _register_data_status_route(common_bp, ctx: CommonRouteContext) -> None:
     @common_bp.route("/system/data-status")
     def get_data_status():
         """데이터 파일 상태 조회."""
+        try:
+            scheduler_status = get_scheduler_runtime_status(
+                data_dir=os.path.dirname(ctx.update_status_file) or "data"
+            )
+            scheduler_status_error = False
+        except (OSError, ValueError):
+            ctx.logger.warning("스케줄러 상태를 읽지 못했습니다.")
+            scheduler_status = {}
+            scheduler_status_error = True
         payload = build_common_data_status_payload(
             data_files_to_check=DATA_FILES_TO_CHECK,
             load_update_status=ctx.load_update_status,
             logger=ctx.logger,
-            scheduler_closing_run=get_scheduler_runtime_status(
-                data_dir=os.path.dirname(ctx.update_status_file) or "data"
-            ).get("closing_run"),
+            scheduler_closing_run=scheduler_status.get("closing_run"),
         )
+        payload["scheduler_status_error"] = scheduler_status_error
         return jsonify(payload)
 
 
