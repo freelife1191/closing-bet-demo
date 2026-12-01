@@ -22,20 +22,31 @@ PROFILE_SETTINGS = {
     "chat": ("CHATBOT_OPENAI_MODEL", "CHATBOT_OPENAI_REASONING_EFFORT", "gpt-6-luna", "low"),
     "vcp_consult": ("VCP_CONSULT_OPENAI_MODEL", "VCP_CONSULT_OPENAI_REASONING_EFFORT", "gpt-6.2-sol", "medium"),
 }
+CLAUDE_PROFILE_SETTINGS = {
+    role: (f"{prefix}_CLAUDE_MODEL", f"{prefix}_CLAUDE_EFFORT", "claude-sonnet-5-5", effort)
+    for role, prefix, effort in (
+        ("chat", "CHATBOT", "low"), ("vcp_consult", "VCP_CONSULT", "medium"),
+        ("report", "REPORT", "medium"), ("vcp", "VCP", "low"),
+    )
+}
+CLAUDE_MODELS = frozenset({"claude-sonnet-5-5", "claude-opus-5-5"})
+
 OPENAI_MODELS = frozenset({
     "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
     "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.4-nano",
 })
 OPENAI_EFFORTS = frozenset({"low", "medium", "high"})
 AI_SETTING_CHOICES = {
-    "AI_PROVIDER": frozenset({"gemini", "openai"}),
-    "CHATBOT_AI_PROVIDER": frozenset({"gemini", "openai"}),
-    "VCP_AI_PROVIDERS": frozenset({"gpt", "gemini", "gemini,gpt", "gemini,gpt,zai", "gpt,zai"}),
+    "AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
+    "CHATBOT_AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
+    "VCP_AI_PROVIDERS": frozenset({"gpt", "gemini", "gemini,gpt", "gemini,gpt,zai", "gpt,zai", "claude", "gemini,claude"}),
+    **{profile[0]: CLAUDE_MODELS for profile in CLAUDE_PROFILE_SETTINGS.values()},
+    **{profile[1]: OPENAI_EFFORTS for profile in CLAUDE_PROFILE_SETTINGS.values()},
     **{profile[0]: OPENAI_MODELS for profile in PROFILE_SETTINGS.values()},
     **{profile[1]: OPENAI_EFFORTS for profile in PROFILE_SETTINGS.values()},
 }
 _AI_RUNTIME_KEYS = {
-    *AI_SETTING_CHOICES, "OPENAI_API_KEY", "ZAI_API_KEY", "ZAI_MODEL", "LLM_PROVIDER",
+    *AI_SETTING_CHOICES, "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY", "ZAI_MODEL", "LLM_PROVIDER",
     "ANALYSIS_GEMINI_MODEL", "GEMINI_MODEL", "VCP_SECOND_PROVIDER",
 }
 
@@ -56,7 +67,7 @@ def read_ai_settings() -> AISettings:
         fd = os.open(resolve_env_path(), os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return values
-    for key in (*AI_SETTING_CHOICES, "OPENAI_API_KEY"):
+    for key in (*AI_SETTING_CHOICES, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         values.pop(key, None)
     with os.fdopen(fd, "r", encoding="utf-8") as file:
         loaded = dotenv_values(stream=file, interpolate=False)
@@ -76,4 +87,13 @@ def resolve_openai_profile(role: str, values: Mapping[str, str] | None = None) -
     if requested_effort and requested_effort not in OPENAI_EFFORTS:
         raise ValueError(f"{effort_key}에는 low, medium 또는 high를 설정하세요.")
     effort = requested_effort or (default_effort if model.startswith(("gpt-5", "gpt-6")) else None)
+    return OpenAIProfile(model, effort)
+
+
+def resolve_claude_profile(role: str, values: Mapping[str, str]) -> OpenAIProfile:
+    model_key, effort_key, default_model, default_effort = CLAUDE_PROFILE_SETTINGS[role]
+    model = values.get(model_key, "").strip() or default_model
+    effort = values.get(effort_key, "").strip().lower() or default_effort
+    if model not in CLAUDE_MODELS or effort not in OPENAI_EFFORTS:
+        raise ValueError("Claude 모델 또는 추론 강도가 지원되지 않습니다.")
     return OpenAIProfile(model, effort)

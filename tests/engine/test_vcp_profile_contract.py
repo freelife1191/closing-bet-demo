@@ -19,6 +19,38 @@ def test_gpt6_uses_responses_with_requested_reasoning_effort():
     assert calls[0]['reasoning'] == {'effort': 'low'}
 
 
+async def test_gpt_vcp_credits_exhaustion_stops_repeat_and_paid_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    error = RuntimeError('project credit balance exhausted')
+    error.code = 'credit_balance_exhausted'
+    analyzer = VCPMultiAIAnalyzer.__new__(VCPMultiAIAnalyzer)
+    analyzer.gpt_client = object()
+    analyzer.gpt_profile = SimpleNamespace(model='gpt-6-luna', effort='low')
+    analyzer.gpt_fallback_profile = SimpleNamespace(model='gpt-6.2-sol', effort='low')
+    call = AsyncMock(side_effect=error)
+    fallback = AsyncMock()
+    monkeypatch.setattr(analyzer, '_call_openai_chat_json', call)
+    monkeypatch.setattr(analyzer, '_fallback_from_gpt', fallback)
+
+    assert await analyzer._analyze_with_gpt('가상 종목 A', {}, '가상 입력') is None
+    assert await analyzer._analyze_with_gpt('가상 종목 B', {}, '가상 입력') is None
+    assert call.await_count == 1
+    fallback.assert_not_awaited()
+
+
+async def test_gpt_vcp_rejects_partial_json_even_if_text_looks_valid():
+    import pytest
+
+    analyzer = VCPMultiAIAnalyzer.__new__(VCPMultiAIAnalyzer)
+    responses = SimpleNamespace(create=lambda **_: SimpleNamespace(status='incomplete', output_text='{"action":"BUY"}'))
+    with pytest.raises(RuntimeError, match='완료'):
+        await analyzer._call_openai_chat_json(
+            client=SimpleNamespace(responses=responses), model='gpt-6-luna', messages=[{'role': 'user', 'content': '가상 입력'}],
+            timeout_value=1, max_tokens=100,
+        )
+
+
 def test_gpt_only_does_not_require_gemini():
     rows = collect_missing_vcp_ai_rows(scoped_df=pd.DataFrame([{'ticker': '000001'}]), ai_data_map={'000001': {'gpt_recommendation': {'action': 'BUY'}}}, second_recommendation_key='gpt_recommendation', require_gemini=False)
     assert rows == []
@@ -33,6 +65,45 @@ def test_cache_rejects_stale_model_and_effort_before_searching_other_files(tmp_p
     import logging
     _, data = load_vcp_ai_cache_map(target_date='2026-12-01', signals_path=str(tmp_path / 'signals_log.csv'), logger=logging.getLogger(__name__), ticker_filter={'000001'}, required_recommendation_keys={'gpt_recommendation'}, gpt_profile=('gpt-6', 'medium'))
     assert data['000001']['gpt_recommendation']['action'] == 'HOLD'
+
+
+def test_dated_cache_rejects_payload_with_different_trading_date(tmp_path):
+    import json
+    import logging
+
+    cache = {'signal_date': '2026-11-30', 'signals': [{'ticker': '000001', 'gpt_recommendation': {'action': 'BUY'}}]}
+    (tmp_path / 'ai_analysis_results_20261201.json').write_text(json.dumps(cache))
+    exists, data = load_vcp_ai_cache_map(
+        target_date='2026-12-01', signals_path=str(tmp_path / 'signals_log.csv'), logger=logging.getLogger(__name__),
+    )
+    assert not exists
+    assert not data
+
+
+def test_claude_cache_requires_same_prompt_and_valid_result(tmp_path):
+    import json
+    import logging
+
+    from engine.vcp_claude_analysis import claude_vcp_input_key, claude_vcp_prompt
+
+    base = {'ticker': '000001', 'name': '테스트', 'signal_date': '2020-01-02', 'score': 70, 'entry_price': 100}
+    key = claude_vcp_input_key(claude_vcp_prompt({**base, 'current_price': 999}))
+    assert key == claude_vcp_input_key(claude_vcp_prompt({**base, 'score': 70.0, 'current_price': 100}))
+    changed_key = claude_vcp_input_key(claude_vcp_prompt({**base, 'score': 71}))
+    assert changed_key != key
+
+    cache = tmp_path / 'ai_analysis_results_20200102.json'
+    recommendation = {'provider': 'claude', 'model': 'claude-sonnet-5-5', 'reasoning_effort': 'low',
+                      'action': 'HOLD', 'confidence': 0, 'reason': '수급 확인이 필요합니다.', 'input_key': key}
+    for wanted, confidence, usable in [(key, 0, True), (changed_key, 0, False), (key, 101, False)]:
+        cache.write_text(json.dumps({'signal_date': '2020-01-02', 'signals': [
+            {'ticker': '000001', 'gpt_recommendation': {**recommendation, 'confidence': confidence}},
+        ]}))
+        _, result = load_vcp_ai_cache_map(
+            target_date='2020-01-02', signals_path=str(tmp_path / 'signals_log.csv'), logger=logging.getLogger(__name__),
+            gpt_profile=('claude-sonnet-5-5', 'low'), claude_input_keys={'000001': wanted},
+        )
+        assert ('gpt_recommendation' in result['000001']) is usable
 
 
 def test_only_gemini_does_not_require_gpt():
@@ -71,6 +142,37 @@ def test_collection_cache_requires_active_gpt_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: analyzer)
     result = service.run_ai_analysis_step(target_date='2026-12-01', selected_items=['VCP Signals'], vcp_df=pd.DataFrame([row]), update_item_status=lambda *args: None, shared_state=SimpleNamespace(STOP_REQUESTED=False), logger=logging.getLogger(__name__), data_dir=str(tmp_path))
     assert result.get('error')
+
+
+def test_collection_reuses_only_exact_claude_payload_and_never_recalls(monkeypatch, tmp_path):
+    import json
+    import logging
+    from engine.vcp_claude_analysis import claude_vcp_input_key, claude_vcp_prompt
+    from services import common_update_ai_analysis_service as service
+
+    row = {'ticker': '000001', 'name': '테스트', 'signal_date': '2020-01-02', 'entry_price': 100, 'score': 90}
+    model = 'claude-sonnet-5-5'
+    recommendation = {
+        'provider': 'claude', 'model': model, 'reasoning_effort': 'low', 'action': 'HOLD', 'confidence': 70,
+        'reason': '수급이 안정적이고 거래량이 확인되어 추세가 이어질 가능성이 있습니다.',
+        'input_key': claude_vcp_input_key(claude_vcp_prompt(row)),
+    }
+    (tmp_path / 'ai_analysis_results_20200102.json').write_text(json.dumps({
+        'signal_date': '2020-01-02', 'signals': [{**row, 'gpt_recommendation': recommendation}],
+    }))
+    analyzer = SimpleNamespace(providers=['claude'], gemini_client=None, second_provider='claude',
+                               claude_profile=SimpleNamespace(model=model, effort='low'))
+    monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: analyzer)
+
+    def unexpected_call(*_args):
+        raise AssertionError('수집 직후 AI 검수는 추가 모델 호출이 없어야 합니다.')
+
+    monkeypatch.setattr(service, 'run_async_analyzer_batch', unexpected_call)
+    common = dict(target_date='2020-01-02', selected_items=['VCP Signals'], update_item_status=lambda *_: None,
+                  shared_state=SimpleNamespace(STOP_REQUESTED=False), logger=logging.getLogger(__name__), data_dir=str(tmp_path))
+    assert service.run_ai_analysis_step(vcp_df=pd.DataFrame([row]), **common) == {'count': 1, 'reused': True}
+    stale = service.run_ai_analysis_step(vcp_df=pd.DataFrame([{**row, 'score': 91}]), **common)
+    assert stale['count'] == 0 and '필수 VCP 분석 결과' in stale['error']
 
 
 def test_settings_change_rebuilds_analyzer_without_changing_inflight_instance(monkeypatch):

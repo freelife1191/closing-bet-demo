@@ -1152,7 +1152,7 @@ export default function VCPSignalsPage() {
     if (!badge) return <span className="text-gray-500 text-[10px]">-</span>;
 
     return (
-      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${badge.bgClass} border border-current/30 whitespace-nowrap`} title={rec.reason}>
+      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${badge.bgClass} border border-current/30 whitespace-nowrap`} title={rec.provider === 'claude' ? `Claude · ${rec.reason}` : rec.reason}>
         {badge.icon} {badge.label}
       </span>
     );
@@ -1751,7 +1751,7 @@ export default function VCPSignalsPage() {
                 </th>
                 <th className="px-4 py-3 font-semibold text-center whitespace-nowrap">
                   <Tooltip content="Second AI 기반 매매 의견" position="bottom" className="cursor-help">
-                    {secondaryAI === 'perplexity' ? 'Perplexity' : 'GPT'}
+                    {secondaryAI === 'perplexity' ? 'Perplexity' : '보조 AI'}
                   </Tooltip>
                 </th>
                 <th className="px-4 py-3 font-semibold text-center whitespace-nowrap">
@@ -2035,7 +2035,7 @@ export default function VCPSignalsPage() {
                             onClick={() => setActiveAiTab('gpt')}
                             className={`flex-1 py-3 text-xs font-bold transition-colors ${activeAiTab === 'gpt' ? 'text-emerald-400 border-b-2 border-emerald-400' : 'text-gray-500 hover:text-gray-300'}`}
                           >
-                            <i className="fas fa-robot mr-1"></i> GPT
+                            <i className="fas fa-robot mr-1"></i> {getRec('gpt')?.provider === 'claude' ? 'Claude' : 'GPT'}
                           </button>
                         )}
                         {getRec('perplexity') && (

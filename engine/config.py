@@ -11,7 +11,7 @@ import os
 from dotenv import load_dotenv
 
 from engine.constants_market import JONGGA_STOP_PCT, JONGGA_TARGET_PCT
-from engine.openai_profiles import read_ai_settings, resolve_openai_profile
+from engine.openai_profiles import read_ai_settings, resolve_claude_profile, resolve_openai_profile
 
 load_dotenv()
 
@@ -20,17 +20,20 @@ def report_settings_snapshot() -> dict:
     """읽기 한 번으로 리포트 공급자, 모델, 키를 고정한다."""
     values = read_ai_settings()
     provider = values.get("AI_PROVIDER", "").strip().lower()
-    if provider not in {"gemini", "openai"}:
+    if provider not in {"gemini", "openai", "claude"}:
         provider = values.get("LLM_PROVIDER", "gemini").strip().lower()
     profile = resolve_openai_profile("report", values)
+    claude_profile = resolve_claude_profile("report", values) if provider == "claude" else None
     return {
         "provider": provider,
         "models": {
             "openai": profile.model,
+            "claude": claude_profile.model if claude_profile else "",
             "gemini": values.get("ANALYSIS_GEMINI_MODEL", "gemini-3.7-flash"),
             "zai": values.get("ZAI_MODEL", "glm-5.3-flash"),
         },
-        "keys": {"openai": values.get("OPENAI_API_KEY", ""), "zai": values.get("ZAI_API_KEY", "")},
+        "keys": {"openai": values.get("OPENAI_API_KEY", ""), "zai": values.get("ZAI_API_KEY", ""), "claude": values.get("ANTHROPIC_API_KEY", "").strip()},
+        "claude_effort": claude_profile.effort if claude_profile else None,
         "openai_effort": profile.effort,
         "legacy_gemini_model": values.get("GEMINI_MODEL", "gemini-3.7-flash"),
     }
@@ -172,7 +175,7 @@ class AppConfig:
     def LLM_PROVIDER(self) -> str:
         """관리자 리포트 공급자 설정을 우선한다."""
         provider = os.getenv("AI_PROVIDER", "").strip().lower()
-        if provider in {"gemini", "openai"}:
+        if provider in {"gemini", "openai", "claude"}:
             return provider
         return os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 

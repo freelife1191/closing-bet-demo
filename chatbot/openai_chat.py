@@ -7,6 +7,24 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Generator
 
+from openai import APIStatusError
+
+
+class OpenAIChatError(RuntimeError):
+    """공급자 오류 본문을 노출하지 않는 사용자 안내."""
+
+
+def _response_error(code: str | None, status: int | None = None) -> OpenAIChatError:
+    if code == 'credit_balance_exhausted':
+        return OpenAIChatError('OpenAI 프로젝트의 API 크레딧이 소진되었습니다.')
+    if code in {'subscription_sharing_usage_limit_exceeded', 'subscription_sharing_usage_unavailable'}:
+        return OpenAIChatError('현재 ChatGPT 플랜으로 요청을 처리할 수 없습니다. 플랜 사용량과 연결 상태를 확인해 주세요.')
+    if status in {401, 403}:
+        return OpenAIChatError('OpenAI 프로젝트 키 또는 모델 권한을 확인해 주세요.')
+    if status == 429:
+        return OpenAIChatError('OpenAI 호출 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.')
+    return OpenAIChatError('OpenAI 응답이 완료되지 않았습니다.')
+
 
 @dataclass(frozen=True)
 class AISettingsSnapshot(Mapping[str, str]):
@@ -58,11 +76,12 @@ def stream_openai_response(client: Any, model: str, effort: str, history: list[d
     request = {'model': model, 'input': build_openai_input(history, content_parts), 'stream': True, 'store': False}
     if effort:
         request['reasoning'] = {'effort': effort}
-    stream = client.responses.create(**request)
+    stream = None
     answer = []
     usage = {}
     completed = False
     try:
+        stream = client.responses.create(**request)
         for event in stream:
             if event.type == 'response.output_text.delta':
                 answer.append(event.delta)
@@ -73,11 +92,15 @@ def stream_openai_response(client: Any, model: str, effort: str, history: list[d
                 if metadata:
                     usage = {'prompt_token_count': metadata.input_tokens, 'candidates_token_count': metadata.output_tokens, 'total_token_count': metadata.total_tokens}
             elif event.type in ('response.failed', 'response.incomplete', 'error'):
-                raise RuntimeError('OpenAI 응답이 완료되지 않았습니다.')
+                failure = getattr(getattr(event, 'response', None), 'error', None)
+                raise _response_error(getattr(failure, 'code', None) or getattr(event, 'code', None))
+    except APIStatusError as error:
+        raise _response_error(error.code, error.status_code) from None
     finally:
         close = getattr(stream, 'close', None)
         if close:
             close()
-    if not completed or not answer:
-        raise RuntimeError('OpenAI 응답이 완료되지 않았습니다.')
-    return ''.join(answer), usage
+    text = ''.join(answer)
+    if not completed or not text.strip():
+        raise _response_error(None)
+    return text, usage

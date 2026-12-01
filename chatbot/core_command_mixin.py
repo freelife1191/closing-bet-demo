@@ -38,7 +38,14 @@ class CoreCommandMixin:
         from engine.openai_profiles import read_ai_settings
 
         settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
-        if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+        provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
+        if provider == 'claude':
+            key = settings.get('ANTHROPIC_API_KEY', '').strip()
+            if not key:
+                return None, '⚠️ Claude 프로젝트 API 키가 설정되지 않았습니다.'
+            import httpx
+            return httpx.Client(timeout=45.0, trust_env=False), None
+        if provider == 'openai':
             key = settings.get('OPENAI_API_KEY', '').strip()
             if not key:
                 return None, '⚠️ OpenAI API 키가 설정되지 않았습니다.'

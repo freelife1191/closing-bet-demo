@@ -2,7 +2,6 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSession } from 'next-auth/react';
-import { fetchAPI } from '@/lib/api';
 
 import Link from 'next/link';
 import Sidebar from '../components/Sidebar';
@@ -13,13 +12,12 @@ import PaperTradingModal from '../components/PaperTradingModal';
 import {
   DEFAULT_USER_PROFILE,
   getAuthHeaders,
-  getStoredModel,
   saveUserProfile,
   resolveUserProfile,
   normalizeUserProfile,
-  setStoredModel,
   shouldSendOnEnter,
 } from '../components/chatHelpers';
+import { useChatModels } from './useChatModels';
 import { useChatSessions } from './useChatSessions';
 import { useChatStream } from './useChatStream';
 import { useSpeechInput } from './useSpeechInput';
@@ -59,12 +57,10 @@ export default function ChatbotPage() {
   } = useChatSessions();
 
   const [input, setInput] = useState('');
-  const [models, setModels] = useState<string[]>([]);
-  const [currentModel, setCurrentModelState] = useState<string>('');
-  const setCurrentModel = useCallback((model: string) => {
-    setCurrentModelState(model);
-    setStoredModel(model);
-  }, []);
+  const { models, currentModel, selectModel: setCurrentModel, attachmentMode } = useChatModels();
+  const modelLabel = currentModel.startsWith('claude-')
+    ? currentModel : currentModel.split('-').pop()?.toUpperCase() || 'MODEL';
+  const supportsAttachments = attachmentMode === 'available';
 
   // Session State
 
@@ -153,7 +149,7 @@ export default function ChatbotPage() {
     currentModel,
     persona: userProfile.persona,
     attachedFiles,
-    isDisabled: isHistoryLoading,
+    isDisabled: isHistoryLoading || (!supportsAttachments && attachedFiles.length > 0),
     setMessages,
     onSendStart: handleSendStart,
     onSessionAssigned: handleSessionAssigned,
@@ -276,8 +272,6 @@ export default function ChatbotPage() {
     // 2. Load Local Cache for Session ID (Optimistic Restore)
     restoreLastSession();
 
-    fetchModels();
-
     // Fetch sessions list (Logic separated from restoration to prevent race condition)
     fetchSessions();
 
@@ -309,29 +303,6 @@ export default function ChatbotPage() {
   };
 
   // ...
-
-  // API Calls
-  const fetchModels = async () => {
-    interface ChatbotModelsResponse {
-      models?: string[];
-      current?: string;
-    }
-    try {
-      const data = await fetchAPI<ChatbotModelsResponse>('/api/kr/chatbot/models');
-      if (data.models) {
-        setModels(data.models);
-        if (!currentModel) {
-          const stored = getStoredModel();
-          const next = (stored && data.models.includes(stored))
-            ? stored
-            : (data.current || data.models[0]);
-          setCurrentModel(next);
-        }
-      }
-    } catch (error) {
-      console.error('Failed to fetch models:', error);
-    }
-  };
 
   // Interaction Handlers
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -516,7 +487,7 @@ export default function ChatbotPage() {
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files) {
+    if (supportsAttachments && e.target.files) {
       setAttachedFiles(prev => [...prev, ...Array.from(e.target.files!)]);
     }
   };
@@ -935,7 +906,7 @@ export default function ChatbotPage() {
                     className="flex items-center gap-2 px-3 py-1.5 bg-[#1e1f20]/90 backdrop-blur-md border border-white/10 rounded-full text-xs text-gray-300 shadow-lg"
                   >
                     <i className="fas fa-sparkles text-blue-400"></i>
-                    <span>{currentModel.split('-').pop()?.toUpperCase() || 'MODEL'}</span>
+                    <span>{modelLabel}</span>
                     <i className="fas fa-chevron-down text-[10px] text-gray-500"></i>
                   </button>
                   {/* Selector Dropup for Mobile */}
@@ -957,6 +928,14 @@ export default function ChatbotPage() {
               <div className="relative bg-[#1e1f20] rounded-[28px] focus-within:bg-[#2a2b2d] focus-within:ring-1 focus-within:ring-white/20 transition-all shadow-lg">
 
                 {/* Attached Files Preview */}
+                {!supportsAttachments && (
+                  <p id="chat-attachment-status" role="status" className="px-4 pt-2 text-xs text-gray-300">
+                    {attachmentMode === 'text-only' ? 'Claude 프로젝트 채팅은 텍스트만 지원합니다.'
+                      : attachmentMode === 'unavailable' ? '파일 첨부 가능 여부를 확인하지 못했습니다.'
+                        : '파일 첨부 가능 여부를 확인 중입니다.'}
+                    {attachedFiles.length > 0 && ' 첨부 파일을 제거하면 메시지를 보낼 수 있습니다.'}
+                  </p>
+                )}
                 {attachedFiles.length > 0 && (
                   <div className="px-4 pt-3 flex gap-2 overflow-x-auto custom-scrollbar">
                     {attachedFiles.map((file, idx) => (
@@ -984,15 +963,18 @@ export default function ChatbotPage() {
                   {/* Plus Button */}
                   <button
                     onClick={() => fileInputRef.current?.click()}
+                    disabled={!supportsAttachments}
                     className="flex-shrink-0 w-8 h-8 flex items-center justify-center text-gray-400 hover:text-white hover:bg-white/10 rounded-full transition-colors"
                     title="파일 첨부"
                     aria-label="파일 첨부"
+                    aria-describedby={supportsAttachments ? undefined : 'chat-attachment-status'}
                   >
                     <i className="fas fa-plus-circle text-lg"></i>
                   </button>
                   <input
                     type="file"
                     ref={fileInputRef}
+                    disabled={!supportsAttachments}
                     className="hidden"
                     multiple
                     onChange={handleFileSelect}
@@ -1005,7 +987,7 @@ export default function ChatbotPage() {
                       className="flex items-center gap-2 px-3 py-1.5 bg-black/20 hover:bg-white/10 rounded-full text-xs text-gray-300 transition-colors border border-white/5 h-8"
                     >
                       <i className="fas fa-sparkles text-blue-400"></i>
-                      <span>{currentModel.split('-').pop()?.toUpperCase() || 'MODEL'}</span>
+                      <span>{modelLabel}</span>
                       <i className="fas fa-chevron-down text-[10px] text-gray-500"></i>
                     </button>
                     {/* Selector Dropup */}

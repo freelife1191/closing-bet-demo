@@ -109,6 +109,15 @@ def create_client_and_strategy(
     reasoning_effort: str | None = None,
 ) -> tuple[Any | None, LLMRetryStrategy | None]:
     """공급자별 client + retry strategy를 생성한다."""
+    if provider == "claude":
+        import httpx
+        from engine.llm_analyzer_retry import ClaudeReportStrategy
+
+        if not api_key or not model_name:
+            logger.warning("Claude 리포트의 키 또는 모델이 비어 있습니다.")
+            return None, None
+        client = httpx.AsyncClient(trust_env=False)
+        return client, ClaudeReportStrategy(client, api_key, model_name, reasoning_effort)
     if provider == "openai":
         try:
             from openai import OpenAI

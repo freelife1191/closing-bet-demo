@@ -284,3 +284,22 @@ __all__ = [
     "OpenAIReportStrategy",
     "ZAIRetryStrategy",
 ]
+
+
+class ClaudeReportStrategy(LLMRetryStrategy):
+    """정기 리포트에는 프로젝트 자격만 쓰고 실패 시 자동 재호출하지 않는다."""
+
+    def __init__(self, client: Any, key: str, model: str, effort: str | None) -> None:
+        self.client = client
+        self._key = key
+        self.model = model
+        self.effort = effort
+
+    def get_model_name(self) -> str:
+        return self.model
+
+    async def execute(self, prompt: str, timeout: float, model: str) -> str:
+        from engine.claude_messages import generate_text, messages_request
+
+        payload = messages_request(model, self.effort, [{"role": "user", "content": prompt}], 16384)
+        return await generate_text(self.client, self._key, payload, timeout)

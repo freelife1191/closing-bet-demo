@@ -134,6 +134,7 @@ def _register_chatbot_stream_route(
             ai_settings = AISettingsSnapshot(read_ai_settings())
             chatbot_provider = ai_settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
 
+            project_key = {'openai': 'OPENAI_API_KEY', 'claude': 'ANTHROPIC_API_KEY'}.get(chatbot_provider)
             context = resolve_chatbot_usage_context(
                 user_api_key_header=None,  # Vertex 전환 후 사용자별 API 키 미지원
                 user_email_header=g.get("user_email"),
@@ -150,12 +151,14 @@ def _register_chatbot_stream_route(
                 request_json = request.get_json(silent=True)
                 command_message = request_json.get("message", "") if isinstance(request_json, dict) else ""
                 has_files = False
+            if chatbot_provider == 'claude' and has_files:
+                return jsonify({'error': 'Claude 프로젝트 채팅은 텍스트만 지원합니다. 첨부 파일을 제거해 주세요.'}), 415
             use_free_tier, quota_error = check_chatbot_quota_guard(
                 user_api_key=user_api_key,
                 usage_key=usage_key,
                 max_free_usage=max_free_usage,
                 get_user_usage_fn=get_user_usage_fn,
-                server_key_available=bool(ai_settings.get('OPENAI_API_KEY')) if chatbot_provider == 'openai' else bool(
+                server_key_available=bool(ai_settings.get(project_key, '').strip()) if project_key else bool(
                     (app_config.GOOGLE_GENAI_USE_VERTEXAI and app_config.GOOGLE_CLOUD_PROJECT)
                     or app_config.ZAI_API_KEY
                 ),
@@ -262,14 +265,16 @@ def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
     def kr_chatbot_models():
         def _handler():
             from chatbot import get_chatbot
-            from engine.openai_profiles import read_ai_settings, resolve_openai_profile
-            from chatbot.openai_chat import AISettingsSnapshot
-
-            bot = get_chatbot()
-            settings = AISettingsSnapshot(read_ai_settings())
-            if settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower() == 'openai':
+            from engine.openai_profiles import read_ai_settings, resolve_claude_profile, resolve_openai_profile
+            settings = read_ai_settings()
+            provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
+            if provider == 'claude':
+                model = resolve_claude_profile('chat', settings).model
+                return jsonify({'models': [model], 'current': model, 'supports_attachments': False})
+            if provider == 'openai':
                 model = resolve_openai_profile('chat', settings).model
                 return jsonify({'models': [model], 'current': model})
+            bot = get_chatbot()
             models = bot.get_available_models()
             current = bot.current_model_name
             return jsonify({"models": models, "current": current})

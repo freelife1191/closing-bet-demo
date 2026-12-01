@@ -90,7 +90,7 @@ def run_jongga_news_reanalysis_batch(
     if not items_to_analyze:
         raise ValueError("분석 대상 종목들에 뉴스가 없어 분석할 수 없습니다.")
 
-    is_analysis_llm = analyzer.provider in {"gemini", "openai"}
+    is_analysis_llm = analyzer.provider in {"gemini", "openai", "claude"}
     chunk_size = app_config.ANALYSIS_LLM_CHUNK_SIZE if is_analysis_llm else app_config.LLM_CHUNK_SIZE
     chunks = [items_to_analyze[i : i + chunk_size] for i in range(0, len(items_to_analyze), chunk_size)]
 
@@ -125,7 +125,14 @@ def run_jongga_news_reanalysis_batch(
                     asyncio.create_task(process_chunk(start_idx + offset, chunk))
                     for offset, chunk in enumerate(batch)
                 ]
-                batch_results = await asyncio.gather(*tasks)
+                try:
+                    batch_results = await asyncio.gather(*tasks)
+                finally:
+                    # 한 청크가 실패해도 다른 청크를 정리한 뒤에 HTTP 클라이언트를 닫는다.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
                 collected_results.extend(batch_results)
 
                 if start_idx + batch_size < len(chunks):
@@ -138,7 +145,7 @@ def run_jongga_news_reanalysis_batch(
                 results_map.update(chunk_result)
     finally:
         try:
-            if analyzer.provider == "openai":
+            if analyzer.provider in {"openai", "claude"}:
                 loop.run_until_complete(analyzer.close())
         finally:
             loop.close()

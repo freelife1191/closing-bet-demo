@@ -10,10 +10,13 @@ import asyncio
 import random
 import re
 import threading
+from functools import partial
 from typing import List, Dict, Optional
 
+import httpx
+
 from engine.config import app_config
-from engine.openai_profiles import read_ai_settings, resolve_openai_profile
+from engine.openai_profiles import read_ai_settings, resolve_claude_profile, resolve_openai_profile
 from engine.constants import LLM as LLM_THRESHOLD
 from engine.llm_analyzer_retry import build_gemini_retry_model_chain, build_model_chain
 from engine.vcp_ai_analyzer_helpers import (
@@ -24,6 +27,7 @@ from engine.vcp_ai_analyzer_helpers import (
     is_low_quality_recommendation,
     parse_json_response,
 )
+from engine.vcp_claude_analysis import analyze_with_claude
 from engine.vcp_ai_provider_init_helpers import (
     drop_removed_providers,
     init_gemini_client,
@@ -86,6 +90,7 @@ _VCP_SETTING_KEYS = (
     "VCP_AI_PROVIDERS", "VCP_SECOND_PROVIDER", "VCP_GPT_MODEL",
     "VCP_GPT_REASONING_EFFORT", "VCP_GPT_FALLBACK_MODEL",
     "VCP_GPT_FALLBACK_REASONING_EFFORT", "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY", "VCP_CLAUDE_MODEL", "VCP_CLAUDE_EFFORT",
 )
 
 
@@ -116,14 +121,20 @@ class VCPMultiAIAnalyzer:
         )
         self.zai_client = init_zai_client(app_config, logger)
 
-        # 폴백까지 반영한 확정값. 재분석 서비스가 캐시 키를 정할 때 이 값을 읽으므로,
-        # 실행 결과가 담기는 필드와 재분석이 기다리는 필드가 갈리지 않는다.
-        self.second_provider = resolve_effective_second_provider(
-            providers=self.providers,
-            second_provider=configured_second_provider,
-            gpt_ready=self.gpt_client is not None,
-            logger=logger,
-        )
+        self._claude_key = settings.get("ANTHROPIC_API_KEY", "").strip()
+        self.claude_profile = resolve_claude_profile("vcp", settings) if "claude" in self.providers else None
+        # 재분석도 이 공급자와 프로파일을 기준으로 캐시를 판정한다.
+        if "claude" in self.providers and "gpt" not in self.providers:
+            self.second_provider = "claude" if self._claude_key else None
+            if not self.second_provider:
+                logger.warning("ANTHROPIC_API_KEY가 설정되지 않아 Claude VCP 분석을 건너뜁니다.")
+        else:
+            self.second_provider = resolve_effective_second_provider(
+                providers=self.providers,
+                second_provider=configured_second_provider,
+                gpt_ready=self.gpt_client is not None,
+                logger=logger,
+            )
         self.gemini_blocked_models: set[str] = set()
         self.gpt_quota_exhausted = False
         self.gpt_blocked_reason: str | None = None
@@ -289,6 +300,8 @@ class VCPMultiAIAnalyzer:
                 raise last_error or RuntimeError("OpenAI chat.completions 응답이 비어 있습니다.")
 
             if normalized_model.startswith(("gpt-5", "gpt-6")):
+                if getattr(response, "status", "completed") != "completed":
+                    raise RuntimeError("OpenAI VCP 응답이 완료되지 않았습니다.")
                 output_text = getattr(response, "output_text", None)
                 if isinstance(output_text, str) and output_text.strip():
                     return output_text
@@ -480,6 +493,9 @@ class VCPMultiAIAnalyzer:
 
         resolved_prompt = prompt or self._build_vcp_prompt(stock_name, stock_data)
         blocked_reason = str(getattr(self, "gpt_blocked_reason", "") or "").strip()
+        if blocked_reason == "credit_balance_exhausted":
+            logger.info("OpenAI 프로젝트 크레딧 소진으로 VCP 요청 보류")
+            return None
         if blocked_reason:
             return await self._fallback_from_gpt(
                 stock_name=stock_name,
@@ -572,6 +588,10 @@ class VCPMultiAIAnalyzer:
                             f"(model={current_model}, attempt={attempt+1})"
                         )
             except Exception as error:
+                if getattr(error, "code", None) == "credit_balance_exhausted":
+                    self.gpt_blocked_reason = "credit_balance_exhausted"
+                    logger.warning("OpenAI 프로젝트 크레딧 소진으로 VCP 분석을 중단합니다.")
+                    return None
                 last_error = error
                 status_code = self._extract_status_code(error)
                 error_msg = str(error or "")
@@ -681,7 +701,15 @@ class VCPMultiAIAnalyzer:
         """LLM 응답에서 JSON 추출"""
         return parse_json_response(text)
     
-    async def analyze_stock(self, stock_name: str, stock_data: Dict) -> Dict:
+    async def _analyze_with_claude(
+        self, stock_name: str, stock_data: Dict, _prompt: str | None = None,
+        *, client: httpx.AsyncClient | None = None,
+    ) -> Optional[Dict]:
+        if self.claude_profile is None:
+            return None
+        return await analyze_with_claude({**stock_data, "name": stock_name}, self._claude_key, self.claude_profile, client)
+
+    async def analyze_stock(self, stock_name: str, stock_data: Dict, *, claude_client: httpx.AsyncClient | None = None) -> Dict:
         """단일 종목 멀티 AI 분석 (Gemini + GPT 동시 실행 - 병렬 처리)"""
         self._expire_session_blocks()
         try:
@@ -692,7 +720,8 @@ class VCPMultiAIAnalyzer:
                 second_provider=self.second_provider,
                 build_prompt_fn=self._build_vcp_prompt,
                 analyze_with_gemini_fn=self._analyze_with_gemini,
-                analyze_with_gpt_fn=self._analyze_with_gpt,
+                analyze_with_gpt_fn=(partial(self._analyze_with_claude, client=claude_client)
+                                     if self.second_provider == "claude" else self._analyze_with_gpt),
                 logger=logger,
             )
         finally:
@@ -1068,12 +1097,12 @@ class VCPMultiAIAnalyzer:
         concurrency = getattr(app_config, 'ANALYSIS_LLM_CONCURRENCY', 2)
         logger.info(f"VCP AI 일괄 분석 시작: 총 {total}개 종목 (Concurrency: {concurrency})")
 
-        results, success_count = await analyze_batch_with_limit_impl(
-            stocks=stocks,
-            concurrency=concurrency,
-            analyze_stock_fn=self.analyze_stock,
-            logger=logger,
-        )
+        run_batch = partial(analyze_batch_with_limit_impl, stocks=stocks, concurrency=concurrency, logger=logger)
+        if stocks and getattr(self, 'second_provider', None) == 'claude':
+            async with httpx.AsyncClient(trust_env=False) as client:
+                results, success_count = await run_batch(analyze_stock_fn=partial(self.analyze_stock, claude_client=client))
+        else:
+            results, success_count = await run_batch(analyze_stock_fn=self.analyze_stock)
         logger.info(f"VCP AI 일괄 분석 종료: 성공 {success_count}/{total}건")
         return results
     
@@ -1084,6 +1113,8 @@ class VCPMultiAIAnalyzer:
             available.append('gemini')
         if self.gpt_client:
             available.append('gpt')
+        if getattr(self, "second_provider", None) == "claude":
+            available.append("claude")
         if getattr(self, "zai_client", None):
             available.append('zai')
         return available

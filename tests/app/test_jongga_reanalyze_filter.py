@@ -107,6 +107,41 @@ def test_run_jongga_news_reanalysis_batch_merges_chunk_results():
     assert results["Beta"]["action"] == "HOLD"
 
 
+@pytest.mark.parametrize('fails', [True, False])
+def test_claude_reanalysis_closes_client_and_uses_analysis_chunk_size(fails):
+    calls = []
+
+    class Analyzer(_DummyAnalyzer):
+        provider = 'claude'
+
+        async def analyze_news_batch(self, chunk_data, market_status):
+            calls.append(len(chunk_data))
+            if fails:
+                raise RuntimeError('test failure')
+            return await super().analyze_news_batch(chunk_data, market_status)
+
+        async def close(self):
+            calls.append('closed')
+
+    class Settings(_DummyConfig):
+        ANALYSIS_LLM_CHUNK_SIZE = 2
+        LLM_CHUNK_SIZE = 1
+
+    def run():
+        return _run_jongga_news_reanalysis_batch(
+            analyzer=Analyzer(), app_config=Settings(),
+            items_to_analyze=[{'stock': {'stock_name': name}} for name in ['Alpha', 'Beta']],
+            market_status=None,
+        )
+
+    if fails:
+        with pytest.raises(RuntimeError, match='test failure'):
+            run()
+    else:
+        assert len(run()) == 2
+    assert calls == [2, 'closed']
+
+
 def test_run_jongga_news_reanalysis_batch_raises_when_no_items():
     with pytest.raises(ValueError, match="뉴스가 없어"):
         _run_jongga_news_reanalysis_batch(

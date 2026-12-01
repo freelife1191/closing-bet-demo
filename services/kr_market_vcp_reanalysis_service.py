@@ -23,6 +23,7 @@ from services.result_publication import commit_result_files, result_publication_
 from services.vcp_publication import (
     validate_vcp_ai_publication, vcp_ai_publication_fingerprints, vcp_publication_fingerprint,
 )
+from engine.vcp_claude_analysis import claude_vcp_input_key, claude_vcp_prompt, matches_claude_vcp_input
 from engine.vcp_ai_orchestration_helpers import (
     VCP_AI_RECOMMENDATION_FIELDS,
     VCP_AI_WRITTEN_FIELDS,
@@ -105,7 +106,7 @@ def collect_scoped_vcp_rows(
 def resolve_vcp_second_recommendation_key(second_provider: str) -> str:
     """second_provider 문자열을 recommendation 필드명으로 변환한다.
 
-    두 번째 자리의 결과(GPT 와 그 Z.ai 폴백)는 모두 gpt_recommendation 에 담긴다 [VCP-046].
+    두 번째 자리의 결과(GPT, Z.ai 폴백 또는 Claude)는 모두 gpt_recommendation 에 담긴다 [VCP-046].
     """
     del second_provider
     return _GPT_RECOMMENDATION_FIELD
@@ -136,6 +137,7 @@ def load_vcp_ai_cache_map(
     ticker_filter: set[str] | None = None,
     required_recommendation_keys: set[str] | None = None,
     gpt_profile: tuple[str, str | None] | None = None,
+    claude_input_keys: dict[str, str] | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
     """
     VCP AI 캐시 파일들을 읽어 ticker 기준 추천 맵을 구성한다.
@@ -196,11 +198,11 @@ def load_vcp_ai_cache_map(
             cache_file_exists = True
             logger.warning(f"VCP AI 캐시 로드 실패 ({filename}): {error}")
             continue
-        # 날짜 없는 파일은 마지막 수집 날짜의 자료다. 다른 날짜면 겹치는 종목을 캐시 있음으로
-        # 보고 재분석에서 빠뜨리므로 쓰지 않는다([VCP-044])
-        if date_str and date_str not in filename and (
-            not isinstance(payload, dict) or str(payload.get("signal_date") or "").replace("-", "") != date_str
-        ):
+        # 날짜가 내장된 자료는 파일 이름과 별도로 일치해야 한다. 오래된 날짜별 파일은 이름으로 확인한다.
+        if not isinstance(payload, dict):
+            continue
+        embedded_date = str(payload.get("signal_date") or "").replace("-", "")
+        if date_str and (embedded_date != date_str if embedded_date else date_str not in filename):
             continue
         cache_file_exists = True
 
@@ -225,6 +227,8 @@ def load_vcp_ai_cache_map(
                 value = item.get(key)
                 if key == _GPT_RECOMMENDATION_FIELD and gpt_profile is not None and isinstance(value, dict):
                     if (value.get("model"), value.get("reasoning_effort")) != gpt_profile:
+                        continue
+                    if claude_input_keys is not None and not matches_claude_vcp_input(value, claude_input_keys.get(ticker)):
                         continue
                 if isinstance(value, dict) and value and not isinstance(ticker_entry.get(key), dict):
                     ticker_entry[key] = value
@@ -699,12 +703,17 @@ def execute_vcp_failed_ai_reanalysis(
         # 다시 호출된다.
         analyzer = get_vcp_analyzer()
         providers = getattr(analyzer, "providers", ["gemini"])
-        if "gpt" in providers and "gemini" not in providers and not analyzer.second_provider:
+        if {"gpt", "claude"}.intersection(providers) and "gemini" not in providers and not analyzer.second_provider:
             return 503, {
                 "status": "error",
-                "message": "GPT 분석을 사용할 수 없습니다. OpenAI 키와 VCP 제공자 설정을 확인하세요.",
+                "message": (
+                    "Claude 분석을 사용할 수 없습니다. Anthropic 프로젝트 키를 확인하세요."
+                    if "claude" in providers else
+                    "GPT 분석을 사용할 수 없습니다. OpenAI 키와 VCP 제공자 설정을 확인하세요."
+                ),
             }
         effective_second_provider = analyzer.second_provider
+        second_profile = getattr(analyzer, "claude_profile" if effective_second_provider == "claude" else "gpt_profile", None)
         second_recommendation_key = (
             resolve_vcp_second_recommendation_key(effective_second_provider)
             if effective_second_provider
@@ -721,21 +730,28 @@ def execute_vcp_failed_ai_reanalysis(
         cache_exists = False
         ai_data_map: dict[str, dict[str, Any]] = {}
         if normalized_force_provider not in {"gemini", "second"}:
+            claude_input_keys = None
+            if effective_second_provider == "claude":
+                claude_input_keys = {
+                    stock["ticker"]: claude_vcp_input_key(claude_vcp_prompt(stock))
+                    for stock in _build_vcp_stock_payloads(scoped_df.to_dict("records"))
+                }
             cache_exists, ai_data_map = load_vcp_ai_cache_map(
                 target_date=normalized_target_date,
                 signals_path=signals_path,
                 logger=logger,
                 ticker_filter=scoped_tickers,
                 required_recommendation_keys=required_recommendation_keys,
-                gpt_profile=(analyzer.gpt_profile.model, analyzer.gpt_profile.effort)
-                if second_recommendation_key and hasattr(analyzer, "gpt_profile") else None,
+                gpt_profile=(second_profile.model, second_profile.effort)
+                if second_recommendation_key and second_profile else None,
+                claude_input_keys=claude_input_keys,
             )
 
         if normalized_force_provider in {"gemini", "second"}:
             target_rows = collect_scoped_vcp_rows(scoped_df)
         else:
             target_rows = list(failed_rows)
-            if cache_exists:
+            if cache_exists or effective_second_provider == "claude":
                 missing_rows = collect_missing_vcp_ai_rows(
                     scoped_df=scoped_df,
                     ai_data_map=ai_data_map,
@@ -767,7 +783,7 @@ def execute_vcp_failed_ai_reanalysis(
                 "status": "error",
                 "message": (
                     "두 번째 AI Provider를 실행할 수 없습니다. "
-                    "VCP_SECOND_PROVIDER·VCP_AI_PROVIDERS 설정과 OPENAI_API_KEY 를 확인하세요. "
+                    "VCP_SECOND_PROVIDER·VCP_AI_PROVIDERS 설정과 프로젝트 API 키를 확인하세요. "
                     "바꾼 값은 워커를 모두 재기동해야 반영됩니다."
                 ),
             }

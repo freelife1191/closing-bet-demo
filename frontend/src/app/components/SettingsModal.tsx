@@ -8,7 +8,7 @@ import { useAdmin } from '@/hooks/useAdmin';
 import { useQuota } from '@/hooks/useQuota';
 import { getBrowserSessionId } from '@/lib/session';
 import { fetchAPI } from '@/lib/api';
-import { pickNotificationEnv, storedEnvFieldProps } from './settingsEnv';
+import { AI_SETTINGS_UPDATED_EVENT, pickNotificationEnv, storedEnvFieldProps } from './settingsEnv';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -30,6 +30,13 @@ const OPENAI_FIELDS = [
   { label: 'VCP 대체 분석', modelKey: 'VCP_GPT_FALLBACK_MODEL', effortKey: 'VCP_GPT_FALLBACK_REASONING_EFFORT', model: 'gpt-6-luna', effort: 'low' },
   { label: 'AI 채팅', modelKey: 'CHATBOT_OPENAI_MODEL', effortKey: 'CHATBOT_OPENAI_REASONING_EFFORT', model: 'gpt-6-luna', effort: 'low' },
   { label: 'VCP AI 상담', modelKey: 'VCP_CONSULT_OPENAI_MODEL', effortKey: 'VCP_CONSULT_OPENAI_REASONING_EFFORT', model: 'gpt-6.2-sol', effort: 'medium' },
+];
+const CLAUDE_MODELS = ['claude-sonnet-5-5', 'claude-opus-5-5'];
+const CLAUDE_FIELDS = [
+  { label: '종가베팅 리포트 · Claude', modelKey: 'REPORT_CLAUDE_MODEL', effortKey: 'REPORT_CLAUDE_EFFORT', model: CLAUDE_MODELS[0], effort: 'medium' },
+  { label: 'VCP 시그널 분석 · Claude', modelKey: 'VCP_CLAUDE_MODEL', effortKey: 'VCP_CLAUDE_EFFORT', model: CLAUDE_MODELS[0], effort: 'low' },
+  { label: 'AI 채팅 · Claude', modelKey: 'CHATBOT_CLAUDE_MODEL', effortKey: 'CHATBOT_CLAUDE_EFFORT', model: CLAUDE_MODELS[0], effort: 'low' },
+  { label: 'VCP AI 상담 · Claude', modelKey: 'VCP_CONSULT_CLAUDE_MODEL', effortKey: 'VCP_CONSULT_CLAUDE_EFFORT', model: CLAUDE_MODELS[0], effort: 'medium' },
 ];
 const AI_SELECT_CLASS = 'w-full rounded-lg border border-white/10 bg-[#18181b] p-2 text-sm text-white';
 
@@ -208,6 +215,8 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
             && detail.rejected && typeof detail.rejected === 'object' && !Array.isArray(detail.rejected)
             ? Object.keys(detail.rejected) : [];
           failed.push(rejected.length ? `API 설정 (${rejected.join(', ')})` : 'API 설정');
+        } else {
+          window.dispatchEvent(new Event(AI_SETTINGS_UPDATED_EVENT));
         }
       } catch (error) {
         console.error("Env save error:", error);
@@ -775,30 +784,34 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
 
 
 
-                <section>
+                {[
+                  { key: 'OPENAI_API_KEY', label: 'OpenAI', id: 'env-openai-api-key', placeholder: 'sk-...' },
+                  { key: 'ANTHROPIC_API_KEY', label: 'Claude 프로젝트 API', id: 'env-anthropic-api-key', placeholder: 'sk-ant-...' },
+                ].map(({ key, label, id, placeholder }) => (
+                <section key={key}>
                   <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
                     <div className="w-2 h-6 bg-green-500 rounded-sm"></div>
-                    OpenAI
+                    {label}
                   </h3>
                   <div className="bg-[#27272a] rounded-xl border border-white/5 p-5">
                     <div className="mb-4">
-                      <label htmlFor="env-openai-api-key" className="block text-xs font-bold text-gray-500 mb-1.5">OPENAI_API_KEY</label>
+                      <label htmlFor={id} className="block text-xs font-bold text-gray-500 mb-1.5">{key}</label>
                       <div className="relative">
                         <input
-                          id="env-openai-api-key"
+                          id={id}
                           type="password"
-                          {...storedEnvFieldProps(envVars['OPENAI_API_KEY'], 'sk-...')}
-                          onChange={(e) => handleEnvChange('OPENAI_API_KEY', e.target.value)}
+                          {...storedEnvFieldProps(envVars[key], placeholder)}
+                          onChange={(e) => handleEnvChange(key, e.target.value)}
                           className="w-full bg-[#18181b] border border-white/10 rounded-lg pl-4 pr-10 py-2 text-white font-mono text-xs focus:outline-none focus:border-green-500 transition-colors"
                           autoComplete="new-password"
                           data-lpignore="true"
                         />
-                        {envVars['OPENAI_API_KEY'] && (
+                        {envVars[key] && (
                           <button
-                            onClick={() => handleEnvChange('OPENAI_API_KEY', '')}
+                            onClick={() => handleEnvChange(key, '')}
                             className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 hover:text-red-500 transition-colors"
                             title="API Key 삭제"
-                            aria-label="OPENAI_API_KEY 삭제"
+                            aria-label={`${key} 삭제`}
                           >
                             <i className="fas fa-trash-alt"></i>
                           </button>
@@ -807,6 +820,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                     </div>
                   </div>
                 </section>
+                ))}
 
               </div>
             )}
@@ -980,9 +994,9 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                       <div className="grid grid-cols-2 gap-3">
                         <button
                           type="button"
-                          aria-pressed={envVars['AI_PROVIDER'] !== 'openai'}
+                          aria-pressed={!['openai', 'claude'].includes(envVars['AI_PROVIDER'])}
                           onClick={() => handleEnvChange('AI_PROVIDER', 'gemini')}
-                          className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${envVars['AI_PROVIDER'] !== 'openai'
+                          className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${!['openai', 'claude'].includes(envVars['AI_PROVIDER'])
                             ? 'bg-blue-500/10 border-blue-500 text-blue-400'
                             : 'bg-[#18181b] border-white/10 text-gray-400 hover:bg-white/5'
                             }`}
@@ -1003,6 +1017,16 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                           <i className="fas fa-brain text-xl mb-2"></i>
                           <span className="text-sm font-bold">OpenAI GPT</span>
                         </button>
+                        <button
+                          type="button"
+                          aria-pressed={envVars.AI_PROVIDER === 'claude'}
+                          onClick={() => handleEnvChange('AI_PROVIDER', 'claude')}
+                          className={`flex flex-col items-center justify-center rounded-lg border p-4 text-sm font-bold ${envVars.AI_PROVIDER === 'claude'
+                            ? 'border-orange-500 bg-orange-500/10 text-orange-300'
+                            : 'border-white/10 bg-[#18181b] text-gray-400 hover:bg-white/5'}`}
+                        >
+                          Claude 프로젝트 API
+                        </button>
 
                       </div>
                     </div>
@@ -1014,6 +1038,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                           onChange={event => handleEnvChange('CHATBOT_AI_PROVIDER', event.target.value)}>
                           <option value="gemini">Google Gemini</option>
                           <option value="openai">OpenAI GPT</option>
+                          <option value="claude">Claude 프로젝트 API (텍스트)</option>
                         </select>
                       </label>
                       <label className="space-y-1 text-sm text-gray-300">
@@ -1025,9 +1050,12 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                           <option value="gemini,gpt">Gemini + GPT</option>
                           <option value="gemini,gpt,zai">Gemini + GPT, Z.ai 대체 허용</option>
                           <option value="gpt,zai">GPT, Z.ai 대체 허용</option>
+                          <option value="claude">Claude 프로젝트 API</option>
+                          <option value="gemini,claude">Gemini + Claude</option>
                         </select>
                       </label>
-                      {OPENAI_FIELDS.map(field => {
+                      {[...OPENAI_FIELDS, ...CLAUDE_FIELDS].map(field => {
+                        const models = field.modelKey.includes('CLAUDE') ? CLAUDE_MODELS : OPENAI_MODELS;
                         const selectedModel = envVars[field.modelKey] || field.model;
                         return (
                           <fieldset key={field.modelKey} className="grid min-w-0 gap-2 rounded-lg border border-white/10 p-3">
@@ -1036,8 +1064,8 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                               <span className="sr-only">{field.label} 모델</span>
                               <select className={AI_SELECT_CLASS} value={selectedModel}
                                 onChange={event => handleEnvChange(field.modelKey, event.target.value)}>
-                                {!OPENAI_MODELS.includes(selectedModel) && <option value={selectedModel}>{selectedModel}</option>}
-                                {OPENAI_MODELS.map(model => <option key={model}>{model}</option>)}
+                                {!models.includes(selectedModel) && <option value={selectedModel}>{selectedModel}</option>}
+                                {models.map(model => <option key={model}>{model}</option>)}
                               </select>
                             </label>
                             <label className="text-sm text-gray-300">

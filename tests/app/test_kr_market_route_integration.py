@@ -496,10 +496,11 @@ def test_gemini_request_passes_initial_settings_snapshot(monkeypatch, tmp_path: 
     assert bot.calls[0]['ai_settings']['OPENAI_API_KEY'] == 'old-key'
 
 
-def test_openai_json_without_session_cannot_call_paid_model(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(('provider', 'key'), [('openai', 'OPENAI_API_KEY'), ('claude', 'ANTHROPIC_API_KEY')])
+def test_project_api_without_session_cannot_call_paid_model(monkeypatch, tmp_path: Path, provider, key):
     _prepare_quota_store(monkeypatch, tmp_path)
     monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
-        'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'fake-key',
+        'CHATBOT_AI_PROVIDER': provider, key: 'fake-key',
     })
 
     class Bot(_DummyChatbot):
@@ -515,10 +516,11 @@ def test_openai_json_without_session_cannot_call_paid_model(monkeypatch, tmp_pat
     assert bot.calls == []
 
 
-def test_openai_anonymous_session_stream_still_counts_usage(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(('provider', 'key'), [('openai', 'OPENAI_API_KEY'), ('claude', 'ANTHROPIC_API_KEY')])
+def test_project_api_anonymous_session_stream_still_counts_usage(monkeypatch, tmp_path: Path, provider, key):
     _prepare_quota_store(monkeypatch, tmp_path)
     monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
-        'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'fake-key',
+        'CHATBOT_AI_PROVIDER': provider, key: 'fake-key',
     })
     bot = _DummyChatbot([{'chunk': '답변'}])
     _install_chatbot_module(monkeypatch, bot)
@@ -530,6 +532,28 @@ def test_openai_anonymous_session_stream_still_counts_usage(monkeypatch, tmp_pat
     response.get_data(as_text=True)
     assert kr_market.get_user_usage('anon_session-openai') == 1
     assert bot.calls[0]['owner_id'] == 'anon_session-openai'
+
+
+def test_claude_model_metadata_and_unsupported_upload_do_not_initialize_chat(monkeypatch, tmp_path):
+    import chatbot
+
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: {
+        'CHATBOT_AI_PROVIDER': 'claude', 'ANTHROPIC_API_KEY': 'fake-key',
+    })
+    def unexpected_chat():
+        pytest.fail('모델 조회와 미지원 첨부 검사에서는 챗봇 초기화가 필요하지 않습니다.')
+
+    monkeypatch.setattr(chatbot, 'get_chatbot', unexpected_chat)
+    client = _create_client()
+    info = client.get('/api/kr/chatbot/models')
+    assert info.get_json()['supports_attachments'] is False
+    rejected = client.post(
+        '/api/kr/chatbot', headers={'X-Session-Id': 'anon_claude-attachment'},
+        data={'message': '테스트', 'file': (io.BytesIO(b'fake'), 'note.txt')},
+    )
+    assert rejected.status_code == 415
+    assert kr_market.get_user_usage('anon_claude-attachment') == 0
 
 
 @pytest.mark.parametrize(

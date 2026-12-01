@@ -107,7 +107,7 @@ class LLMAnalyzer:
 
     def _get_api_key(self) -> str | None:
         """Get current API key"""
-        if self.provider in ("openai", "zai"):
+        if self.provider in ("openai", "zai", "claude"):
             return self._api_key_source or self._settings["keys"][self.provider]
         return resolve_api_key_impl(
             provider=self.provider,
@@ -124,7 +124,7 @@ class LLMAnalyzer:
             app_config=app_config,
             logger=logger,
             model_name=self._settings["models"].get(self.provider, self._settings["models"]["gemini"]),
-            reasoning_effort=self._settings.get("openai_effort"),
+            reasoning_effort=self._settings.get(f"{self.provider}_effort"),
         )
 
     # ========================================================================
@@ -252,7 +252,8 @@ class LLMAnalyzer:
                 items=items,
                 market_status=market_status,
             )
-            for attempt in range(2):
+            max_attempts = 1 if self.provider == 'claude' else 2
+            for attempt in range(1, max_attempts + 1):
                 response_content = await self._execute_llm_call(
                     prompt=prompt,
                     timeout=app_config.ANALYSIS_LLM_API_TIMEOUT,
@@ -269,12 +270,12 @@ class LLMAnalyzer:
                     self._log_jongga_action_distribution(results)
                     return results
                 except LLMResponseParseError:
-                    logger.warning("종가 응답 검증 실패 (시도 %s/2)", attempt + 1)
-                    if attempt:
+                    logger.warning("종가 응답 검증 실패 (시도 %s/%s)", attempt, max_attempts)
+                    if attempt == max_attempts:
                         raise
                     prompt += "\n재작성: 모든 종목을 빠짐없이 반환하고 reason에는 ①~⑤ 외 숫자·금액·가격·배수·퍼센트 표현을 쓰지 마세요. 제품명 숫자도 생략하세요."
         except LLMResponseParseError as error:
-            logger.error("종가 응답 검증 재시도 실패: %s", error)
+            logger.error("종가 응답 검증 실패: %s", error)
             raise
         except Exception as e:
             logger.error("종가 배치 분석 처리 실패: %s", type(e).__name__)

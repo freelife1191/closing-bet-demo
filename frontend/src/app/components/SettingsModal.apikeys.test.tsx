@@ -30,6 +30,7 @@ vi.mock('@/lib/session', () => ({
 }));
 
 const MASKED_OPENAI = 'sk-1***************abcd';
+const MASKED_ANTHROPIC = 'sk-a***************qrst';
 const MASKED_PERPLEXITY = 'pplx****************wxyz';
 
 beforeEach(() => {
@@ -39,7 +40,7 @@ beforeEach(() => {
     ok: true,
     json: async () =>
       String(url).includes('/api/system/env')
-        ? { OPENAI_API_KEY: MASKED_OPENAI, PERPLEXITY_API_KEY: MASKED_PERPLEXITY }
+        ? { OPENAI_API_KEY: MASKED_OPENAI, ANTHROPIC_API_KEY: MASKED_ANTHROPIC, PERPLEXITY_API_KEY: MASKED_PERPLEXITY }
         : { usage: 0, limit: 10, remaining: 10 },
   })) as unknown as typeof fetch;
 });
@@ -63,7 +64,8 @@ async function openApiTabWithStoredKeys() {
   );
   fireEvent.click(screen.getByText('API & 기능'));
   await waitFor(() => {
-    expect(screen.getAllByPlaceholderText(STORED_HINT)).toHaveLength(1);
+    expect(screen.getByLabelText('OPENAI_API_KEY')).toHaveAttribute('placeholder', STORED_HINT);
+    expect(screen.getByLabelText('ANTHROPIC_API_KEY')).toHaveAttribute('placeholder', STORED_HINT);
   });
   return baseElement;
 }
@@ -73,7 +75,7 @@ describe('SettingsModal API 키 필드', () => {
     const baseElement = await openApiTabWithStoredKeys();
 
     const inputs = baseElement.querySelectorAll<HTMLInputElement>('input[type="password"]');
-    expect(inputs).toHaveLength(1);
+    expect(inputs).toHaveLength(2);
     for (const input of inputs) {
       expect(input.value).toBe('');
     }
@@ -84,6 +86,7 @@ describe('SettingsModal API 키 필드', () => {
 
     expect(baseElement.textContent).not.toContain('abcd');
     expect(baseElement.textContent).not.toContain('wxyz');
+    expect(baseElement.textContent).not.toContain('qrst');
     for (const input of baseElement.querySelectorAll<HTMLInputElement>('input[type="password"]')) {
       expect(input.placeholder).not.toContain('*');
     }
@@ -94,6 +97,8 @@ describe('SettingsModal API 키 필드', () => {
 
     expect(screen.getByLabelText('OPENAI_API_KEY')).toHaveValue('');
     expect(screen.getByRole('button', { name: 'OPENAI_API_KEY 삭제' })).toBeTruthy();
+    expect(screen.getByLabelText('ANTHROPIC_API_KEY')).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'ANTHROPIC_API_KEY 삭제' })).toBeTruthy();
     // [VCP-046] 서버 .env 에 값이 남아 있어도 입력란을 그리지 않는다
     expect(screen.queryByLabelText('PERPLEXITY_API_KEY')).toBeNull();
   });

@@ -251,6 +251,21 @@ export default function PrivacyPage() {
           </tr>
           <tr>
             <td>
+              Anthropic
+              <br />
+              <span className="text-gray-500">이전 국가: 미국</span>
+              <br />
+              <a href="https://www.anthropic.com/legal/privacy">개인정보처리방침</a>
+            </td>
+            <td>
+              운영자가 Claude를 선택하면 분석을 위해 종목명과 시장 지표를 전송합니다.
+              채팅과 VCP 상담에서는 답변 생성에 필요한 질문, 이전 대화, 저장한 메모리와
+              관심 종목 목록을 전송합니다. Claude 채팅은 첨부 파일을 지원하지 않습니다.
+              보유·이용 기간은 연결에 사용한 API 계약과 Anthropic의 보존 정책을 따릅니다.
+            </td>
+          </tr>
+          <tr>
+            <td>
               Z.ai (Zhipu AI)
               <br />
               <span className="text-gray-500">이전 국가: 중국</span>

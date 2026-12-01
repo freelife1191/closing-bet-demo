@@ -132,6 +132,18 @@ describe('SettingsModal 저장 환경값 입력', () => {
     }));
   });
 
+  it('Claude 채팅 설정을 종가 리포트 공급자와 독립적으로 저장한다', async () => {
+    renderModal();
+    fireEvent.click(screen.getByText('시스템'));
+    fireEvent.change(await screen.findByLabelText('AI 채팅·VCP AI 상담 공급자'), { target: { value: 'claude' } });
+    fireEvent.change(screen.getByLabelText('VCP AI 상담 · Claude 추론 강도'), { target: { value: 'high' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+
+    await waitFor(() => expect(savedEnvPayload()).toMatchObject({
+      AI_PROVIDER: 'gemini', CHATBOT_AI_PROVIDER: 'claude', VCP_CONSULT_CLAUDE_EFFORT: 'high',
+    }));
+  });
+
   it('검색 엔진 ID도 마스킹 문자열을 입력값으로 노출하지 않는다', async () => {
     renderModal();
     fireEvent.click(screen.getByText('시스템'));

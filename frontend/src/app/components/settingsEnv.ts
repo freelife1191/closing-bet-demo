@@ -44,3 +44,5 @@ export function pickNotificationEnv(
     NOTIFICATION_ENV_KEYS.filter((key) => key in envVars).map((key) => [key, envVars[key]])
   );
 }
+
+export const AI_SETTINGS_UPDATED_EVENT = 'ai-settings-updated';

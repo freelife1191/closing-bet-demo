@@ -19,6 +19,7 @@ from engine.pandas_utils_safe import sanitize_for_json
 from engine.ticker_utils import normalize_ticker
 from engine.signal_tracker_ai_helpers import AI_PROMPT_NUMERIC_FIELDS, build_ai_batch_payload
 from engine.vcp_ai_analyzer import get_vcp_analyzer
+from engine.vcp_claude_analysis import claude_vcp_input_key, claude_vcp_prompt, matches_claude_vcp_input
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 from services.kr_market_vcp_reanalysis_service import run_async_analyzer_batch
 from engine.screening_runtime import resolve_vcp_signals_to_show
@@ -248,7 +249,8 @@ def run_ai_analysis_step(
         if "VCP Signals" in selected_items:
             path = os.path.join(data_dir, f"ai_analysis_results_{analysis_date.replace('-', '')}.json")
             cached = _read_analysis(path)
-            tickers = {stock["ticker"] for stock in stocks}
+            inputs_by_ticker = {stock["ticker"]: stock for stock in stocks}
+            tickers = inputs_by_ticker.keys()
             analyzer = get_vcp_analyzer()
             required_keys = set()
             if "gemini" in analyzer.providers and analyzer.gemini_client is not None:
@@ -266,8 +268,11 @@ def run_ai_analysis_step(
                         continue
                     if "gpt_recommendation" in required_keys:
                         gpt = recommendations["gpt_recommendation"]
-                        if (gpt.get("model"), gpt.get("reasoning_effort")) != (
-                            analyzer.gpt_profile.model, analyzer.gpt_profile.effort,
+                        profile = analyzer.claude_profile if analyzer.second_provider == "claude" else analyzer.gpt_profile
+                        if (gpt.get("model"), gpt.get("reasoning_effort")) != (profile.model, profile.effort):
+                            continue
+                        if analyzer.second_provider == "claude" and not matches_claude_vcp_input(
+                            gpt, claude_vcp_input_key(claude_vcp_prompt(inputs_by_ticker[ticker])),
                         ):
                             continue
                     valid_tickers.add(ticker)

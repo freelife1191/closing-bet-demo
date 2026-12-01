@@ -168,6 +168,8 @@ export interface KRSector {
 }
 
 export interface AIRecommendation {
+  provider?: string;
+  model?: string;
   action: 'BUY' | 'SELL' | 'HOLD';
   // [JONGGA-008] 백엔드는 확신도가 없는 상태를 0 이 아니라 값 없음으로 보낸다.
   confidence: number | null;

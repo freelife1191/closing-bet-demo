@@ -113,6 +113,20 @@ describe('ChatbotPage - 새 대화의 세션 전환', () => {
     global.fetch = vi.fn(async () => sseResponse(streamChunks(NEW_SESSION_ID))) as unknown as typeof fetch;
   });
 
+  it('AI 설정 저장 후 모델과 첨부 가능 상태를 다시 확인한다', async () => {
+    render(<ChatbotPage />);
+    await screen.findByRole('button', { name: '파일 첨부' });
+    const modelEndpoint = '/api/kr/chatbot/models';
+    const originalFetchAPI = mockedFetchAPI.getMockImplementation();
+    mockedFetchAPI.mockImplementationOnce(async () => ({
+      models: ['claude-sonnet-5-5'], current: 'claude-sonnet-5-5', supports_attachments: false,
+    }));
+    await act(async () => { window.dispatchEvent(new Event('ai-settings-updated')); });
+    expect(screen.getByText('Claude 프로젝트 채팅은 텍스트만 지원합니다.')).toBeTruthy();
+    expect(mockedFetchAPI.mock.calls.filter(([path]) => path === modelEndpoint)).toHaveLength(2);
+    if (originalFetchAPI) mockedFetchAPI.mockImplementation(originalFetchAPI);
+  });
+
   it('세션 목록을 청크마다 다시 부르지 않는다', async () => {
     await startNewChatAndSend();
 

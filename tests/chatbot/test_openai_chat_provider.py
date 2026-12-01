@@ -70,6 +70,38 @@ def test_openai_stream_requires_completion():
         next(stream)
 
 
+@pytest.mark.parametrize('event_type', ['error', 'response.failed'])
+def test_openai_credit_limit_after_partial_answer_is_explicit(event_type):
+    event = SimpleNamespace(type=event_type, code='credit_balance_exhausted')
+    if event_type == 'response.failed':
+        event.response = SimpleNamespace(error=SimpleNamespace(code='credit_balance_exhausted'))
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: iter([
+        SimpleNamespace(type='response.output_text.delta', delta='부분 답변'), event,
+    ])))
+    stream = stream_openai_response(client, 'test-model', 'low', [], ['질문'], 'session')
+    assert next(stream)['chunk'] == '부분 답변'
+    with pytest.raises(RuntimeError, match='크레딧'):
+        next(stream)
+
+
+def test_openai_http_credit_error_is_sanitized_and_not_retried():
+    import httpx
+    from openai import OpenAI
+
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(429, json={'error': {'code': 'credit_balance_exhausted', 'message': 'private upstream detail'}})
+
+    with OpenAI(api_key='test-only-key', max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        with pytest.raises(RuntimeError, match='크레딧') as caught:
+            list(stream_openai_response(client, 'test-model', 'low', [], ['질문'], 'session'))
+    assert 'private upstream detail' not in str(caught.value)
+    assert len(calls) == 1
+
+
 def test_openai_stream_emits_answer_and_usage():
     calls = []
     usage = SimpleNamespace(input_tokens=4, output_tokens=2, total_tokens=6)

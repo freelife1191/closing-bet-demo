@@ -53,8 +53,9 @@ async def orchestrate_stock_analysis(
 
     # second_provider 는 resolve_effective_second_provider 가 폴백까지 반영해 확정한 값이다.
     # 실행할 수 없는 조합이면 None 이 넘어오므로 두 번째 자리를 비운다.
-    if not skip_second and second_provider == "gpt":
+    if not skip_second and second_provider in {"gpt", "claude"}:
         tasks.append(analyze_with_gpt_fn(stock_name, stock_data, shared_prompt))
+        # 기존 API의 보조 AI 슬롯을 유지한다. 응답 provider가 실제 공급자를 표시한다.
         providers_map.append("gpt")
 
     if not tasks:

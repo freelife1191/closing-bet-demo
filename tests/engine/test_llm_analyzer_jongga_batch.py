@@ -98,6 +98,13 @@ class TestAnalyzeNewsBatchJongga:
             assert "삼성전자" in asyncio.run(analyzer.analyze_news_batch_jongga([_sample_item()]))
         assert execute.call_count == 1
 
+    def test_claude_invalid_batch_does_not_make_a_second_paid_call(self, analyzer):
+        analyzer.provider = 'claude'
+        with patch.object(analyzer, '_execute_llm_call', return_value='[]') as execute:
+            with pytest.raises(LLMResponseParseError):
+                asyncio.run(analyzer.analyze_news_batch_jongga([_sample_item()]))
+        assert execute.call_count == 1
+
     def test_empty_items_returns_empty_dict(self, analyzer):
         with patch.object(analyzer, "_execute_llm_call") as mock:
             result = asyncio.run(analyzer.analyze_news_batch_jongga([], market_status=None))
