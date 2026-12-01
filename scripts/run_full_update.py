@@ -15,21 +15,22 @@ logging.basicConfig(level=logging.INFO)
 
 print(">>> Starting Full Data Update...")
 
-print("\n1. Collecting Institutional Trend...")
-try:
-    if create_institutional_trend():
-        print("   -> Success")
-    else:
-        print("   -> Failed or No Data")
-except Exception as e:
-    print(f"   -> Error: {e}")
-
-print("\n2. Collecting Daily Prices...")
+# 수급 성공 판정이 기준일 유효 종가를 쓰므로 가격을 먼저 받는다 [INFRA-123]
+print("\n1. Collecting Daily Prices...")
 try:
     if create_daily_prices():
         print("   -> Success")
     else:
         print("   -> Failed")
+except Exception as e:
+    print(f"   -> Error: {e}")
+
+print("\n2. Collecting Institutional Trend...")
+try:
+    if create_institutional_trend():
+        print("   -> Success")
+    else:
+        print("   -> Failed or No Data")
 except Exception as e:
     print(f"   -> Error: {e}")
 

@@ -300,3 +300,64 @@ def test_interrupted_kis_candidate_is_recorded_and_next_run_rotates(tmp_path, mo
     args = (args[0], "second", *args[2:])
     assert collect_kis_supply(*args) == []
     assert queries[0] == "005930"
+
+
+def test_kis_backfill_keeps_rows_from_normal_responses_and_next_run_takes_new_candidates(tmp_path, monkeypatch):
+    from services.selection_input_quality import selection_supply_window
+
+    kis_supply = _configure_backfill(monkeypatch)
+    monkeypatch.setattr(kis_supply, "_MAX_REQUESTS", 3)
+    day = "2026-12-01"
+    tickers = [f"{i:06d}" for i in range(1, 6)]
+    pd.DataFrame({"ticker": tickers, "date": day, "close": 100}).to_csv(tmp_path / "daily_prices.csv", index=False)
+    sessions = sorted(selection_supply_window(day))
+    queries = []
+
+    def request(_session, method, _url, **kwargs):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        queries.append(kwargs["params"]["FID_INPUT_ISCD"])
+        return response({"rt_cd": "0", "output2": [
+            {"stck_bsop_date": session.replace("-", ""), "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "-3"}
+            for session in sessions
+        ]})
+
+    monkeypatch.setattr(kis_supply.requests.Session, "request", request)
+    # 요청 한도(토큰 1 + 조회 2)로 끝나도 그때까지 정상 응답에서 얻은 행은 돌려준다
+    first = collect_kis_supply(str(tmp_path), "first", day, set(tickers), pd.DataFrame(), lambda: False)
+    assert {row["ticker"] for row in first} == set(queries) and len(queries) == 2
+    assert all(row["inst_buy"] == -3 and row["foreign_buy"] == 0 for row in first)
+
+    stored = pd.DataFrame(first)
+    seen = set(queries)
+    queries.clear()
+    second = collect_kis_supply(str(tmp_path), "second", day, set(tickers), stored, lambda: False)
+    assert queries and seen.isdisjoint(queries)
+    assert {row["ticker"] for row in second} == set(queries)
+
+
+def test_kis_shadow_reports_missing_ticker_availability_without_publishing(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+
+    kis_supply = _configure_backfill(monkeypatch)
+    monkeypatch.setenv("KIS_SUPPLY_MODE", "shadow")
+
+    def request(_session, method, _url, **kwargs):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        ticker = kwargs["params"]["FID_INPUT_ISCD"]
+        rows = [] if ticker == "000002" else [
+            {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "5", "orgn_ntby_tr_pbmn": "0"},
+        ]
+        return response({"rt_cd": "0", "output2": rows})
+
+    monkeypatch.setattr(kis_supply.requests.Session, "request", request)
+    assert collect_kis_supply(str(tmp_path), "shadow", "2026-12-01", {"000001", "000002"},
+                              pd.DataFrame(), lambda: False) == []
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        attempts = {subject: json.loads(details)["valid_rows"] for subject, details in db.execute(
+            "SELECT subject, details FROM update_events WHERE kind = 'kis_attempt'")}
+        summary = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'kis_supply'").fetchone()[0])
+    assert attempts == {"000001": 1, "000002": 0}
+    assert summary["reason"] == "candidates_exhausted"

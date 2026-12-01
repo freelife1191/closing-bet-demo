@@ -20,6 +20,7 @@ from services.sqlite_utils import connect_sqlite
 logger = logging.getLogger(__name__)
 _RUN_ID: ContextVar[str | None] = ContextVar("update_diagnostic_run", default=None)
 _SUPPLY_FAILURE: ContextVar[str | None] = ContextVar("supply_failure", default=None)
+_SUPPLY_COVERAGE: ContextVar[dict[str, int] | None] = ContextVar("supply_coverage", default=None)
 _FILENAME = "update_diagnostics.db"
 _RETENTION_SECONDS = 30 * 86400
 Event = tuple[str, str, dict[str, int | float | str]]
@@ -29,9 +30,11 @@ Event = tuple[str, str, dict[str, int | float | str]]
 def diagnostic_run(run_id: str | None) -> Iterator[None]:
     token = _RUN_ID.set(run_id)
     failure_token = _SUPPLY_FAILURE.set(None)
+    coverage_token = _SUPPLY_COVERAGE.set(None)
     try:
         yield
     finally:
+        _SUPPLY_COVERAGE.reset(coverage_token)
         _SUPPLY_FAILURE.reset(failure_token)
         _RUN_ID.reset(token)
 
@@ -40,12 +43,18 @@ def diagnostic_run_id() -> str:
     return _RUN_ID.get() or uuid4().hex
 
 
-def set_supply_failure(reason: str | None) -> None:
+def set_supply_failure(reason: str | None, coverage: dict[str, int] | None = None) -> None:
     _SUPPLY_FAILURE.set(reason)
+    _SUPPLY_COVERAGE.set(coverage)
 
 
 def supply_failure_reason() -> str:
     return _SUPPLY_FAILURE.get() or "supply_collection_failed"
+
+
+def supply_failure_coverage() -> dict[str, int] | None:
+    """실패 시점의 당일 수급·유효 종가 5거래일 수급·기준·대상 수."""
+    return _SUPPLY_COVERAGE.get()
 
 
 def record_update_events(directory: str, run_id: str, trade_date: str, events: Sequence[Event]) -> None:

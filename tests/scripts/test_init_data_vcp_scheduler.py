@@ -21,6 +21,14 @@ sys.path.insert(
 
 from scripts import init_data
 
+_REAL_VALID_PRICE_TICKERS = init_data.valid_price_tickers
+
+
+@pytest.fixture(autouse=True)
+def _all_target_tickers_priced(monkeypatch):
+    """수급 테스트 기본값: 모든 종목에 유효 종가가 있다. 종가 판정을 보는 테스트는 실제 함수로 되돌린다."""
+    monkeypatch.setattr(init_data, "valid_price_tickers", lambda _prices, expected, _day: set(expected))
+
 
 class _DummyScreener:
     """create_signals_log 테스트용 스크리너 더미"""
@@ -1249,7 +1257,7 @@ def test_create_institutional_trend_uses_toss_backfill_when_pykrx_is_empty(monke
         lookback_days=1,
     )
 
-    assert result is True
+    assert result is False  # [INFRA-123] 5거래일 수급이 미완성이면 행을 보존해도 성공이 아니다
 
     updated = pd.read_csv(
         data_dir / "all_institutional_trend_data.csv",
@@ -1361,7 +1369,7 @@ def test_toss_trend_backfill_keeps_rows_saved_by_overlapping_run(monkeypatch, tm
     )
 
     saved = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
-    assert result is True
+    assert result is False  # [INFRA-123] 5거래일 수급이 미완성이면 행을 보존해도 성공이 아니다
     assert ("2026-09-21", "000009") in set(zip(saved["date"], saved["ticker"]))
     assert ("2026-09-22", "000001") in set(zip(saved["date"], saved["ticker"]))
 
@@ -1394,7 +1402,7 @@ def test_toss_trend_backfill_does_not_overwrite_existing_rows(monkeypatch, tmp_p
         (d, t): (f, i)
         for d, t, f, i in zip(saved["date"], saved["ticker"], saved["foreign_buy"], saved["inst_buy"])
     }
-    assert result is True
+    assert result is False  # [INFRA-123] 5거래일 수급이 미완성이면 행을 보존해도 성공이 아니다
     assert values[("2026-09-21", "000001")] == (1, 2)
     assert values[("2026-09-22", "000001")] == (30, 40)
     assert values[("2026-09-18", "000001")] == (7000, 9000)
@@ -1414,7 +1422,7 @@ def test_toss_backfill_repairs_invalid_row_but_preserves_valid_zero(monkeypatch,
         {"date": "2026-11-30", "ticker": ticker, "foreign_buy": 50, "inst_buy": 60, "source": "toss"}
     ])
 
-    assert init_data._backfill_institutional_trend_from_toss(
+    assert not init_data._backfill_institutional_trend_from_toss(
         tickers_set={"005930", "000660"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
     )
     assert _saved_rows_on(path, "2026-11-30") == [("000660", 0, 0), ("005930", 50, 60)]
@@ -1471,7 +1479,7 @@ def test_toss_backfill_coverage_includes_complete_existing_ticker(monkeypatch, t
         return [{"date": "2026-11-30", "ticker": ticker, "foreign_buy": 2, "inst_buy": 3}]
 
     monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", collect)
-    assert init_data._backfill_institutional_trend_from_toss(
+    assert not init_data._backfill_institutional_trend_from_toss(
         tickers_set={"000001", "000002"}, file_path=str(path),
         expected_latest_dt=datetime.datetime(2026, 11, 30),
     )
@@ -1899,7 +1907,7 @@ def test_create_institutional_trend_refetch_without_source_column_keeps_file_on_
     toss_calls = []
     file_path, result = _run_trend_refetch_case(monkeypatch, tmp_path, rows, _EmptyStock, toss_calls)
     saved = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
-    assert result is True
+    assert result is False  # [INFRA-123] 5거래일 수급이 미완성이면 행을 보존해도 성공이 아니다
     assert "20260917" in called
     assert sorted(zip(saved["date"], saved["ticker"], saved["foreign_buy"], saved["inst_buy"])) == sorted(rows)
     assert "source" not in saved.columns
@@ -2218,13 +2226,16 @@ def test_create_signals_log_keeps_log_bytes_when_write_fails(monkeypatch, tmp_pa
 @pytest.mark.parametrize("recovery_available", [False, True])
 def test_toss_backfill_handles_operational_coverage_and_early_empty_results(monkeypatch, tmp_path, recovery_available):
     import sqlite3
+    from services.selection_input_quality import selection_supply_window
 
     path = tmp_path / "supply.csv"
     tickers = {f"{i:06d}" for i in range(1, 1997)}
     missing = sorted(tickers)[:290]
+    sessions = sorted(selection_supply_window("2026-12-01"))
     pd.DataFrame([
-        {"date": "2026-12-01", "ticker": ticker, "foreign_buy": 0, "inst_buy": 0}
-        for ticker in sorted(tickers.difference(missing))
+        {"date": day, "ticker": ticker, "foreign_buy": 0, "inst_buy": 0}
+        for ticker in sorted(tickers) for day in sessions
+        if day != "2026-12-01" or ticker not in missing
     ]).to_csv(path, index=False)
     monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
     attempted = []
@@ -2246,6 +2257,199 @@ def test_toss_backfill_handles_operational_coverage_and_early_empty_results(monk
     assert coverage["required"] == 1797
     assert coverage["target_shortfall"] == (0 if recovery_available else 91)
     assert coverage["target_valid"] == len(_saved_rows_on(path, "2026-12-01"))
+
+
+def _toss_backfill_case(monkeypatch, tmp_path, responses, *, tickers=10):
+    """실제 TossCollector 분류를 거치는 백필. responses 는 종목별 (status, body, headers)."""
+    from engine import toss_collector
+    from services import update_diagnostics
+
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    calls = []
+
+    def get(_session, url, **_kwargs):
+        ticker = url.split("productCode=A", 1)[1][:6]
+        calls.append(ticker)
+        status, body, headers = responses.get(ticker, (400, None, {}))
+
+        def decode():
+            if body is None:
+                raise ValueError("fixture body is not JSON")
+            return body
+
+        return types.SimpleNamespace(status_code=status, headers=headers, json=decode)
+
+    monkeypatch.setattr(toss_collector.requests.Session, "get", get)
+    names = [f"{i:06d}" for i in range(1, tickers + 1)]
+    path = tmp_path / "supply.csv"
+    with update_diagnostics.diagnostic_run("run"):
+        result = init_data._backfill_institutional_trend_from_toss(
+            tickers_set=set(names), file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
+        )
+        failure = (update_diagnostics.supply_failure_reason(), update_diagnostics.supply_failure_coverage())
+    return result, calls, path, failure
+
+
+def _toss_events(tmp_path, kind):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        return [(subject, json.loads(details)) for subject, details in db.execute(
+            "SELECT subject, details FROM update_events WHERE kind = ? ORDER BY id", (kind,))]
+
+
+def test_toss_backfill_stops_after_three_consecutive_http_400_on_different_tickers(monkeypatch, tmp_path):
+    body = {"error": {"code": "INVALID_PRODUCT", "message": "fixture text must not be stored"}}
+    result, calls, _, failure = _toss_backfill_case(
+        monkeypatch, tmp_path, {f"{i:06d}": (400, body, {}) for i in range(1, 11)},
+    )
+    assert result is False
+    assert calls == ["000001", "000002", "000003"]
+    attempts = _toss_events(tmp_path, "toss_attempt")
+    assert [details for _, details in attempts] == [
+        {"outcome": "http_400", "returned_rows": 0, "http_status": 400, "provider_code": "INVALID_PRODUCT",
+         "provider_keys": ["error", "error.code", "error.message"]},
+    ] * 3
+    summary = _toss_events(tmp_path, "toss_backfill")[-1][1]
+    assert summary["reason"] == "provider_errors" and summary["attempted"] == 3
+    assert failure == ("supply_provider_errors", {
+        "target_valid": 0, "window_complete": 0, "required": 9, "expected": 10, "priced": 10,
+    })
+    raw = (tmp_path / "update_diagnostics.db").read_bytes()
+    assert b"fixture text" not in raw
+
+
+def test_provider_stop_reason_is_kept_even_when_prices_are_also_short(monkeypatch, tmp_path):
+    """[INFRA-123] 종가 부족이 함께 있어도 공급자 400 연속 중단을 사유로 남기고 종가 수는 coverage 로 보인다."""
+    monkeypatch.setattr(init_data, "valid_price_tickers", lambda _p, expected, _d: set(sorted(expected)[:5]))
+    result, calls, _, failure = _toss_backfill_case(monkeypatch, tmp_path, {})
+    assert result is False and len(calls) == 3
+    assert failure == ("supply_provider_errors", {
+        "target_valid": 0, "window_complete": 0, "required": 9, "expected": 10, "priced": 5,
+    })
+
+
+def test_empty_universe_is_not_reported_as_coverage_met(monkeypatch, tmp_path):
+    from services.update_diagnostics import diagnostic_run, supply_failure_reason
+
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    with diagnostic_run("run"):
+        assert not init_data._backfill_institutional_trend_from_toss(
+            tickers_set={"069500"}, file_path=str(tmp_path / "supply.csv"),
+            expected_latest_dt=datetime.datetime(2026, 12, 1),
+        )
+        assert supply_failure_reason() == "supply_universe_empty"
+    assert _toss_events(tmp_path, "toss_backfill")[-1][1]["reason"] == "empty_universe"
+
+
+def test_toss_backfill_continues_after_single_400_and_keeps_meaning_of_other_outcomes(monkeypatch, tmp_path):
+    from services.selection_input_quality import selection_supply_window
+
+    sessions = sorted(selection_supply_window("2026-12-01"))
+    # 000001 의 기존 정확값(실제 0)은 같은 날짜의 Toss 근사값이 덮지 않는다
+    pd.DataFrame([{"date": "2026-11-25", "ticker": "000001", "foreign_buy": 0, "inst_buy": 0, "source": "pykrx"}]).to_csv(
+        tmp_path / "supply.csv", index=False,
+    )
+    ok = {"result": {"body": [
+        {"baseDate": day, "close": 1000, "netForeignerBuyVolume": 1, "netInstitutionBuyVolume": 0} for day in sessions
+    ]}}
+    responses = {
+        "000001": (200, ok, {}),
+        "000002": (400, None, {}),
+        "000003": (200, ok, {}),
+        "000004": (404, None, {}),
+        "000005": (200, {"result": {"body": []}}, {}),
+        "000006": (200, {"result": {"body": "unexpected"}}, {}),
+        "000007": (400, None, {}),
+        "000008": (400, None, {}),
+        "000009": (200, ok, {}),
+        "000010": (429, None, {"Retry-After": "120"}),
+    }
+    result, calls, path, failure = _toss_backfill_case(monkeypatch, tmp_path, responses)
+    assert result is False
+    assert calls == [f"{i:06d}" for i in range(1, 11)]
+    outcomes = [details["outcome"] for _, details in _toss_events(tmp_path, "toss_attempt")]
+    assert outcomes == [
+        "ok", "http_400", "ok", "no_data", "no_data", "parse_error", "http_400", "http_400", "ok", "cooldown",
+    ]
+    assert _toss_events(tmp_path, "toss_backfill")[-1][1]["reason"] == "cooldown"
+    assert failure[0] == "supply_provider_cooldown"
+    saved = pd.read_csv(path, dtype={"ticker": str, "date": str})
+    assert set(saved["ticker"]) == {"000001", "000003", "000009"}
+    kept = saved[saved["ticker"].eq("000001")].set_index("date")
+    assert sorted(kept.index) == sessions
+    assert kept.loc["2026-11-25", ["foreign_buy", "inst_buy", "source"]].tolist() == [0, 0, "pykrx"]
+    assert set(kept.drop(index="2026-11-25")["source"]) == {"toss"}
+    assert sorted(saved.loc[saved["ticker"].eq("000003"), "date"]) == sessions
+
+    # Retry-After 동안 다음 실행은 공급자를 부르지 않는다
+    assert _toss_backfill_case(monkeypatch, tmp_path, responses)[1] == []
+
+
+def test_toss_backfill_user_stop_keeps_saved_rows(monkeypatch, tmp_path):
+    ok = {"result": {"body": [{"baseDate": "2026-12-01", "close": 10, "netForeignerBuyVolume": 0,
+                                "netInstitutionBuyVolume": 0}]}}
+    # 첫 응답을 처리한 직후 사용자가 중단한다
+    from engine import toss_collector
+    original = toss_collector.TossCollector.get_investor_trend
+
+    def trend(self, code, days=5):
+        data = original(self, code, days)
+        init_data.shared_state.STOP_REQUESTED = True
+        return data
+
+    monkeypatch.setattr(toss_collector.TossCollector, "get_investor_trend", trend)
+    result, calls, path, failure = _toss_backfill_case(monkeypatch, tmp_path, {"000001": (200, ok, {})})
+    assert result is False and calls == ["000001"]
+    assert failure[0] == "supply_stopped"
+    assert _saved_rows_on(path, "2026-12-01") == [("000001", 0, 0)]
+
+
+def test_supply_success_needs_target_day_and_priced_five_session_coverage(monkeypatch, tmp_path):
+    from services.selection_input_quality import selection_supply_window
+
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    sessions = sorted(selection_supply_window("2026-12-01"))
+    names = [f"{i:06d}" for i in range(1, 11)]
+    pd.DataFrame({"date": "2026-12-01", "ticker": names, "close": 100}).to_csv(tmp_path / "daily_prices.csv", index=False)
+    path = tmp_path / "supply.csv"
+    # 당일 수급은 10/10 이지만 5거래일 완전 수급은 0 이다
+    pd.DataFrame([{"date": "2026-12-01", "ticker": t, "foreign_buy": 0, "inst_buy": 0} for t in names]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    full = {}
+
+    def collect(ticker, *_):
+        return full.get(ticker, [])
+
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", collect)
+    kwargs = dict(tickers_set=set(names), file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1))
+    assert init_data._backfill_institutional_trend_from_toss(**kwargs) is False
+    summary = _toss_events(tmp_path, "toss_backfill")[-1][1]
+    assert (summary["target_valid"], summary["window_complete"], summary["required"]) == (10, 0, 9)
+
+    full.update({t: [{"date": d, "ticker": t, "foreign_buy": 1, "inst_buy": 1, "source": "toss"} for d in sessions]
+                 for t in names})
+    assert init_data._backfill_institutional_trend_from_toss(**kwargs) is True
+    summary = _toss_events(tmp_path, "toss_backfill")[-1][1]
+    assert summary["reason"] == "coverage_met" and summary["window_complete"] >= 9
+
+
+def test_toss_backfill_skips_unpriced_tickers_that_already_have_target_day(monkeypatch, tmp_path):
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    names = [f"{i:06d}" for i in range(1, 11)]
+    pd.DataFrame({"date": "2026-12-01", "ticker": names[:9], "close": 100}).to_csv(tmp_path / "daily_prices.csv", index=False)
+    path = tmp_path / "supply.csv"
+    pd.DataFrame([{"date": "2026-12-01", "ticker": t, "foreign_buy": 0, "inst_buy": 0} for t in names]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    fetched = []
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda t, *_: fetched.append(t) or [])
+    assert not init_data._backfill_institutional_trend_from_toss(
+        tickers_set=set(names), file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
+    )
+    assert fetched == names[:9]  # 종가 없는 000010 은 당일 행이 있어 어느 기준도 올리지 못한다
 
 
 @pytest.mark.parametrize("outcome,expected_calls,reason", [
@@ -2367,3 +2571,93 @@ def test_kis_rows_fill_supply_gaps_through_existing_locked_csv_merge(monkeypatch
     assert rows.loc["2026-09-21", "foreign_buy"] == 1
     assert rows.loc["2026-09-22", "foreign_buy"] == 0
     assert rows.loc["2026-09-22", "source"] == "kis_exact"
+
+
+def _trend_with_real_prices(monkeypatch, tmp_path, *, priced, stocks=("000001", "000002")):
+    """create_institutional_trend 의 실제 종가 판정 배선. pykrx 가 다섯 거래일을 모두 준다."""
+    from services.update_diagnostics import diagnostic_run, supply_failure_coverage, supply_failure_reason
+
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    pd.DataFrame({"ticker": list(stocks)}).to_csv(data_dir / "korean_stocks_list.csv", index=False)
+    if priced:
+        pd.DataFrame({"date": "2026-12-01", "ticker": ["000001", "000002"], "close": 100}).to_csv(
+            data_dir / "daily_prices.csv", index=False)
+
+    class _Stock:
+        @staticmethod
+        def get_market_net_purchases_of_equities_by_ticker(*_args):
+            return pd.DataFrame({"순매수거래대금": [0, 5]}, index=["000001", "000002"])
+
+    toss = types.ModuleType("engine.toss_collector")
+    toss.TossCollector = lambda: pytest.fail("기준일 수급이 충분하면 Toss 를 부르지 않는다")
+    monkeypatch.setitem(sys.modules, "engine.toss_collector", toss)
+    monkeypatch.setitem(sys.modules, "pykrx", types.SimpleNamespace(stock=_Stock))
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(init_data, "get_last_trading_date",
+                        lambda reference_date=None: ("20261201", datetime.datetime(2026, 12, 1)))
+    with diagnostic_run("run"):
+        result = init_data.create_institutional_trend(target_date="2026-12-01")
+        return result, supply_failure_reason(), supply_failure_coverage()
+
+
+def test_create_institutional_trend_succeeds_only_with_priced_five_session_supply(monkeypatch, tmp_path):
+    result, _, coverage = _trend_with_real_prices(monkeypatch, tmp_path, priced=True)
+    assert result is True and coverage is None
+
+
+@pytest.mark.parametrize("stocks", [
+    ("1", "000002", "069500", "12345X7"),
+    ("1", "", "000002"),  # 빈 칸이 있으면 선정 쪽은 코드를 float 로 읽는다
+])
+def test_collection_and_selection_count_the_same_universe(monkeypatch, tmp_path, stocks):
+    """[INFRA-123] 0 이 빠진 코드·KODEX 200·형식이 틀린 코드·빈 칸이 섞여도 두 단계의 기준 수가 같다."""
+    from services.selection_input_quality import inspect_selection_inputs
+
+    result, _, coverage = _trend_with_real_prices(monkeypatch, tmp_path, priced=True, stocks=stocks)
+    assert result is True and coverage is None
+    quality = inspect_selection_inputs(tmp_path / "data", "2026-12-01")
+    assert (quality.expected_count, quality.price_count, quality.supply_count) == (2, 2, 2)
+    assert quality.ready
+
+
+def test_missing_target_day_prices_is_reported_as_price_cause_without_provider_calls(monkeypatch, tmp_path):
+    result, reason, coverage = _trend_with_real_prices(monkeypatch, tmp_path, priced=False)
+    assert result is False
+    assert reason == "supply_prices_missing"
+    assert coverage == {"target_valid": 2, "window_complete": 0, "required": 2, "expected": 2, "priced": 0}
+
+
+def test_leftover_cooldown_without_candidates_is_not_reported_as_provider_cooldown(monkeypatch, tmp_path):
+    import time as time_module
+
+    from services.update_diagnostics import diagnostic_run, supply_failure_reason
+
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    path = tmp_path / "supply.csv"
+    pd.DataFrame([{"date": "2026-12-01", "ticker": "000001", "foreign_buy": 0, "inst_buy": 0}]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data, "read_supply_backfill_history", lambda *_a, **_k: ({}, time_module.time() + 600))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda *_: pytest.fail("후보가 없다"))
+    with diagnostic_run("run"):
+        assert not init_data._backfill_institutional_trend_from_toss(
+            tickers_set={"000001"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
+        )
+        assert supply_failure_reason() == "supply_prices_missing"
+    assert _toss_events(tmp_path, "toss_backfill")[-1][1]["reason"] == "candidate_exhausted"
+
+
+def test_toss_backfill_skips_window_requests_when_priced_tickers_cannot_reach_threshold(monkeypatch, tmp_path):
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    names = [f"{i:06d}" for i in range(1, 11)]
+    pd.DataFrame({"date": "2026-12-01", "ticker": names[:5], "close": 100}).to_csv(tmp_path / "daily_prices.csv", index=False)
+    path = tmp_path / "supply.csv"
+    pd.DataFrame([{"date": "2026-12-01", "ticker": t, "foreign_buy": 0, "inst_buy": 0} for t in names]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda *_: pytest.fail("채울 수 없는 기준에 요청을 쓰지 않는다"))
+    assert not init_data._backfill_institutional_trend_from_toss(
+        tickers_set=set(names), file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
+    )

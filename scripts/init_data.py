@@ -67,6 +67,7 @@ import asyncio
 from numpy_json_encoder import NumpyEncoder
 from engine.config import config, app_config
 from engine.constants import SCREENING
+from engine.constants_market_system import TickerSymbols
 from engine.collectors import EnhancedNewsCollector
 from engine.llm_analyzer import LLMAnalyzer
 from engine.market_schedule import MarketSchedule
@@ -76,9 +77,10 @@ from services.kis_supply import collect_kis_supply
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
-    KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window,
-    valid_supply_amounts, valid_unique_supply_rows,
+    KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window, selection_universe,
+    supply_coverage, supply_coverage_ready, valid_price_tickers, valid_supply_amounts, valid_unique_supply_rows,
 )
+from services.kr_market_data_cache_service import load_csv_file
 
 from services.update_diagnostics import (
     diagnostic_run_id, read_supply_backfill_history, record_update_events, set_supply_failure,
@@ -444,7 +446,7 @@ def _backfill_institutional_trend_from_toss(
 
     target_day = expected_latest_dt.strftime("%Y-%m-%d")
     dates = selection_supply_window(target_day)
-    expected_tickers = tickers_set - {"069500"}
+    expected_tickers = selection_universe(tickers_set)
     directory = os.path.dirname(file_path) or "."
     run_id = run_id or diagnostic_run_id()
     existing = pd.DataFrame()
@@ -456,33 +458,42 @@ def _backfill_institutional_trend_from_toss(
 
     valid = valid_unique_supply_rows(existing, expected_tickers, dates)
     coverage = {ticker: set(group["date"]) for ticker, group in valid.groupby("ticker")} if not valid.empty else {}
-    threshold = math.ceil(len(expected_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE)
-    target_count = sum(target_day in days for days in coverage.values())
-    complete_count = sum(days == dates for days in coverage.values())
+    priced = valid_price_tickers(load_csv_file(directory, "daily_prices.csv", deep_copy=False), expected_tickers, target_day)
+    counts = supply_coverage(existing, expected_tickers, target_day, priced)
+    threshold, target_count, complete_count = counts["required"], counts["target_valid"], counts["window_complete"]
     attempts, retry_at = read_supply_backfill_history(directory, target_day)
+    # 유효 종가가 없는 종목은 당일 수급만 늘릴 수 있으므로 당일 행이 이미 있으면 요청하지 않는다
     candidates = sorted(
-        (ticker for ticker in expected_tickers if coverage.get(ticker, set()) != dates),
-        key=lambda ticker: (attempts.get(ticker, 0), -len(coverage.get(ticker, ())), ticker),
+        (ticker for ticker in expected_tickers if coverage.get(ticker, set()) != dates
+         and (ticker in priced or target_day not in coverage.get(ticker, ()))),
+        key=lambda ticker: (attempts.get(ticker, 0), ticker not in priced, -len(coverage.get(ticker, ())), ticker),
     )
-    remaining = deque(candidates)
+    # 유효 종가 종목이 기준보다 적으면 5거래일 기준은 백필로 채울 수 없으므로 그 요청을 쓰지 않는다
+    incomplete_priced = deque(ticker for ticker in candidates if ticker in priced) if counts["priced"] >= threshold else deque()
     missing_target = deque(ticker for ticker in candidates if target_day not in coverage.get(ticker, ()))
     attempted = set()
     collected_rows: list[dict] = []
     events = []
     consecutive_errors = 0
-    stop_reason = "candidate_exhausted"
+    # 대상 종목이 없으면 0 >= 0 으로 기준 충족처럼 보이지 않게 사유를 따로 둔다
+    stop_reason = "candidate_exhausted" if expected_tickers else "empty_universe"
     collector = TossCollector() if candidates else None
-    while remaining:
+    while True:
         if shared_state.STOP_REQUESTED:
             stop_reason = "user_stop"
+            break
+        if expected_tickers and target_count >= threshold and complete_count >= threshold:
+            stop_reason = "coverage_met"
+            break
+        if target_count < threshold and missing_target:
+            queue = missing_target
+        elif complete_count < threshold and incomplete_priced:
+            queue = incomplete_priced
+        else:
             break
         if retry_at > time.time() or getattr(collector, "cooling_down", False):
             stop_reason = "cooldown"
             break
-        if target_count >= threshold and complete_count >= threshold:
-            stop_reason = "coverage_met"
-            break
-        queue = missing_target if target_count < threshold and missing_target else remaining
         ticker = queue.popleft()
         if ticker in attempted:
             continue
@@ -506,7 +517,7 @@ def _backfill_institutional_trend_from_toss(
                 added = set(frame["date"])
                 target_count += int(target_day in added)
                 days.update(added)
-                complete_count += int(days == dates)
+                complete_count += int(ticker in priced and days == dates)
             outcome = "ok" if not frame.empty else "parse_error"
         elif ticker_rows:
             outcome = "no_missing_dates"
@@ -516,8 +527,15 @@ def _backfill_institutional_trend_from_toss(
         http_status = getattr(collector, "last_http_status", None)
         if isinstance(http_status, int):
             details["http_status"] = http_status
+        provider_code = getattr(collector, "last_provider_code", None)
+        if isinstance(provider_code, str):
+            details["provider_code"] = provider_code
+        provider_keys = getattr(collector, "last_provider_keys", None)
+        if isinstance(provider_keys, list) and provider_keys:
+            details["provider_keys"] = provider_keys
         events.append(("toss_attempt", ticker, details))
-        consecutive_errors = consecutive_errors + 1 if outcome == "provider_error" else 0
+        # [INFRA-123] 서로 다른 종목의 연속 HTTP 400 도 공급자 오류다. 404·빈 응답·파싱 실패·요청 제한은 세지 않는다
+        consecutive_errors = consecutive_errors + 1 if outcome in {"provider_error", "http_400"} else 0
         if outcome == "cooldown" or getattr(collector, "cooling_down", False):
             retry_at = time.time() + float(getattr(collector, "cooldown_remaining", 0))
             events.append(("toss_cooldown", "supply", {"retry_at_epoch": retry_at}))
@@ -537,16 +555,15 @@ def _backfill_institutional_trend_from_toss(
         record_update_events(directory, run_id, target_day, events)
         log(f"수급 Toss 백필 저장 실패: {error_type}", "ERROR")
         raise
-    final_rows = valid_unique_supply_rows(final_df, expected_tickers, dates)
-    target_count = int(final_rows["date"].eq(target_day).sum()) if not final_rows.empty else 0
-    complete_count = int(final_rows.groupby("ticker").size().eq(len(dates)).sum()) if not final_rows.empty else 0
+    counts = supply_coverage(final_df, expected_tickers, target_day, priced)
+    target_count, complete_count = counts["target_valid"], counts["window_complete"]
+    ready = supply_coverage_ready(counts)
     if shared_state.STOP_REQUESTED:
         stop_reason = "user_stop"
-    elif stop_reason == "candidate_exhausted" and target_count >= threshold and complete_count >= threshold:
+    elif stop_reason == "candidate_exhausted" and ready:
         stop_reason = "coverage_met"
     events.append(("toss_backfill", "supply", {
-        "reason": stop_reason, "target_valid": target_count, "window_complete": complete_count,
-        "expected": len(expected_tickers), "required": threshold,
+        "reason": stop_reason, **counts,
         "target_shortfall": max(0, threshold - target_count),
         "window_shortfall": max(0, threshold - complete_count),
         "attempted": len(attempted), "retry_at_epoch": retry_at,
@@ -554,16 +571,21 @@ def _backfill_institutional_trend_from_toss(
     record_update_events(directory, run_id, target_day, events)
     log(
         f"수급 Toss 백필 종료: {target_day} 당일 {target_count}/{len(expected_tickers)}, "
-        f"5거래일 {complete_count}/{len(expected_tickers)}, 기준 {threshold}, 사유 {stop_reason}",
+        f"유효 종가 5거래일 {complete_count}/{len(expected_tickers)}, 기준 {threshold}, 사유 {stop_reason}",
         "WARNING",
     )
-    success = bool(expected_tickers) and target_count >= threshold and stop_reason != "user_stop"
+    success = ready and stop_reason != "user_stop"
     if not success:
-        set_supply_failure({
+        reason = {
             "cooldown": "supply_provider_cooldown",
             "provider_errors": "supply_provider_errors",
             "user_stop": "supply_stopped",
-        }.get(stop_reason, "supply_coverage_shortfall"))
+            "empty_universe": "supply_universe_empty",
+        }.get(stop_reason, "supply_coverage_shortfall")
+        # 공급자 중단 사유는 그대로 두고, 공급자 문제가 없는데 미달이면 기준일 종가가 원인이다(수치는 coverage.priced)
+        if reason == "supply_coverage_shortfall" and counts["priced"] < threshold:
+            reason = "supply_prices_missing"
+        set_supply_failure(reason, counts)
     return success
 
 
@@ -1309,12 +1331,11 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         stocks_file = os.path.join(BASE_DIR, 'data', 'korean_stocks_list.csv')
         tickers_set = set() # 빠른 조회를 위해 set 사용
         if os.path.exists(stocks_file):
-            stocks_df = pd.read_csv(stocks_file)
-            tickers_set = set(stocks_df['ticker'].astype(str).str.zfill(6).tolist())
-            if '069500' not in tickers_set:
-                tickers_set.add('069500')
+            stocks_df = pd.read_csv(stocks_file, dtype={'ticker': str})
+            # [INFRA-123] 선정 단계와 같은 정규화·형식 검사를 거친 종목만 쓴다(기준 수가 어긋나지 않게)
+            tickers_set = selection_universe(stocks_df.get('ticker', ())) | {TickerSymbols.KODEX_200}
         else:
-            tickers_set = {'069500', '005930', '000660', '000270', '051910', '006400'}
+            tickers_set = {TickerSymbols.KODEX_200, '005930', '000660', '000270', '051910', '006400'}
         
         if target_date:
             if isinstance(target_date, str):
@@ -1327,7 +1348,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         # 마지막 개장일 확인 (주말/휴일 자동 처리)
         end_date, end_date_obj = get_last_trading_date(reference_date=target_date_obj)
         target_day = end_date_obj.strftime("%Y-%m-%d")
-        watch_tickers = tickers_set - {"069500"} or tickers_set
+        watch_tickers = selection_universe(tickers_set)
         diagnostic_events = []
         
         # 기존 데이터 로드
@@ -1492,7 +1513,6 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 log(f"[Supply Trend][pykrx] {cur_date_fmt} {metrics}", "DEBUG")
 
         record_update_events(os.path.dirname(file_path), diagnostic_id, target_day, diagnostic_events)
-        target_window = frozenset({target_day})
         if new_data_list:
             log("수급 데이터 병합 및 저장 중...", "DEBUG")
             existing_df = _merge_save_csv(pd.DataFrame(new_data_list), file_path)
@@ -1501,15 +1521,10 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             set_supply_failure("supply_stopped")
             log("⛔️ 사용자 요청으로 중단되어 수급 Toss 백필을 건너뜁니다", "WARNING")
             return False
-        target_rows = complete_supply_rows(existing_df, watch_tickers, target_window)
-        required = math.ceil(len(watch_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE)
-        full_window = selection_supply_window(target_day)
-        full_rows = complete_supply_rows(existing_df, watch_tickers, full_window)
-        full_count = full_rows["ticker"].nunique() if not full_rows.empty else 0
-        record_update_events(os.path.dirname(file_path), diagnostic_id, target_day, [
-            ("supply_coverage", "pykrx_merged", {"target_valid": len(target_rows), "window_complete": full_count,
-                                                 "required": required, "expected": len(watch_tickers)}),
-        ])
+        data_dir = os.path.dirname(file_path)
+        priced = valid_price_tickers(load_csv_file(data_dir, "daily_prices.csv", deep_copy=False), watch_tickers, target_day)
+        counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
+        record_update_events(data_dir, diagnostic_id, target_day, [("supply_coverage", "pykrx_merged", counts)])
         kis_rows = collect_kis_supply(
             os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
             lambda: shared_state.STOP_REQUESTED,
@@ -1520,10 +1535,8 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             return False
         if kis_rows:
             existing_df = _merge_save_csv(pd.DataFrame(kis_rows), file_path, repair_supply=True)
-            target_rows = complete_supply_rows(existing_df, watch_tickers, target_window)
-            full_rows = complete_supply_rows(existing_df, watch_tickers, full_window)
-            full_count = full_rows["ticker"].nunique() if not full_rows.empty else 0
-        if len(target_rows) >= required and (not full_window or full_count >= required):
+            counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
+        if supply_coverage_ready(counts):
             return True
         return _backfill_institutional_trend_from_toss(
             tickers_set=watch_tickers, file_path=file_path, expected_latest_dt=end_date_obj, run_id=diagnostic_id,

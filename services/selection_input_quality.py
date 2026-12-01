@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from os import PathLike, fspath
@@ -13,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from engine.constants import SCREENING, SUPPLY
+from engine.constants_market_system import TickerSymbols
 from engine.market_schedule import MarketSchedule
 from services.kr_market_data_cache_service import load_csv_file
 
@@ -79,7 +81,14 @@ def selection_supply_window(trade_date: str, *, roll_back_closed: bool = False) 
 
 
 def _normalize_tickers(values: pd.Series) -> pd.Series:
-    return values.astype("string").str.strip().str.zfill(6)
+    # 빈 칸이 섞여 float 로 읽힌 코드(5930.0)도 같은 종목으로 본다
+    return values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+
+
+def selection_universe(values) -> set[str]:
+    """수집 단계와 선정 단계가 함께 쓰는 대상 종목. 시장 기준 ETF(KODEX 200)는 수급 판정 대상이 아니다."""
+    tickers = _normalize_tickers(pd.Series(list(values), dtype="string"))
+    return set(tickers[tickers.str.fullmatch(r"[0-9A-Z]{6}", na=False)]) - {TickerSymbols.KODEX_200}
 
 
 def valid_supply_amounts(frame: pd.DataFrame) -> pd.Series:
@@ -107,6 +116,23 @@ def complete_supply_rows(frame: pd.DataFrame, tickers: set[str], dates: frozense
     return rows.loc[complete]
 
 
+def supply_coverage(supply: pd.DataFrame, tickers: set[str], trade_date: str, priced: set[str]) -> dict[str, int]:
+    """수집 단계의 성공 판정. 당일 수급과 유효 종가 종목의 5거래일 완전 수급을 따로 센다(선정 단계와 같은 기준)."""
+    target = valid_unique_supply_rows(supply, tickers, frozenset({trade_date}))
+    complete = complete_supply_rows(supply, priced & tickers, selection_supply_window(trade_date))
+    return {
+        "target_valid": len(target),
+        "window_complete": int(complete["ticker"].nunique()) if not complete.empty else 0,
+        "required": math.ceil(len(tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE),
+        "expected": len(tickers),
+        "priced": len(priced & tickers),
+    }
+
+
+def supply_coverage_ready(coverage: dict[str, int]) -> bool:
+    return coverage["expected"] > 0 and min(coverage["target_valid"], coverage["window_complete"]) >= coverage["required"]
+
+
 def valid_price_tickers(prices: pd.DataFrame, expected: set[str], trade_date: str) -> set[str]:
     priced: set[str] = set()
     if {"ticker", "date", "close"}.issubset(prices.columns):
@@ -121,8 +147,7 @@ def valid_price_tickers(prices: pd.DataFrame, expected: set[str], trade_date: st
 def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> SelectionInputQuality:
     directory = fspath(data_dir)
     stocks = load_csv_file(directory, "korean_stocks_list.csv", deep_copy=False)
-    tickers = _normalize_tickers(stocks.get("ticker", pd.Series(dtype="string")))
-    expected = set(tickers[tickers.str.fullmatch(r"[0-9A-Z]{6}", na=False)])
+    expected = selection_universe(stocks.get("ticker", ()))
     prices = load_csv_file(directory, "daily_prices.csv", deep_copy=False)
     priced = valid_price_tickers(prices, expected, trade_date)
     supply = load_csv_file(directory, "all_institutional_trend_data.csv", deep_copy=False)

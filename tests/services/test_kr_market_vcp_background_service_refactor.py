@@ -54,6 +54,29 @@ def test_run_vcp_background_pipeline_blocks_stale_inputs(monkeypatch, tmp_path, 
     assert synced == []
 
 
+def test_supply_failure_message_names_price_cause_and_counts(monkeypatch, tmp_path):
+    """[INFRA-123] 종가 부족을 수급 공급자 문제처럼 보이지 않게 사유와 수치를 함께 보인다."""
+    from services.update_diagnostics import diagnostic_run, set_supply_failure
+
+    def fail(target_date=None):
+        set_supply_failure("supply_prices_missing", {
+            "target_valid": 1706, "window_complete": 0, "required": 1797, "expected": 1996, "priced": 0,
+        })
+        return False
+
+    monkeypatch.setattr(init_data, "create_institutional_trend", fail)
+    monkeypatch.setattr(init_data, "create_daily_prices", lambda target_date=None: True)
+    status: dict = {}
+    with diagnostic_run(None):  # 사유를 이 테스트 안에만 둔다
+        run_vcp_background_pipeline(target_date=None, max_stocks=None, status_state=status,
+                                    logger=logging.getLogger("test.vcp_background"))
+    assert status["status"] == "error"
+    assert status["message"] == (
+        "실패: 수급 데이터 수집 실패 (기준일 유효 종가 부족: "
+        "당일 1706/1996, 유효 종가 5거래일 0/1996, 기준 1797)"
+    )
+
+
 def test_run_vcp_background_pipeline_does_not_start_without_saved_inputs(monkeypatch, tmp_path):
     status, synced = _run(monkeypatch, tmp_path, create_result=True, latest_signals=[], failed_input="부분 수급")
     assert status["status"] == "error"

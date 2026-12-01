@@ -756,9 +756,9 @@ def test_selection_quality_and_blocked_reason_after_successful_supply(monkeypatc
     )
     assert calls == (["vcp", "ai", "jongga"] if complete else [])
     assert failures == ([] if complete else [
-        ("VCP Signals", "blocked_selection_quality"),
-        ("AI Analysis", "blocked_vcp"),
-        ("AI Jongga V2", "blocked_selection_quality"),
+        ("VCP Signals", "blocked_selection_quality", None),
+        ("AI Analysis", "blocked_vcp", None),
+        ("AI Jongga V2", "blocked_selection_quality", None),
     ])
 
 
@@ -775,11 +775,13 @@ def test_manual_failure_reason_is_available_in_status_and_history(tmp_path):
     shared = types.SimpleNamespace(STOP_REQUESTED=False)
     assert start_update(items_list=["Institutional Trend", "VCP Signals"], shared_state=shared, **options)
     run = shared.LOCAL_RUN_START_TIME
-    update_item_status(name="Institutional Trend", status_code="error", reason="supply_coverage_shortfall", start_time=run, **options)
+    coverage = {"target_valid": 1706, "window_complete": 1664, "required": 1797, "expected": 1996}
+    update_item_status(name="Institutional Trend", status_code="error", reason="supply_coverage_shortfall",
+                       coverage=coverage, start_time=run, **options)
     update_item_status(name="VCP Signals", status_code="error", reason="blocked_supply", start_time=run, **options)
     status = load_update_status(update_status_file=path, logger=_noop_logger())
     assert status["items"] == [
-        {"name": "Institutional Trend", "status": "error", "reason": "supply_coverage_shortfall"},
+        {"name": "Institutional Trend", "status": "error", "reason": "supply_coverage_shortfall", "coverage": coverage},
         {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
     ]
     with sqlite3.connect(directory / "update_diagnostics.db") as db:
@@ -808,3 +810,38 @@ def test_manual_diagnostic_marks_status_file_write_failure(monkeypatch, tmp_path
     with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
         event = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'manual_step'").fetchone()[0])
     assert (event["status"], event["status_saved"]) == ("done", 0)
+
+
+def test_supply_failure_reason_and_counts_reach_status_and_block_analysis(monkeypatch, tmp_path):
+    import sys
+
+    from services import common_update_service as service
+    from services.update_diagnostics import diagnostic_run, set_supply_failure
+
+    coverage = {"target_valid": 1706, "window_complete": 1664, "required": 1797, "expected": 1996}
+
+    def failing_supply(*, update_item_status, **_):
+        set_supply_failure("supply_provider_errors", coverage)
+        update_item_status("Institutional Trend", "error")
+        return False
+
+    fake_scripts = types.ModuleType("scripts")
+    fake_scripts.init_data = types.SimpleNamespace(BASE_DIR=str(tmp_path))
+    monkeypatch.setitem(sys.modules, "scripts", fake_scripts)
+    monkeypatch.setattr(service, "run_institutional_trend_step", failing_supply)
+    monkeypatch.setattr(service, "run_vcp_signals_step", lambda **_: pytest.fail("analysis must not start"))
+    monkeypatch.setattr(service, "run_ai_jongga_v2_step", lambda **_: pytest.fail("analysis must not start"))
+    failures = []
+    with diagnostic_run("run"):
+        service.run_background_update_pipeline(
+            target_date="2026-12-01", selected_items=["Institutional Trend", "VCP Signals", "AI Analysis", "AI Jongga V2"],
+            force=True, update_item_status=lambda *_: None, finish_update=lambda: None,
+            update_failed_item=lambda *item: failures.append(item),
+            shared_state=types.SimpleNamespace(STOP_REQUESTED=False), logger=_noop_logger(),
+        )
+    assert failures == [
+        ("Institutional Trend", "supply_provider_errors", coverage),
+        ("VCP Signals", "blocked_supply", None),
+        ("AI Analysis", "blocked_vcp", None),
+        ("AI Jongga V2", "blocked_supply", None),
+    ]

@@ -143,7 +143,8 @@ it('최근 수동 실행의 성공, 직접 실패, 보류를 카드에 각각 �
         update_status: { isRunning: false } }
     : { isRunning: false, items: [
       { name: names[0], status: 'done' },
-      { name: names[1], status: 'error', reason: 'supply_coverage_shortfall' },
+      { name: names[1], status: 'error', reason: 'supply_provider_errors',
+        coverage: { target_valid: 1706, window_complete: 1664, required: 1797, expected: 1996, priced: 1990 } },
       { name: names[2], status: 'error', reason: 'blocked_supply' },
     ] });
 
@@ -152,7 +153,11 @@ it('최근 수동 실행의 성공, 직접 실패, 보류를 카드에 각각 �
   expect(done.querySelector('.fa-check')).not.toBeNull();
   expect(done.closest('.text-emerald-400')).not.toBeNull();
   expect(screen.getByText('업데이트 실패')).toBeInTheDocument();
-  expect(screen.getByText('기준일 유효 수급 종목 수가 수집 기준에 미달했습니다.')).toBeInTheDocument();
+  expect(screen.getByText('공급자 오류가 연속 발생해 보완 수집을 중단했습니다.')).toBeInTheDocument();
+  expect(screen.getByText('당일 수급 1,706/1,996')).toBeInTheDocument();
+  expect(screen.getByText('유효 종가 5거래일 수급 1,664/1,996')).toBeInTheDocument();
+  expect(screen.getByText('기준 1,797')).toBeInTheDocument();
+  expect(screen.getByText('유효 종가 종목 1,990')).toBeInTheDocument();
   expect(screen.getByText('실행 보류')).toBeInTheDocument();
   expect(screen.getByText('기관·외국인 수급 수집 실패로 실행하지 않았습니다.')).toBeInTheDocument();
 });

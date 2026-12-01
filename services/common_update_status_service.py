@@ -639,6 +639,7 @@ def update_item_status(
     logger,
     start_time: str | None = None,
     reason: str | None = None,
+    coverage: dict[str, int] | None = None,
 ) -> None:
     """아이템 상태 업데이트. start_time 이 주어지면 그 실행이 아직 상태의 주인일 때만 쓴다."""
     with update_lock, _status_file_lock(update_status_file, logger):
@@ -654,6 +655,10 @@ def update_item_status(
                     item.pop("reason", None)
                 else:
                     item["reason"] = reason
+                if coverage is None:
+                    item.pop("coverage", None)
+                else:
+                    item["coverage"] = coverage
                 if status_code == "running":
                     status["currentItem"] = name
                 break
@@ -664,7 +669,7 @@ def update_item_status(
         record_update_events(os.path.dirname(update_status_file) or ".", start_time, "", [
             ("manual_step", name, {
                 "status": status_code, "reason": reason or ("step_failed" if status_code == "error" else ""),
-                "status_saved": int(saved),
+                "status_saved": int(saved), **(coverage or {}),
             }),
         ])
 

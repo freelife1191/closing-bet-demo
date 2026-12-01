@@ -24,7 +24,9 @@ from services.common_update_pipeline_steps import (
     run_vcp_signals_step,
 )
 from services.selection_input_quality import SelectionInputShortfall, require_selection_inputs
-from services.update_diagnostics import diagnostic_run_id, record_update_events, supply_failure_reason
+from services.update_diagnostics import (
+    diagnostic_run_id, record_update_events, supply_failure_coverage, supply_failure_reason,
+)
 
 
 DEFAULT_UPDATE_ITEMS = [
@@ -87,12 +89,12 @@ def run_background_update_pipeline(
     shared_state: Any,
     logger: Any,
     load_update_status: Callable[[], dict] | None = None,
-    update_failed_item: Callable[[str, str], None] | None = None,
+    update_failed_item: Callable[[str, str, dict | None], None] | None = None,
 ) -> None:
     """백그라운드에서 순차적으로 데이터 업데이트 실행."""
-    def fail_item(name: str, reason: str) -> None:
+    def fail_item(name: str, reason: str, coverage: dict | None = None) -> None:
         if update_failed_item is not None:
-            update_failed_item(name, reason)
+            update_failed_item(name, reason, coverage)
         else:
             update_item_status(name, "error")
 
@@ -138,7 +140,8 @@ def run_background_update_pipeline(
                 target_date=target_date,
                 force=force,
                 update_item_status=lambda name, status: (
-                    fail_item(name, supply_failure_reason()) if status == "error" else update_item_status(name, status)
+                    fail_item(name, supply_failure_reason(), supply_failure_coverage())
+                    if status == "error" else update_item_status(name, status)
                 ),
                 shared_state=shared_state,
                 logger=logger,

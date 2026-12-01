@@ -373,3 +373,33 @@ def test_toss_investor_trend_reports_sanitized_failure_category(monkeypatch, sta
     assert collector.get_investor_trend("005930") is None
     assert collector.last_request_outcome == outcome
     assert collector.last_http_status == status
+
+
+@pytest.mark.parametrize("payload,code,keys", [
+    ({"error": {"code": "INVALID_PRODUCT", "message": "secret-ish text"}}, "INVALID_PRODUCT",
+     ["error", "error.code", "error.message"]),
+    ({"errorCode": "E-400"}, "E-400", ["errorCode"]),
+    # 코드 위치를 모르는 본문도 키 경로만 남기고 값·원문은 버린다
+    ({"resultCode": "R1", "has space": "x", "msg": "secret-ish text"}, None, ["msg", "resultCode"]),
+    ({"code": "has spaces not a code"}, None, ["code"]),
+    (["not", "a", "dict"], None, []),
+    (None, None, []),
+])
+def test_toss_http_400_keeps_only_code_shaped_provider_error(monkeypatch, payload, code, keys):
+    from types import SimpleNamespace
+
+    collector = TossCollector()
+
+    def decode():
+        if payload is None:
+            raise ValueError("not json")
+        return payload
+
+    monkeypatch.setattr(collector.session, "get", lambda *a, **k: SimpleNamespace(status_code=400, headers={}, json=decode))
+    assert collector.get_investor_trend("005930") is None
+    assert (collector.last_request_outcome, collector.last_provider_code) == ("http_400", code)
+    assert collector.last_provider_keys == keys
+    monkeypatch.setattr(collector.session, "get", lambda *a, **k: SimpleNamespace(
+        status_code=200, headers={}, json=lambda: {"result": {"body": []}}))
+    collector.get_investor_trend("005930")
+    assert (collector.last_provider_code, collector.last_provider_keys) == (None, [])

@@ -67,12 +67,27 @@ interface UpdateItem {
   name: string;
   status: 'pending' | 'running' | 'done' | 'error' | 'cancelled';
   reason?: string;
+  coverage?: SupplyCoverage;
+}
+
+interface SupplyCoverage {
+  target_valid: number;
+  window_complete: number;
+  required: number;
+  expected: number;
+  priced?: number;
+}
+
+function formatCount(value?: number): string {
+  return typeof value === 'number' ? value.toLocaleString() : '-';
 }
 
 const UPDATE_REASONS: Record<string, string> = {
-  supply_coverage_shortfall: '기준일 유효 수급 종목 수가 수집 기준에 미달했습니다.',
+  supply_coverage_shortfall: '기준일 수급 또는 유효 종가 종목의 5거래일 수급이 수집 기준에 미달했습니다.',
   supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 수급이 부족합니다.',
   supply_provider_errors: '공급자 오류가 연속 발생해 보완 수집을 중단했습니다.',
+  supply_universe_empty: '대상 종목 목록이 비어 있어 수급 기준을 판정할 수 없습니다. 종목 목록을 먼저 수집하세요.',
+  supply_prices_missing: '기준일 유효 종가 종목이 부족해 5거래일 수급 기준을 충족할 수 없습니다. 일별 주가의 기준일 자료를 확인하세요.',
   supply_stopped: '사용자 요청으로 수급 수집이 중단되었습니다.',
   supply_collection_error: '수급 수집 또는 저장 중 오류가 발생했습니다.',
   supply_collection_failed: '기준일 유효 수급을 충분히 확보하지 못했거나 수급 수집 중 오류가 발생했습니다.',
@@ -100,6 +115,14 @@ function UpdateOutcome({ item }: { item?: UpdateItem }) {
     <div className={`mb-4 text-sm ${tone}`}>
       <span><i aria-hidden="true" className={`fas ${icon} mr-1.5`} />{label}</span>
       {reason && <p className="mt-1 text-xs">{reason}</p>}
+      {item.coverage && (
+        <ul className="mt-1 text-xs">
+          <li>당일 수급 {formatCount(item.coverage.target_valid)}/{formatCount(item.coverage.expected)}</li>
+          <li>유효 종가 5거래일 수급 {formatCount(item.coverage.window_complete)}/{formatCount(item.coverage.expected)}</li>
+          {item.coverage.priced !== undefined && <li>유효 종가 종목 {formatCount(item.coverage.priced)}</li>}
+          <li>기준 {formatCount(item.coverage.required)}</li>
+        </ul>
+      )}
     </div>
   );
 }

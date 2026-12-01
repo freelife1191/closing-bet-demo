@@ -7,6 +7,7 @@ Engine - Toss Securities Collector (토스증권 데이터 수집기)
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime
 from typing import Any
@@ -26,6 +27,28 @@ from engine.toss_collector_parsers import (
 
 
 logger = logging.getLogger(__name__)
+_PROVIDER_CODE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+
+
+def _provider_error(response: Any) -> tuple[str | None, list[str]]:
+    """오류 본문에서 코드 형식인 값과 키 경로만 꺼낸다. 본문 원문·메시지·다른 값은 남기지 않는다.
+
+    키 경로는 실제 400 본문의 구조가 확인되지 않아([INFRA-123]) 코드 위치를 다음 실패에서 확인하려고 남긴다.
+    """
+    try:
+        payload = response.json()
+    except Exception:
+        return None, []
+    if not isinstance(payload, dict):
+        return None, []
+    error = payload.get("error")
+    nested = error if isinstance(error, dict) else {}
+    keys = [str(key) for key in payload] + [f"error.{key}" for key in nested]
+    keys = sorted(key for key in keys if _PROVIDER_CODE.fullmatch(key))[:12]
+    for value in (nested.get("errorCode"), nested.get("code"), payload.get("errorCode"), payload.get("code")):
+        if isinstance(value, str) and _PROVIDER_CODE.fullmatch(value):
+            return value, keys
+    return None, keys
 
 
 class TossCollector:
@@ -50,6 +73,8 @@ class TossCollector:
         self._retry_deadline = 0.0
         self.last_request_outcome = "no_data"
         self.last_http_status: int | None = None
+        self.last_provider_code: str | None = None
+        self.last_provider_keys: list[str] = []
 
     @property
     def cooling_down(self) -> bool:
@@ -77,6 +102,8 @@ class TossCollector:
 
         self.last_request_outcome = "provider_error"
         self.last_http_status = None
+        self.last_provider_code = None
+        self.last_provider_keys = []
         if self.cooling_down:
             self.last_request_outcome = "cooldown"
             return None
@@ -112,6 +139,8 @@ class TossCollector:
 
                 if response.status_code in (400, 404):
                     self.last_request_outcome = "no_data" if response.status_code == 404 else "http_400"
+                if response.status_code == 400:
+                    self.last_provider_code, self.last_provider_keys = _provider_error(response)
                 if response.status_code not in [404, 400]:
                     logger.warning("토스증권 API 상태 오류: HTTP %s", response.status_code)
                 else:

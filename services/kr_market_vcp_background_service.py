@@ -15,6 +15,17 @@ from typing import Any
 
 from engine.constants import SCREENING
 from services.selection_input_quality import KST, require_selection_inputs
+from services.update_diagnostics import supply_failure_coverage, supply_failure_reason
+
+# 자료 상태 화면(data-status)의 사유 문구와 같은 원인을 짧게 적는다
+_SUPPLY_FAILURE_CAUSES = {
+    "supply_prices_missing": "기준일 유효 종가 부족",
+    "supply_universe_empty": "대상 종목 목록 없음",
+    "supply_provider_errors": "공급자 오류 연속 발생",
+    "supply_provider_cooldown": "공급자 요청 제한 대기",
+    "supply_stopped": "사용자 중단",
+    "supply_coverage_shortfall": "수집 기준 미달",
+}
 
 
 def _set_vcp_status(status_state: dict[str, Any], **kwargs: Any) -> None:
@@ -33,6 +44,17 @@ def _count_signals_for_date(base_dir: str, target_date: str) -> int:
         pass
     with open(os.path.join(base_dir, "data", "signals_log.csv"), encoding="utf-8-sig", newline="") as handle:
         return sum(row.get("signal_date") == target_date for row in csv.DictReader(handle))
+
+
+def _supply_failure_message() -> str:
+    """수급 단계가 남긴 사유와 수치로 실패 문구를 만든다. 사유가 없으면 일반 문구를 쓴다."""
+    cause = _SUPPLY_FAILURE_CAUSES.get(supply_failure_reason())
+    counts = supply_failure_coverage() or {}
+    if {"target_valid", "window_complete", "required", "expected"} <= counts.keys():
+        detail = (f"당일 {counts['target_valid']}/{counts['expected']}, "
+                  f"유효 종가 5거래일 {counts['window_complete']}/{counts['expected']}, 기준 {counts['required']}")
+        cause = f"{cause or '수집 기준 미달'}: {detail}"
+    return f"수급 데이터 수집 실패 ({cause})" if cause else "수급 데이터 수집 실패"
 
 
 def run_vcp_background_pipeline(
@@ -76,7 +98,7 @@ def run_vcp_background_pipeline(
         _set_vcp_status(status_state, message="수급 데이터 분석 중...")
         logger.info("[VCP Screener] 기관/외인 수급 데이터 업데이트")
         if init_data.create_institutional_trend(target_date=target_date) is False:
-            raise RuntimeError("수급 데이터 수집 실패")
+            raise RuntimeError(_supply_failure_message())
         _set_vcp_status(status_state, progress=50)
 
         quality = require_selection_inputs(os.path.join(init_data.BASE_DIR, "data"), target_date)

@@ -79,7 +79,7 @@ def start_update(items_list):
     )
 
 
-def update_item_status(name, status_code, start_time=None, *, reason=None):
+def update_item_status(name, status_code, start_time=None, *, reason=None, coverage=None):
     """아이템 상태 업데이트."""
     update_item_status_impl(
         name=name,
@@ -89,6 +89,7 @@ def update_item_status(name, status_code, start_time=None, *, reason=None):
         logger=logger,
         start_time=start_time,
         reason=reason,
+        coverage=coverage,
     )
 
 
@@ -121,7 +122,9 @@ def run_background_update(target_date, selected_items=None, force=False):
             selected_items=selected_items,
             force=bool(force),
             update_item_status=lambda name, status_code: update_item_status(name, status_code, start_time=run_start_time),
-            update_failed_item=lambda name, reason: update_item_status(name, "error", start_time=run_start_time, reason=reason),
+            update_failed_item=lambda name, reason, coverage=None: update_item_status(
+                name, "error", start_time=run_start_time, reason=reason, coverage=coverage,
+            ),
             finish_update=lambda: finish_update(start_time=run_start_time),
             shared_state=shared_state,
             logger=logger,
