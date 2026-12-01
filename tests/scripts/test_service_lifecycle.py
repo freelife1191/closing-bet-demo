@@ -320,3 +320,49 @@ def test_code_and_scripts_never_name_the_production_domain() -> None:
         str(path.relative_to(ROOT)) for path in targets if demo.group(1) in path.read_text(encoding="utf-8")
     ]
     assert offenders == []
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "expected"),
+    [
+        ("", ["stop", "build", "restart"]),
+        ("stop", ["stop"]),
+        ("build", ["stop", "build"]),
+        ("restart", ["stop", "build", "restart"]),
+    ],
+)
+def test_systemd_restart_builds_production_frontend_before_starting_services(
+    tmp_path: Path, fail_at: str, expected: list[str],
+) -> None:
+    project = _fixture(tmp_path)
+    shutil.copy2(ROOT / "restart_prod.sh", project / "restart_prod.sh")
+    trace = tmp_path / "trace"
+    _command(project, "systemctl", """
+import os, sys
+assert sys.argv[1] == '--user'
+action = sys.argv[2]
+assert sys.argv[3:] == (
+    ['closing-bet-frontend.service'] if action == 'stop' else
+    ['closing-bet-backend.service', 'closing-bet-frontend.service']
+)
+with open(os.environ['TRACE'], 'a') as trace:
+    trace.write(action + '\\n')
+sys.exit(17 if action == os.environ['FAIL_AT'] else 0)
+""")
+    _command(project, "node", """
+import os, sys
+from pathlib import Path
+assert Path.cwd() == Path(os.environ['PROJECT']) / 'frontend'
+assert sys.argv[1:] == ['scripts/run-next.js', 'build']
+with open(os.environ['TRACE'], 'a') as trace:
+    trace.write('build\\n')
+sys.exit(17 if os.environ['FAIL_AT'] == 'build' else 0)
+""")
+    result = subprocess.run(
+        ["bash", str(project / "restart_prod.sh")], cwd=tmp_path,
+        env={**os.environ, "PATH": f"{project / 'bin'}:{os.environ['PATH']}",
+             "TRACE": str(trace), "PROJECT": str(project), "FAIL_AT": fail_at},
+        capture_output=True, text=True, check=False,
+    )
+    assert trace.read_text().splitlines() == expected
+    assert result.returncode == (17 if fail_at else 0)

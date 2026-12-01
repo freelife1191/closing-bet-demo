@@ -10,7 +10,13 @@ Codex 응답은 생성이 끝난 뒤 기존 대화 스트림으로 전달됩니�
 
 관리자 설정의 **AI 공급자 연결**에서 서버 Codex 로그인 상태와 Claude 프로젝트 키 설정 여부를 확인하고 Codex 배정·추론 강도·VCP 모델을 저장할 수 있습니다. 배정 해제는 해당 기능의 사용 경로를 바꿉니다. CLI 로그인·로그아웃은 서버 서비스 계정에서 관리합니다.
 
-운영 서버(`close.highvalue.kr`)는 `./restart_all.sh` 와 `./stop_all.sh` 로만 두 서비스를 관리합니다.
+## systemd 사용자 서비스로 운영하는 경우
+
+`closing-bet-backend.service`와 `closing-bet-frontend.service`가 사용하는 체크아웃에서 최신 소스와 필요한 의존성을 먼저 준비한 뒤 `./restart_prod.sh`를 실행합니다. 이 스크립트는 프런트엔드를 중지하고 Next.js 운영 빌드를 새로 만든 뒤 두 서비스를 재시작합니다. 빌드 동안 프런트엔드는 내려가며, 실패하면 두 서비스의 재시작을 건너뜁니다. 이 경우 프런트엔드는 중지된 상태이므로 `logs/frontend.log`에서 오류를 해결한 뒤 스크립트를 다시 실행합니다.
+
+## 저장소 스크립트로 직접 운영하는 경우
+
+`./restart_all.sh`와 `./stop_all.sh`로 두 서비스를 관리합니다.
 앞단의 Caddy 가 `localhost:3500` 으로 리버스 프록시합니다. macOS 개발 머신과 같은 경로이며,
 스크립트에는 플랫폼을 가르는 분기가 없습니다. 갈리는 것은 `.env` 의 `NEXT_MODE` 하나입니다(아래
 「Next 를 production 으로 돌리기」).
