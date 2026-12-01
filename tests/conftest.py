@@ -18,6 +18,7 @@ import sys
 import errno
 import socket
 import asyncio
+import importlib
 import inspect
 import shutil
 import tempfile
@@ -204,9 +205,16 @@ _FILE_ROOTED_MODULES = (
     "engine.market_schedule",
     "services.paper_trading",
     "services.kr_market_realtime_price_cache",
-    # 루트 .env 를 읽는 AI 설정 스냅샷(read_ai_settings)이 개발자 PC 의 실제 설정을 보지 않게 한다
-    "services.common_env_service",
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_supply_failure():
+    """수급 실패 사유·수치 ContextVar 가 다음 테스트로 넘어가지 않게 한다([INFRA-123])."""
+    from services.update_diagnostics import diagnostic_run
+
+    with diagnostic_run(None):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -225,6 +233,10 @@ def _isolate_repo_writes(tmp_path, tmp_path_factory, monkeypatch):
         if module is not None:
             relative = Path(module.__file__).resolve().relative_to(PROJECT_ROOT)
             monkeypatch.setattr(module, "__file__", str(fake_root / relative))
+    # 루트 .env 를 읽는 AI 설정 스냅샷(read_ai_settings)이 개발자 PC 의 실제 설정·키를 보지 않게 한다.
+    # 지연 import 되는 모듈이고 .env 읽기는 세션 끝 검사가 잡지 못하므로 처음 쓰는 테스트 전에 불러 둔다
+    env_service = importlib.import_module("services.common_env_service")
+    monkeypatch.setattr(env_service, "__file__", str(fake_root / "services" / "common_env_service.py"))
     steps = sys.modules.get("services.common_update_pipeline_steps")
     if steps is not None:
         # [INFRA-106] stale 검증이 기대 날짜 없이도 출력 파일을 읽으므로 저장소 data/ 를 보지 않게 한다
