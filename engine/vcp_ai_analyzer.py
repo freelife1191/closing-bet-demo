@@ -27,7 +27,7 @@ from engine.vcp_ai_analyzer_helpers import (
     is_low_quality_recommendation,
     parse_json_response,
 )
-from engine.vcp_claude_analysis import analyze_with_claude
+from engine.vcp_claude_analysis import analyze_with_claude, analyze_with_codex
 from engine.vcp_ai_provider_init_helpers import (
     drop_removed_providers,
     init_gemini_client,
@@ -90,7 +90,7 @@ _VCP_SETTING_KEYS = (
     "VCP_AI_PROVIDERS", "VCP_SECOND_PROVIDER", "VCP_GPT_MODEL",
     "VCP_GPT_REASONING_EFFORT", "VCP_GPT_FALLBACK_MODEL",
     "VCP_GPT_FALLBACK_REASONING_EFFORT", "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY", "VCP_CLAUDE_MODEL", "VCP_CLAUDE_EFFORT",
+    "ANTHROPIC_API_KEY", "VCP_CLAUDE_MODEL", "VCP_CLAUDE_EFFORT", "ADMIN_CODEX_VCP_ENABLED", "ADMIN_CODEX_VCP_MODEL", "ADMIN_CODEX_EFFORT",
 )
 
 
@@ -109,22 +109,35 @@ class VCPMultiAIAnalyzer:
         settings = _VCPSettings(read_ai_settings() if settings is None else settings)
         providers = settings.get("VCP_AI_PROVIDERS", "gemini,gpt").split(",")
         self.providers = drop_removed_providers(normalize_provider_list(providers), logger)
+        use_codex = settings.get("ADMIN_CODEX_VCP_ENABLED", "").strip().lower() == "true"
+        if use_codex:
+            self.providers = ["codex"]
         configured_second_provider = normalize_provider_name(settings.get("VCP_SECOND_PROVIDER", "gpt"))
 
         logger.info(f"VCP MultiAI 분석기 초기화: {self.providers}")
 
-        self.gpt_profile = resolve_openai_profile("vcp", settings)
+        if use_codex:
+            from engine.openai_profiles import OpenAIProfile
+
+            codex_model = settings.get("ADMIN_CODEX_VCP_MODEL", "").strip()
+            if not codex_model:
+                raise ValueError("VCP Codex 분석에는 ADMIN_CODEX_VCP_MODEL 설정이 필요합니다.")
+            self.gpt_profile = OpenAIProfile(codex_model, settings.get("ADMIN_CODEX_EFFORT") or "medium")
+        else:
+            self.gpt_profile = resolve_openai_profile("vcp", settings)
         self.gpt_fallback_profile = resolve_openai_profile("vcp_fallback", settings)
         self.gemini_client = init_gemini_client(self.providers, app_config, logger)
         self.gpt_client = init_gpt_client(
             self.providers, app_config, logger, api_key_override=settings.get("OPENAI_API_KEY", "")
         )
-        self.zai_client = init_zai_client(app_config, logger)
+        self.zai_client = None if use_codex else init_zai_client(app_config, logger)
 
         self._claude_key = settings.get("ANTHROPIC_API_KEY", "").strip()
         self.claude_profile = resolve_claude_profile("vcp", settings) if "claude" in self.providers else None
         # 재분석도 이 공급자와 프로파일을 기준으로 캐시를 판정한다.
-        if "claude" in self.providers and "gpt" not in self.providers:
+        if use_codex:
+            self.second_provider = "codex"
+        elif "claude" in self.providers and "gpt" not in self.providers:
             self.second_provider = "claude" if self._claude_key else None
             if not self.second_provider:
                 logger.warning("ANTHROPIC_API_KEY가 설정되지 않아 Claude VCP 분석을 건너뜁니다.")
@@ -709,10 +722,20 @@ class VCPMultiAIAnalyzer:
             return None
         return await analyze_with_claude({**stock_data, "name": stock_name}, self._claude_key, self.claude_profile, client)
 
+    async def _analyze_with_codex(
+        self, stock_name: str, stock_data: Dict, prompt: str | None = None,
+    ) -> Dict | None:
+        return await analyze_with_codex({**stock_data, "name": stock_name}, self.gpt_profile.model, self.gpt_profile.effort)
+
     async def analyze_stock(self, stock_name: str, stock_data: Dict, *, claude_client: httpx.AsyncClient | None = None) -> Dict:
         """단일 종목 멀티 AI 분석 (Gemini + GPT 동시 실행 - 병렬 처리)"""
         self._expire_session_blocks()
         try:
+            second = self._analyze_with_gpt
+            if self.second_provider == "claude":
+                second = partial(self._analyze_with_claude, client=claude_client)
+            elif self.second_provider == "codex":
+                second = self._analyze_with_codex
             return await orchestrate_stock_analysis_impl(
                 stock_name=stock_name,
                 stock_data=stock_data,
@@ -720,8 +743,7 @@ class VCPMultiAIAnalyzer:
                 second_provider=self.second_provider,
                 build_prompt_fn=self._build_vcp_prompt,
                 analyze_with_gemini_fn=self._analyze_with_gemini,
-                analyze_with_gpt_fn=(partial(self._analyze_with_claude, client=claude_client)
-                                     if self.second_provider == "claude" else self._analyze_with_gpt),
+                analyze_with_gpt_fn=second,
                 logger=logger,
             )
         finally:
@@ -1095,6 +1117,8 @@ class VCPMultiAIAnalyzer:
         """여러 종목 일괄 분석 (완전 병렬 처리 + 진행률 로그)"""
         total = len(stocks)
         concurrency = getattr(app_config, 'ANALYSIS_LLM_CONCURRENCY', 2)
+        if getattr(self, "second_provider", None) == "codex":
+            concurrency = 1
         logger.info(f"VCP AI 일괄 분석 시작: 총 {total}개 종목 (Concurrency: {concurrency})")
 
         run_batch = partial(analyze_batch_with_limit_impl, stocks=stocks, concurrency=concurrency, logger=logger)
@@ -1115,6 +1139,8 @@ class VCPMultiAIAnalyzer:
             available.append('gpt')
         if getattr(self, "second_provider", None) == "claude":
             available.append("claude")
+        if getattr(self, "second_provider", None) == "codex":
+            available.append("codex")
         if getattr(self, "zai_client", None):
             available.append('zai')
         return available

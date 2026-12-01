@@ -18,7 +18,9 @@ from flask import Response, current_app, g, jsonify, request, stream_with_contex
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from app.routes.route_execution import execute_json_route as _execute_json_route
+from app.routes.route_guards import require_admin
 from engine.constants import CHATBOT_JSON_MAX_BYTES, PERSONAL_CHAT_MESSAGE_MAX_BYTES
+from services.admin_helpers import is_admin_email
 from services.kr_market_chatbot_quota_helpers import requires_chatbot_model_response
 from services.personal_plan_chat import PersonalPlanBackend, PersonalPlanTurn, PersonalPlanUnavailable, personal_plan_store
 from services.kr_market_chatbot_service import (
@@ -34,6 +36,10 @@ from services.kr_market_chatbot_service import (
     resolve_chatbot_usage_context,
     stream_chatbot_response,
 )
+
+def _admin_codex_enabled(settings: Any) -> bool:
+    return settings.get('ADMIN_CODEX_CHAT_ENABLED', '').strip().lower() == 'true' and is_admin_email(g.get('user_email'))
+
 
 def _build_chatbot_activity_logger(logger: Any) -> Callable[..., None]:
     activity_logger_instance: Any | None = None
@@ -243,17 +249,22 @@ def _register_chatbot_stream_route(
                 else:
                     personal_cleanup.enter_context(_personal_write_lock(owner_id))
             if source == 'server':
-                ai_settings = AISettingsSnapshot(read_ai_settings())
+                server_settings = read_ai_settings()
+                if _admin_codex_enabled(server_settings):
+                    server_settings['CHATBOT_AI_PROVIDER'] = 'codex'
+                ai_settings = AISettingsSnapshot(server_settings)
             elif personal is None:
                 ai_settings = AISettingsSnapshot({}, personal_command=True)
             else:
                 ai_settings = AISettingsSnapshot({'CHATBOT_AI_PROVIDER': 'openai'}, personal.access_token,
                                                  personal.model, personal.validate, personal.pause)
             chatbot_provider = ai_settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
+            if chatbot_provider == 'codex' and not _admin_codex_enabled(ai_settings):
+                return jsonify({'error': '운영자 전용 Codex 채팅입니다.'}), 403
             project_key = {'openai': 'OPENAI_API_KEY', 'claude': 'ANTHROPIC_API_KEY'}.get(chatbot_provider)
-            if chatbot_provider == 'claude' and has_files:
-                return jsonify({'error': 'Claude 프로젝트 채팅은 텍스트만 지원합니다. 첨부 파일을 제거해 주세요.'}), 415
-            use_free_tier, quota_error = (False, None) if source == 'personal_plan' else check_chatbot_quota_guard(
+            if chatbot_provider in {'claude', 'codex'} and has_files:
+                return jsonify({'error': '현재 AI 채팅은 텍스트만 지원합니다. 첨부 파일을 제거해 주세요.'}), 415
+            use_free_tier, quota_error = (False, None) if source == 'personal_plan' or chatbot_provider == 'codex' else check_chatbot_quota_guard(
                 user_api_key=user_api_key,
                 usage_key=usage_key,
                 max_free_usage=max_free_usage,
@@ -380,6 +391,21 @@ def _register_chatbot_core_routes(
 
 
 def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
+    @kr_bp.route("/chatbot/provider-status", methods=["GET"])
+    @require_admin
+    def kr_chatbot_provider_status():
+        from engine.codex_subscription import codex_login_status
+        from engine.openai_profiles import read_ai_settings
+
+        settings = read_ai_settings()
+        response = jsonify({
+            "codex": codex_login_status(),
+            "claude": "configured" if settings.get("ANTHROPIC_API_KEY", "").strip() else "unconfigured",
+            "antigravity": "unsupported",
+        })
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @kr_bp.route("/chatbot/models", methods=["GET"])
     def kr_chatbot_models():
         def _handler():
@@ -387,6 +413,8 @@ def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
             from engine.openai_profiles import read_ai_settings, resolve_claude_profile, resolve_openai_profile
             settings = read_ai_settings()
             provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
+            if _admin_codex_enabled(settings):
+                return jsonify({'models': ['codex'], 'current': 'codex', 'supports_attachments': False})
             if provider == 'claude':
                 model = resolve_claude_profile('chat', settings).model
                 return jsonify({'models': [model], 'current': model, 'supports_attachments': False})

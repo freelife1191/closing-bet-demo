@@ -128,6 +128,7 @@ def _read_env_lines(env_path: str) -> list[str]:
 EDITABLE_ENV_KEYS = frozenset(
     {
         *AI_SETTING_CHOICES,
+        "ADMIN_CODEX_VCP_MODEL",
         "DISCORD_WEBHOOK_URL",
         "EMAIL_RECIPIENTS",
         "GOOGLE_SEARCH_ENGINE_ID",
@@ -147,7 +148,7 @@ EDITABLE_ENV_KEYS = frozenset(
 # 실제로 마스킹되고 있었다. SMTP_HOST 는 smtp.gmail.com 같은 공개 주소이고, 아래
 # MASK_KEEP_EDGES_MIN 을 올리면 짧아서 전부 가려지는 탓에 관리자가 어느 서버로
 # 보내는지 화면에서 확인할 수 없게 된다.
-PLAIN_ENV_KEYS = frozenset({*AI_SETTING_CHOICES, "SMTP_HOST", "SMTP_PORT"})
+PLAIN_ENV_KEYS = frozenset({*AI_SETTING_CHOICES, "ADMIN_CODEX_VCP_MODEL", "SMTP_HOST", "SMTP_PORT"})
 
 # 이 길이 이하의 값은 앞뒤를 남기지 않고 전부 가린다. 종전 기준은 8 이었는데, 그러면
 # 16자인 Google 앱 비밀번호가 절반을 그대로 흘렸다. SMTP_HOST 와 SMTP_USER 가 같은
@@ -234,6 +235,8 @@ def update_env_file(
             result["rejected"][key] = "unsupported_key"
         elif not isinstance(value, str):
             result["rejected"][key] = "invalid_type"
+        elif key == "ADMIN_CODEX_VCP_MODEL" and value and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+            result["rejected"][key] = "invalid_value"
         elif UNSAFE_ENV_VALUE.search(value):
             result["rejected"][key] = "unsafe_value"
         else:
@@ -251,6 +254,14 @@ def update_env_file(
                 if value == saved.get(key):
                     result["preserved"].append(key)
                 else:
+                    result["rejected"][key] = "invalid_value"
+        vcp_keys = {"ADMIN_CODEX_VCP_ENABLED", "ADMIN_CODEX_VCP_MODEL"}
+        if vcp_keys.intersection(data):
+            enabled = data.get("ADMIN_CODEX_VCP_ENABLED", saved.get("ADMIN_CODEX_VCP_ENABLED"))
+            model = data.get("ADMIN_CODEX_VCP_MODEL", saved.get("ADMIN_CODEX_VCP_MODEL")) or ""
+            if (enabled or "").strip().lower() == "true" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model):
+                for key in vcp_keys.intersection(data):
+                    data.pop(key)
                     result["rejected"][key] = "invalid_value"
         if not data:
             return result

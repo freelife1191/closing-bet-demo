@@ -5,6 +5,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from engine.vcp_ai_analyzer import VCPMultiAIAnalyzer
 from services.kr_market_vcp_reanalysis_service import collect_missing_vcp_ai_rows, load_vcp_ai_cache_map
@@ -144,24 +145,26 @@ def test_collection_cache_requires_active_gpt_profile(monkeypatch, tmp_path):
     assert result.get('error')
 
 
-def test_collection_reuses_only_exact_claude_payload_and_never_recalls(monkeypatch, tmp_path):
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_collection_reuses_only_exact_vcp_payload_and_never_recalls(monkeypatch, tmp_path, provider):
     import json
     import logging
     from engine.vcp_claude_analysis import claude_vcp_input_key, claude_vcp_prompt
     from services import common_update_ai_analysis_service as service
 
     row = {'ticker': '000001', 'name': '테스트', 'signal_date': '2020-01-02', 'entry_price': 100, 'score': 90}
-    model = 'claude-sonnet-5-5'
+    model, effort = ('claude-sonnet-5-5', 'low') if provider == 'claude' else ('codex', None)
     recommendation = {
-        'provider': 'claude', 'model': model, 'reasoning_effort': 'low', 'action': 'HOLD', 'confidence': 70,
+        'provider': provider, 'model': model, 'reasoning_effort': effort, 'action': 'HOLD', 'confidence': 70,
         'reason': '수급이 안정적이고 거래량이 확인되어 추세가 이어질 가능성이 있습니다.',
         'input_key': claude_vcp_input_key(claude_vcp_prompt(row)),
     }
     (tmp_path / 'ai_analysis_results_20200102.json').write_text(json.dumps({
         'signal_date': '2020-01-02', 'signals': [{**row, 'gpt_recommendation': recommendation}],
     }))
-    analyzer = SimpleNamespace(providers=['claude'], gemini_client=None, second_provider='claude',
-                               claude_profile=SimpleNamespace(model=model, effort='low'))
+    profile = SimpleNamespace(model=model, effort=effort)
+    analyzer = SimpleNamespace(providers=[provider], gemini_client=None, second_provider=provider,
+                               claude_profile=profile, gpt_profile=profile)
     monkeypatch.setattr(service, 'get_vcp_analyzer', lambda: analyzer)
 
     def unexpected_call(*_args):

@@ -1172,3 +1172,50 @@ def test_retired_gemini_returns_410_without_quota(monkeypatch, tmp_path: Path, b
     assert response.status_code == 410
     assert response.get_json()['code'] == 'LEGACY_ANALYSIS_RETIRED'
     assert not (tmp_path / 'user_quota.json').exists()
+
+
+@pytest.mark.parametrize(
+    'email,enabled,configured,expected,status',
+    [
+        ('admin@example.test', 'true', 'openai', 'codex', 200),
+        ('reader@example.test', 'true', 'openai', 'openai', 200),
+        ('reader@example.test', 'true', 'codex', None, 403),
+        ('admin@example.test', 'false', 'codex', None, 403),
+    ],
+)
+def test_server_codex_chat_is_explicitly_enabled_for_verified_admin_only(
+    monkeypatch, tmp_path, email, enabled, configured, expected, status,
+):
+    from engine.openai_profiles import AISettings
+
+    _prepare_quota_store(monkeypatch, tmp_path)
+    monkeypatch.setenv('ADMIN_EMAILS', 'admin@example.test')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings({
+        'ADMIN_CODEX_CHAT_ENABLED': enabled, 'CHATBOT_AI_PROVIDER': configured, 'OPENAI_API_KEY': 'fixture',
+    }))
+    bot = _DummyChatbot([{'chunk': '검증 답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client_with_user(user_email=email).post(
+        '/api/kr/chatbot', json={'message': '질문', 'persona': 'vcp'}, buffered=True,
+    )
+    assert response.status_code == status
+    if expected is None:
+        assert not bot.calls
+    else:
+        assert bot.calls[0]['ai_settings']['CHATBOT_AI_PROVIDER'] == expected
+
+
+def test_provider_status_redacts_credentials_and_requires_admin(monkeypatch):
+    from engine.openai_profiles import AISettings
+
+    monkeypatch.setenv('ADMIN_EMAILS', 'admin@example.test')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings({'ANTHROPIC_API_KEY': 'fictional-key'}))
+    checked = []
+    monkeypatch.setattr('engine.codex_subscription.codex_login_status', lambda: checked.append(True) or 'connected')
+    route = '/api/kr/chatbot/provider-status'
+    assert _create_client_with_user(user_email='reader@example.test').get(route).status_code == 403
+    assert not checked
+    result = _create_client_with_user(user_email='admin@example.test').get(route)
+    assert result.get_json() == {'codex': 'connected', 'claude': 'configured', 'antigravity': 'unsupported'}
+    assert result.headers['Cache-Control'] == 'no-store'
+    assert checked == [True]

@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """Claude VCP 요청과 캐시가 같은 입력을 사용하도록 맞춘다."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -50,8 +51,8 @@ def _is_valid_result(result: Any) -> bool:
             and isinstance(result.get('reason'), str) and bool(result['reason'].strip()))
 
 
-def matches_claude_vcp_input(result: dict, input_key: str | None) -> bool:
-    return (bool(input_key) and result.get('provider') == 'claude'
+def matches_claude_vcp_input(result: dict, input_key: str | None, *, provider: str = 'claude') -> bool:
+    return (bool(input_key) and result.get('provider') == provider
             and result.get('input_key') == input_key and _is_valid_result(result))
 
 
@@ -70,4 +71,17 @@ async def analyze_with_claude(
         logger.warning('Claude VCP 분석 스키마 검증 실패')
         return None
     return {**result, 'provider': 'claude', 'model': profile.model, 'reasoning_effort': profile.effort,
+            'input_key': claude_vcp_input_key(prompt)}
+
+async def analyze_with_codex(stock: dict[str, Any], model: str, effort: str | None) -> dict | None:
+    from engine.codex_subscription import run_codex
+
+    prompt = claude_vcp_prompt(stock)
+    instructions = "제공된 데이터만 사용하세요. 도구 사용 없이 action, confidence, reason을 갖는 JSON 객체만 반환하세요."
+    response = await asyncio.to_thread(run_codex, f"{instructions}\n{prompt}", model=model, effort=effort)
+    result = json.loads(response)
+    if not _is_valid_result(result):
+        logger.warning('Codex VCP 분석 스키마 검증 실패')
+        return None
+    return {**result, 'provider': 'codex', 'model': model, 'reasoning_effort': effort,
             'input_key': claude_vcp_input_key(prompt)}

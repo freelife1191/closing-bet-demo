@@ -138,6 +138,7 @@ def load_vcp_ai_cache_map(
     required_recommendation_keys: set[str] | None = None,
     gpt_profile: tuple[str, str | None] | None = None,
     claude_input_keys: dict[str, str] | None = None,
+    input_provider: str = "claude",
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
     """
     VCP AI 캐시 파일들을 읽어 ticker 기준 추천 맵을 구성한다.
@@ -228,7 +229,7 @@ def load_vcp_ai_cache_map(
                 if key == _GPT_RECOMMENDATION_FIELD and gpt_profile is not None and isinstance(value, dict):
                     if (value.get("model"), value.get("reasoning_effort")) != gpt_profile:
                         continue
-                    if claude_input_keys is not None and not matches_claude_vcp_input(value, claude_input_keys.get(ticker)):
+                    if claude_input_keys is not None and not matches_claude_vcp_input(value, claude_input_keys.get(ticker), provider=input_provider):
                         continue
                 if isinstance(value, dict) and value and not isinstance(ticker_entry.get(key), dict):
                     ticker_entry[key] = value
@@ -731,7 +732,7 @@ def execute_vcp_failed_ai_reanalysis(
         ai_data_map: dict[str, dict[str, Any]] = {}
         if normalized_force_provider not in {"gemini", "second"}:
             claude_input_keys = None
-            if effective_second_provider == "claude":
+            if effective_second_provider in {"claude", "codex"}:
                 claude_input_keys = {
                     stock["ticker"]: claude_vcp_input_key(claude_vcp_prompt(stock))
                     for stock in _build_vcp_stock_payloads(scoped_df.to_dict("records"))
@@ -745,13 +746,14 @@ def execute_vcp_failed_ai_reanalysis(
                 gpt_profile=(second_profile.model, second_profile.effort)
                 if second_recommendation_key and second_profile else None,
                 claude_input_keys=claude_input_keys,
+                input_provider=effective_second_provider or "claude",
             )
 
         if normalized_force_provider in {"gemini", "second"}:
             target_rows = collect_scoped_vcp_rows(scoped_df)
         else:
             target_rows = list(failed_rows)
-            if cache_exists or effective_second_provider == "claude":
+            if cache_exists or effective_second_provider in {"claude", "codex"}:
                 missing_rows = collect_missing_vcp_ai_rows(
                     scoped_df=scoped_df,
                     ai_data_map=ai_data_map,

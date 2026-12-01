@@ -36,7 +36,7 @@ beforeEach(() => {
   global.fetch = fetchMock as unknown as typeof fetch;
 });
 
-function renderModal(onSave: (name: string, email: string, persona: string) => Promise<void>) {
+async function renderModal(onSave: (name: string, email: string, persona: string) => Promise<void>, changeEnv = true) {
   render(
     <SettingsModal
       isOpen
@@ -45,6 +45,10 @@ function renderModal(onSave: (name: string, email: string, persona: string) => P
       onSave={onSave}
     />
   );
+  if (changeEnv) {
+    fireEvent.click(screen.getByText('시스템'));
+    fireEvent.change(await screen.findByLabelText('Codex 추론 강도'), { target: { value: 'high' } });
+  }
   fireEvent.click(screen.getByText('저장'));
 }
 
@@ -61,14 +65,14 @@ describe('SettingsModal 저장 격리', () => {
         ? { status: 'error', rejected: { SMTP_HOST: 'unsafe_value' }, applied: ['SMTP_PORT'] }
         : {},
     }));
-    renderModal(async () => {});
+    await renderModal(async () => {});
     await screen.findByText('일부 저장 실패');
     expect(screen.getByText(/SMTP_HOST/)).toBeTruthy();
     expect(screen.queryByText(/unsafe_value/)).toBeNull();
   });
 
   it('프로필 저장이 실패해도 환경 변수와 관심종목은 저장한다', async () => {
-    renderModal(async () => {
+    await renderModal(async () => {
       throw new Error('Name is required');
     });
 
@@ -79,7 +83,7 @@ describe('SettingsModal 저장 격리', () => {
   });
 
   it('실패한 대상을 문구에 담아 알린다', async () => {
-    renderModal(async () => {
+    await renderModal(async () => {
       throw new Error('Name is required');
     });
 
@@ -90,11 +94,18 @@ describe('SettingsModal 저장 격리', () => {
   });
 
   it('모두 성공하면 저장 완료를 알린다', async () => {
-    renderModal(async () => {});
+    await renderModal(async () => {});
 
     await waitFor(() => {
       expect(screen.getByText('저장 완료')).toBeTruthy();
     });
     expect(envSaveCalls()).toHaveLength(1);
   });
+
+  it('환경값을 편집하지 않으면 환경 저장 요청을 보내지 않는다', async () => {
+    await renderModal(async () => {}, false);
+    await screen.findByText('저장 완료');
+    expect(envSaveCalls()).toHaveLength(0);
+  });
+
 });

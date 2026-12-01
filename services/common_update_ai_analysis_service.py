@@ -271,8 +271,9 @@ def run_ai_analysis_step(
                         profile = analyzer.claude_profile if analyzer.second_provider == "claude" else analyzer.gpt_profile
                         if (gpt.get("model"), gpt.get("reasoning_effort")) != (profile.model, profile.effort):
                             continue
-                        if analyzer.second_provider == "claude" and not matches_claude_vcp_input(
+                        if analyzer.second_provider in {"claude", "codex"} and not matches_claude_vcp_input(
                             gpt, claude_vcp_input_key(claude_vcp_prompt(inputs_by_ticker[ticker])),
+                            provider=analyzer.second_provider,
                         ):
                             continue
                     valid_tickers.add(ticker)

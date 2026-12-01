@@ -22,11 +22,16 @@ def report_settings_snapshot() -> dict:
     provider = values.get("AI_PROVIDER", "").strip().lower()
     if provider not in {"gemini", "openai", "claude"}:
         provider = values.get("LLM_PROVIDER", "gemini").strip().lower()
+    if values.get("ADMIN_CODEX_REPORT_ENABLED", "").strip().lower() == "true":
+        provider = "codex"
+    elif provider == "codex":
+        provider = "gemini"
     profile = resolve_openai_profile("report", values)
     claude_profile = resolve_claude_profile("report", values) if provider == "claude" else None
     return {
         "provider": provider,
         "models": {
+            "codex": "codex",
             "openai": profile.model,
             "claude": claude_profile.model if claude_profile else "",
             "gemini": values.get("ANALYSIS_GEMINI_MODEL", "gemini-3.7-flash"),
@@ -34,6 +39,7 @@ def report_settings_snapshot() -> dict:
         },
         "keys": {"openai": values.get("OPENAI_API_KEY", ""), "zai": values.get("ZAI_API_KEY", ""), "claude": values.get("ANTHROPIC_API_KEY", "").strip()},
         "claude_effort": claude_profile.effort if claude_profile else None,
+        "codex_effort": (values.get("ADMIN_CODEX_EFFORT") or "medium") if provider == "codex" else None,
         "openai_effort": profile.effort,
         "legacy_gemini_model": values.get("GEMINI_MODEL", "gemini-3.7-flash"),
     }

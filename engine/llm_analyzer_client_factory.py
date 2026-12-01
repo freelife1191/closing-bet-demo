@@ -109,6 +109,11 @@ def create_client_and_strategy(
     reasoning_effort: str | None = None,
 ) -> tuple[Any | None, LLMRetryStrategy | None]:
     """공급자별 client + retry strategy를 생성한다."""
+    if provider == "codex":
+        from engine.llm_analyzer_retry import CodexReportStrategy
+
+        strategy = CodexReportStrategy(reasoning_effort)
+        return strategy, strategy
     if provider == "claude":
         import httpx
         from engine.llm_analyzer_retry import ClaudeReportStrategy

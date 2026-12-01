@@ -37,6 +37,8 @@ OPENAI_MODELS = frozenset({
 })
 OPENAI_EFFORTS = frozenset({"low", "medium", "high"})
 AI_SETTING_CHOICES = {
+    **{f"ADMIN_CODEX_{role}_ENABLED": frozenset({"true", "false"}) for role in ("CHAT", "REPORT", "VCP")},
+    "ADMIN_CODEX_EFFORT": OPENAI_EFFORTS,
     "AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
     "CHATBOT_AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
     "VCP_AI_PROVIDERS": frozenset({"gpt", "gemini", "gemini,gpt", "gemini,gpt,zai", "gpt,zai", "claude", "gemini,claude"}),
@@ -45,9 +47,10 @@ AI_SETTING_CHOICES = {
     **{profile[0]: OPENAI_MODELS for profile in PROFILE_SETTINGS.values()},
     **{profile[1]: OPENAI_EFFORTS for profile in PROFILE_SETTINGS.values()},
 }
+_ADMIN_CODEX_KEYS = {"ADMIN_CODEX_CHAT_ENABLED", "ADMIN_CODEX_REPORT_ENABLED", "ADMIN_CODEX_VCP_ENABLED", "ADMIN_CODEX_VCP_MODEL"}
 _AI_RUNTIME_KEYS = {
     *AI_SETTING_CHOICES, "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY", "ZAI_MODEL", "LLM_PROVIDER",
-    "ANALYSIS_GEMINI_MODEL", "GEMINI_MODEL", "VCP_SECOND_PROVIDER",
+    "ANALYSIS_GEMINI_MODEL", "GEMINI_MODEL", "VCP_SECOND_PROVIDER", *_ADMIN_CODEX_KEYS,
 }
 
 
@@ -67,7 +70,7 @@ def read_ai_settings() -> AISettings:
         fd = os.open(resolve_env_path(), os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return values
-    for key in (*AI_SETTING_CHOICES, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+    for key in (*AI_SETTING_CHOICES, *_ADMIN_CODEX_KEYS, "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         values.pop(key, None)
     with os.fdopen(fd, "r", encoding="utf-8") as file:
         loaded = dotenv_values(stream=file, interpolate=False)

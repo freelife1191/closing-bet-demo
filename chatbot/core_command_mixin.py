@@ -49,6 +49,8 @@ class CoreCommandMixin:
                           default_headers={'OpenAI-Organization': omit, 'OpenAI-Project': omit},
                           http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False, transport=transport)), None
         provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
+        if provider == 'codex':
+            return None, None
         if provider == 'claude':
             key = settings.get('ANTHROPIC_API_KEY', '').strip()
             if not key:

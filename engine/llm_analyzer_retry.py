@@ -303,3 +303,18 @@ class ClaudeReportStrategy(LLMRetryStrategy):
 
         payload = messages_request(model, self.effort, [{"role": "user", "content": prompt}], 16384)
         return await generate_text(self.client, self._key, payload, timeout)
+
+
+class CodexReportStrategy(LLMRetryStrategy):
+    """서버 운영자가 선택한 Codex 리포트 전송 경로."""
+
+    def __init__(self, effort: str | None) -> None:
+        self.effort = effort or "medium"
+
+    def get_model_name(self) -> str:
+        return "codex"
+
+    async def execute(self, prompt: str, timeout: float, model: str) -> str:
+        from engine.codex_subscription import run_codex
+
+        return await asyncio.to_thread(run_codex, prompt, timeout=timeout, effort=self.effort)

@@ -107,6 +107,8 @@ class LLMAnalyzer:
 
     def _get_api_key(self) -> str | None:
         """Get current API key"""
+        if self.provider == "codex":
+            return "codex-login"
         if self.provider in ("openai", "zai", "claude"):
             return self._api_key_source or self._settings["keys"][self.provider]
         return resolve_api_key_impl(
@@ -252,7 +254,7 @@ class LLMAnalyzer:
                 items=items,
                 market_status=market_status,
             )
-            max_attempts = 1 if self.provider == 'claude' else 2
+            max_attempts = 1 if self.provider in {'claude', 'codex'} else 2
             for attempt in range(1, max_attempts + 1):
                 response_content = await self._execute_llm_call(
                     prompt=prompt,

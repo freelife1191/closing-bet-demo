@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import Modal from './Modal';
+import AiProviderConnections from './AiProviderConnections';
 import { useRouter } from 'next/navigation';
 import { useSession, signIn, signOut } from "next-auth/react";
 import { useAdmin } from '@/hooks/useAdmin';
@@ -49,6 +50,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
   const [persona, setPersona] = useState(profile.persona);
   const [isSaving, setIsSaving] = useState(false);
   const [envVars, setEnvVars] = useState<Record<string, string>>({});
+  const [savedEnv, setSavedEnv] = useState<Record<string, string>>({});
   const [isLoadingEnv, setIsLoadingEnv] = useState(false);
   const [isCustomRole, setIsCustomRole] = useState(!ROLE_OPTIONS.includes(profile.persona));
 
@@ -129,6 +131,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
         // 자리 표시자로 돌리고, 서버의 update_env_file 도 `*` 가 섞인 값을 받으면
         // 기존 키를 유지하므로 되돌려 보내도 덮어쓰지 않는다.
         setEnvVars(data);
+        setSavedEnv(data);
       }
     } catch (error) {
       console.error("Failed to fetch env vars:", error);
@@ -139,6 +142,11 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
 
   const handleEnvChange = (key: string, value: string) => {
     setEnvVars(prev => ({ ...prev, [key]: value }));
+  };
+
+  const selectProvider = (key: string, value: string, codexFlag: string) => {
+    handleEnvChange(key, value);
+    if (envVars[codexFlag] === 'true') handleEnvChange(codexFlag, 'false');
   };
 
   const handleResetData = () => {
@@ -200,13 +208,16 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
 
     // 비관리자에게는 .env 탭이 아예 없으므로 보낼 값도 없다. 그대로 두면 저장할
     // 때마다 403 을 받아 「API 설정」이 실패 목록에 남는다.
-    if (isAdmin) {
+    const envChanges = Object.fromEntries(
+      Object.entries(envVars).filter(([key, value]) => value !== (savedEnv[key] ?? '')),
+    );
+    if (isAdmin && Object.keys(envChanges).length > 0) {
       try {
         // 2. Save Env Vars
         const res = await fetch('/api/system/env', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(envVars)
+          body: JSON.stringify(envChanges)
         });
 
         if (!res.ok) {
@@ -214,8 +225,20 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
           const rejected = detail && typeof detail === 'object' && 'rejected' in detail
             && detail.rejected && typeof detail.rejected === 'object' && !Array.isArray(detail.rejected)
             ? Object.keys(detail.rejected) : [];
+          if (detail && typeof detail === 'object') {
+            const accepted = (['applied', 'removed', 'preserved'] as const).flatMap(field => {
+              const value: unknown = Reflect.get(detail, field);
+              return Array.isArray(value) ? value : [];
+            });
+            const saved = Object.fromEntries(Object.entries(envChanges).filter(([key]) => accepted.includes(key)));
+            if (Object.keys(saved).length) {
+              setSavedEnv(previous => ({ ...previous, ...saved }));
+              window.dispatchEvent(new Event(AI_SETTINGS_UPDATED_EVENT));
+            }
+          }
           failed.push(rejected.length ? `API 설정 (${rejected.join(', ')})` : 'API 설정');
         } else {
+          setSavedEnv(previous => ({ ...previous, ...envChanges }));
           window.dispatchEvent(new Event(AI_SETTINGS_UPDATED_EVENT));
         }
       } catch (error) {
@@ -986,6 +1009,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
 
             {activeTab === 'system' && isAdmin && (
               <div className="space-y-8">
+                <AiProviderConnections values={envVars} onChange={handleEnvChange} />
                 <section>
                   <h3 className="text-lg font-bold text-white mb-4">AI 모델 설정</h3>
                   <div className="bg-[#27272a] rounded-xl border border-white/5 p-5 space-y-5">
@@ -995,7 +1019,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                         <button
                           type="button"
                           aria-pressed={!['openai', 'claude'].includes(envVars['AI_PROVIDER'])}
-                          onClick={() => handleEnvChange('AI_PROVIDER', 'gemini')}
+                          onClick={() => selectProvider('AI_PROVIDER', 'gemini', 'ADMIN_CODEX_REPORT_ENABLED')}
                           className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${!['openai', 'claude'].includes(envVars['AI_PROVIDER'])
                             ? 'bg-blue-500/10 border-blue-500 text-blue-400'
                             : 'bg-[#18181b] border-white/10 text-gray-400 hover:bg-white/5'
@@ -1008,7 +1032,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                         <button
                           type="button"
                           aria-pressed={envVars['AI_PROVIDER'] === 'openai'}
-                          onClick={() => handleEnvChange('AI_PROVIDER', 'openai')}
+                          onClick={() => selectProvider('AI_PROVIDER', 'openai', 'ADMIN_CODEX_REPORT_ENABLED')}
                           className={`flex flex-col items-center justify-center p-4 rounded-lg border transition-all ${envVars['AI_PROVIDER'] === 'openai'
                             ? 'bg-green-500/10 border-green-500 text-green-400'
                             : 'bg-[#18181b] border-white/10 text-gray-400 hover:bg-white/5'
@@ -1020,7 +1044,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                         <button
                           type="button"
                           aria-pressed={envVars.AI_PROVIDER === 'claude'}
-                          onClick={() => handleEnvChange('AI_PROVIDER', 'claude')}
+                          onClick={() => selectProvider('AI_PROVIDER', 'claude', 'ADMIN_CODEX_REPORT_ENABLED')}
                           className={`flex flex-col items-center justify-center rounded-lg border p-4 text-sm font-bold ${envVars.AI_PROVIDER === 'claude'
                             ? 'border-orange-500 bg-orange-500/10 text-orange-300'
                             : 'border-white/10 bg-[#18181b] text-gray-400 hover:bg-white/5'}`}
@@ -1035,7 +1059,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                       <label className="space-y-1 text-sm text-gray-300">
                         <span>AI 채팅·VCP AI 상담 공급자</span>
                         <select className={AI_SELECT_CLASS} value={envVars.CHATBOT_AI_PROVIDER || 'gemini'}
-                          onChange={event => handleEnvChange('CHATBOT_AI_PROVIDER', event.target.value)}>
+                          onChange={event => selectProvider('CHATBOT_AI_PROVIDER', event.target.value, 'ADMIN_CODEX_CHAT_ENABLED')}>
                           <option value="gemini">Google Gemini</option>
                           <option value="openai">OpenAI GPT</option>
                           <option value="claude">Claude 프로젝트 API (텍스트)</option>
@@ -1044,7 +1068,7 @@ export default function SettingsModal({ isOpen, onClose, profile, onSave }: Sett
                       <label className="space-y-1 text-sm text-gray-300">
                         <span>VCP 시그널 AI 공급자</span>
                         <select className={AI_SELECT_CLASS} value={envVars.VCP_AI_PROVIDERS || 'gemini,gpt'}
-                          onChange={event => handleEnvChange('VCP_AI_PROVIDERS', event.target.value)}>
+                          onChange={event => selectProvider('VCP_AI_PROVIDERS', event.target.value, 'ADMIN_CODEX_VCP_ENABLED')}>
                           <option value="gpt">OpenAI GPT</option>
                           <option value="gemini">Google Gemini</option>
                           <option value="gemini,gpt">Gemini + GPT</option>

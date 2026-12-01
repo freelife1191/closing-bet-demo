@@ -95,6 +95,42 @@ function savedEnvPayload(): Record<string, string> {
 }
 
 describe('SettingsModal 저장 환경값 입력', () => {
+  it('Claude로 전환하면 채팅의 Codex 배정도 해제해 저장한다', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...MASKED_ENV, ADMIN_CODEX_CHAT_ENABLED: 'true' }));
+    renderModal();
+    fireEvent.click(screen.getByText('시스템'));
+    await waitFor(() => expect(screen.getByLabelText('관리자 채팅·VCP 상담')).toBeChecked());
+    fireEvent.change(screen.getByLabelText('AI 채팅·VCP AI 상담 공급자'), { target: { value: 'claude' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(savedEnvPayload()).toEqual({
+      CHATBOT_AI_PROVIDER: 'claude', ADMIN_CODEX_CHAT_ENABLED: 'false',
+    }));
+  });
+
+  it('일부 설정만 저장되면 재시도에서 이미 반영된 키를 생략한다', async () => {
+    const posted: Array<Record<string, string>> = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('/api/system/env') && init?.method !== 'POST') return Response.json(MASKED_ENV);
+      if (String(input) === '/api/system/env' && init?.method === 'POST') {
+        posted.push(JSON.parse(String(init.body)));
+        if (posted.length === 1) {
+          return Response.json({ applied: ['ADMIN_CODEX_EFFORT'], rejected: { ADMIN_CODEX_VCP_MODEL: 'invalid_value' } },
+                               { status: 400 });
+        }
+      }
+      return Response.json({});
+    });
+    renderModal();
+    fireEvent.click(screen.getByText('시스템'));
+    fireEvent.change(await screen.findByLabelText('Codex 추론 강도'), { target: { value: 'high' } });
+    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'wrong model' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await screen.findByText('일부 저장 실패');
+    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'fixture-model' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(posted[1]).toEqual({ ADMIN_CODEX_VCP_MODEL: 'fixture-model' }));
+  });
+
   it('종가베팅 리포트 공급자를 OpenAI로 바꾸고 저장한다', async () => {
     renderModal();
     fireEvent.click(screen.getByText('시스템'));
@@ -140,8 +176,9 @@ describe('SettingsModal 저장 환경값 입력', () => {
     fireEvent.click(screen.getByRole('button', { name: '저장' }));
 
     await waitFor(() => expect(savedEnvPayload()).toMatchObject({
-      AI_PROVIDER: 'gemini', CHATBOT_AI_PROVIDER: 'claude', VCP_CONSULT_CLAUDE_EFFORT: 'high',
+      CHATBOT_AI_PROVIDER: 'claude', VCP_CONSULT_CLAUDE_EFFORT: 'high',
     }));
+    expect(savedEnvPayload()).not.toHaveProperty('AI_PROVIDER');
   });
 
   it('검색 엔진 ID도 마스킹 문자열을 입력값으로 노출하지 않는다', async () => {
@@ -153,7 +190,7 @@ describe('SettingsModal 저장 환경값 입력', () => {
     expect(input).toHaveAttribute('placeholder', STORED_HINT);
   });
 
-  it('새로 입력한 값만 바꾸고 손대지 않은 마스킹 값은 저장 payload에 보존한다', async () => {
+  it('새로 입력한 값만 보내고 손대지 않은 환경값은 저장 요청에서 생략한다', async () => {
     await openNotificationTab();
     fireEvent.change(screen.getByLabelText('TELEGRAM_BOT_TOKEN'), {
       target: { value: 'new-telegram-token' },
@@ -163,12 +200,6 @@ describe('SettingsModal 저장 환경값 입력', () => {
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true);
     });
-    expect(savedEnvPayload()).toMatchObject({
-      TELEGRAM_BOT_TOKEN: 'new-telegram-token',
-      TELEGRAM_CHAT_ID: MASKED_ENV.TELEGRAM_CHAT_ID,
-      DISCORD_WEBHOOK_URL: MASKED_ENV.DISCORD_WEBHOOK_URL,
-      SMTP_PASSWORD: MASKED_ENV.SMTP_PASSWORD,
-      GOOGLE_SEARCH_ENGINE_ID: MASKED_ENV.GOOGLE_SEARCH_ENGINE_ID,
-    });
+    expect(savedEnvPayload()).toEqual({ TELEGRAM_BOT_TOKEN: 'new-telegram-token' });
   });
 });

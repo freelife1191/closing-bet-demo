@@ -169,7 +169,8 @@ class Phase3LLMAnalyzer(BasePhase):
         self.llm_analyzer = llm_analyzer
 
         self.chunk_size = chunk_size or LLM_THRESHOLD.CHUNK_SIZE_ANALYSIS
-        self.concurrency = concurrency or LLM_THRESHOLD.CONCURRENCY_ANALYSIS
+        self.concurrency = (1 if getattr(llm_analyzer, "provider", None) == "codex"
+                            else concurrency or LLM_THRESHOLD.CONCURRENCY_ANALYSIS)
         self.request_delay = (
             LLM_THRESHOLD.REQUEST_DELAY if request_delay is None else request_delay
         )

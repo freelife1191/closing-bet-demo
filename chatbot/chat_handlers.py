@@ -15,6 +15,7 @@ from engine.openai_profiles import resolve_claude_profile, resolve_openai_profil
 from services.personal_plan_chat import PersonalPlanUnavailable
 
 from .claude_chat import stream_claude_response
+from .codex_chat import stream_codex_chat
 from .chat_execution import run_non_stream_response, run_stream_response
 from .response_flow import friendly_error_message
 from .openai_chat import AISettingsSnapshot, OpenAIChatError, stream_openai_response
@@ -30,6 +31,8 @@ def _resolve_target_model_name(bot: Any, model: Optional[str], persona: Optional
     settings = settings or {}
     provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
     role = 'vcp_consult' if persona == 'vcp' else 'chat'
+    if provider == 'codex':
+        return 'codex'
     if provider == 'claude':
         return resolve_claude_profile(role, settings).model
     if provider == 'openai':
@@ -54,6 +57,8 @@ def _project_stream(
 
         return stream_openai_response(client, model, None, history, parts, session_id,
                                       before_request=validate_dispatch, on_rate_limit=settings.personal_pause)
+    if provider == 'codex':
+        return stream_codex_chat(history, parts, session_id, before_request)
     if provider == 'claude':
         profile = resolve_claude_profile(role, settings)
         return stream_claude_response(client, settings['ANTHROPIC_API_KEY'].strip(), model, profile.effort,
@@ -131,7 +136,7 @@ def handle_chat(
             personal=settings.personal_token is not None,
         )
         verify_history = partial(bot._verify_chat_history, resolved_session_id, owner_id, generation)
-        if provider in {'openai', 'claude'}:
+        if provider in {'openai', 'claude', 'codex'}:
             stream = _project_stream(
                 provider, active_client, settings, persona, target_model_name, api_history, content_parts,
                 resolved_session_id, before_request=verify_history,
@@ -159,7 +164,7 @@ def handle_chat(
         }
     except Exception as error:
         logger.error("Chat handler error: %s", type(error).__name__ if settings.personal_token is not None else error)
-        if provider in {'openai', 'claude'}:
+        if provider in {'openai', 'claude', 'codex'}:
             return {'response': f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError, PersonalPlanUnavailable)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'session_id': resolved_session_id}
         return {
             "response": friendly_error_message(
@@ -247,7 +252,7 @@ def handle_chat_stream(
         )
         verify_history = partial(bot._verify_chat_history, resolved_session_id, owner_id, generation)
 
-        if provider in {'openai', 'claude'}:
+        if provider in {'openai', 'claude', 'codex'}:
             bot_response, usage_metadata = yield from _project_stream(
                 provider, active_client, settings, persona, target_model_name, api_history, content_parts,
                 resolved_session_id, before_request=verify_history,
@@ -276,7 +281,7 @@ def handle_chat_stream(
         yield {"done": True, "session_id": resolved_session_id}
     except Exception as error:
         logger.error("Chat stream handler error: %s", type(error).__name__ if settings.personal_token is not None else error)
-        if provider in {'openai', 'claude'}:
+        if provider in {'openai', 'claude', 'codex'}:
             message = f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError, PersonalPlanUnavailable)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.'
             terminal = {'error': message, 'session_id': resolved_session_id, 'done': True}
             if isinstance(error, PersonalPlanUnavailable):
