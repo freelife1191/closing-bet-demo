@@ -722,3 +722,49 @@ def finish_update(
         status["stopRequested"] = False
         status["currentItem"] = None
         save_update_status(status=status, update_status_file=update_status_file, logger=logger)
+
+
+# [INFRA-124] 인증 없는 상태 폴링이 내보내는 필드. 저장 파일에는 워커 소유권(ownerPid)·옛 디버그 값이
+# 남을 수 있으므로 허용한 키만 복사한다. 원본 상태 객체와 저장 포맷은 바꾸지 않는다
+_PUBLIC_STATUS_KEYS = ("isRunning", "stopRequested", "startTime", "currentItem")
+_PUBLIC_ITEM_KEYS = ("name", "status", "reason")
+_PUBLIC_COVERAGE_KEYS = ("target_valid", "window_complete", "required", "expected", "priced")
+_PUBLIC_CLOSING_KEYS = ("trade_date", "status", "attempt", "stage", "started_at", "finished_at", "failed_steps")
+_PUBLIC_QUALITY_KEYS = ("trade_date", "expected_count", "price_count", "supply_count", "supply_sources", "approximate")
+
+
+def _public_value(value: Any) -> bool:
+    """허용한 키라도 값은 스칼라나 문자열 목록만 싣는다(중첩 객체로 내부 값이 섞여 나가지 않게)."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return True
+    return isinstance(value, list) and all(isinstance(entry, str) for entry in value)
+
+
+def _pick(source: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    if not isinstance(source, dict):
+        return {}
+    return {key: source[key] for key in keys if key in source and _public_value(source[key])}
+
+
+def public_closing_run(closing_run: Any) -> dict[str, Any] | None:
+    """장 마감 실행 기록 중 화면이 쓰는 필드만 돌려준다."""
+    if not isinstance(closing_run, dict):
+        return None
+    public = _pick(closing_run, _PUBLIC_CLOSING_KEYS)
+    if isinstance(closing_run.get("input_quality"), dict):
+        public["input_quality"] = _pick(closing_run["input_quality"], _PUBLIC_QUALITY_KEYS)
+    return public
+
+
+def public_update_status(status: Any) -> dict[str, Any]:
+    """공개 상태 폴링 응답. 실행 상태와 단계별 사유·수급 집계만 담는다."""
+    public = _pick(status, _PUBLIC_STATUS_KEYS)
+    items = status.get("items") if isinstance(status, dict) else None
+    public["items"] = []
+    for item in items if isinstance(items, list) else []:
+        entry = _pick(item, _PUBLIC_ITEM_KEYS)
+        if isinstance(item, dict) and isinstance(item.get("coverage"), dict):
+            entry["coverage"] = _pick(item["coverage"], _PUBLIC_COVERAGE_KEYS)
+        if entry:
+            public["items"].append(entry)
+    return public

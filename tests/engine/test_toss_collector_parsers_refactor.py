@@ -403,3 +403,16 @@ def test_toss_http_400_keeps_only_code_shaped_provider_error(monkeypatch, payloa
         status_code=200, headers={}, json=lambda: {"result": {"body": []}}))
     collector.get_investor_trend("005930")
     assert (collector.last_provider_code, collector.last_provider_keys) == (None, [])
+
+
+@pytest.mark.parametrize("code,outcome", [("invalid-client-state", "client_state_rejected"), ("OTHER", "http_400")])
+def test_toss_invalid_client_state_is_not_no_data(monkeypatch, code, outcome):
+    """[INFRA-124] invalid-client-state 는 종목 자료 없음(404·빈 응답)과 다른 결과로 둔다."""
+    from types import SimpleNamespace
+
+    collector = TossCollector()
+    body = {"error": {"code": code, "message": "x", "statusCode": 400}}
+    monkeypatch.setattr(collector.session, "get", lambda *a, **k: SimpleNamespace(
+        status_code=400, headers={}, json=lambda: body))
+    assert collector.get_investor_trend("005930") is None
+    assert (collector.last_request_outcome, collector.last_provider_code) == (outcome, code)

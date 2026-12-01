@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Any
 
 from engine.constants import SCREENING
-from services.selection_input_quality import KST, require_selection_inputs
+from services.selection_input_quality import KST, require_selection_inputs, supply_shortfall_text
 from services.update_diagnostics import supply_failure_coverage, supply_failure_reason
 
 # 자료 상태 화면(data-status)의 사유 문구와 같은 원인을 짧게 적는다
@@ -22,6 +22,7 @@ _SUPPLY_FAILURE_CAUSES = {
     "supply_prices_missing": "기준일 유효 종가 부족",
     "supply_universe_empty": "대상 종목 목록 없음",
     "supply_provider_errors": "공급자 오류 연속 발생",
+    "supply_provider_client_state": "공급자가 요청 클라이언트 상태 거부",
     "supply_provider_cooldown": "공급자 요청 제한 대기",
     "supply_stopped": "사용자 중단",
     "supply_coverage_shortfall": "수집 기준 미달",
@@ -51,7 +52,7 @@ def _supply_failure_message() -> str:
     cause = _SUPPLY_FAILURE_CAUSES.get(supply_failure_reason())
     counts = supply_failure_coverage() or {}
     if {"target_valid", "window_complete", "required", "expected"} <= counts.keys():
-        detail = (f"당일 {counts['target_valid']}/{counts['expected']}, "
+        detail = (f"{supply_shortfall_text(counts)}; 당일 {counts['target_valid']}/{counts['expected']}, "
                   f"유효 종가 5거래일 {counts['window_complete']}/{counts['expected']}, 기준 {counts['required']}")
         cause = f"{cause or '수집 기준 미달'}: {detail}"
     return f"수급 데이터 수집 실패 ({cause})" if cause else "수급 데이터 수집 실패"

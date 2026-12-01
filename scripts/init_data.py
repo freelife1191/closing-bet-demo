@@ -78,7 +78,8 @@ from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
     KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window, selection_universe,
-    supply_coverage, supply_coverage_ready, valid_price_tickers, valid_supply_amounts, valid_unique_supply_rows,
+    supply_candidate_order, supply_coverage, supply_coverage_ready, supply_shortfall_text, valid_price_tickers,
+    valid_supply_amounts, valid_unique_supply_rows,
 )
 from services.kr_market_data_cache_service import load_csv_file
 
@@ -465,19 +466,19 @@ def _backfill_institutional_trend_from_toss(
     counts = supply_coverage(existing, expected_tickers, target_day, priced)
     threshold, target_count, complete_count = counts["required"], counts["target_valid"], counts["window_complete"]
     attempts, retry_at = read_supply_backfill_history(directory, target_day)
-    # 유효 종가가 없는 종목은 당일 수급만 늘릴 수 있으므로 당일 행이 이미 있으면 요청하지 않는다
-    candidates = sorted(
-        (ticker for ticker in expected_tickers if coverage.get(ticker, set()) != dates
-         and (ticker in priced or target_day not in coverage.get(ticker, ()))),
-        key=lambda ticker: (attempts.get(ticker, 0), ticker not in priced, -len(coverage.get(ticker, ())), ticker),
-    )
+    # [INFRA-125] KIS 와 같은 순서. 줄일 수 있는 부족분이 많고 빠진 거래일이 적은 종목, 같으면 시도가 적은 종목부터.
     # 유효 종가 종목이 기준보다 적으면 5거래일 기준은 백필로 채울 수 없으므로 그 요청을 쓰지 않는다
+    candidates = supply_candidate_order(
+        expected_tickers, coverage, dates, target_day, priced, attempts,
+        target_short=target_count < threshold,
+        window_short=complete_count < threshold and counts["priced"] >= threshold,
+    )
     incomplete_priced = deque(ticker for ticker in candidates if ticker in priced) if counts["priced"] >= threshold else deque()
     missing_target = deque(ticker for ticker in candidates if target_day not in coverage.get(ticker, ()))
     attempted = set()
     collected_rows: list[dict] = []
     events = []
-    consecutive_errors = 0
+    consecutive_errors = client_state_streak = 0
     # 대상 종목이 없으면 0 >= 0 으로 기준 충족처럼 보이지 않게 사유를 따로 둔다
     stop_reason = "candidate_exhausted" if expected_tickers else "empty_universe"
     collector = TossCollector() if candidates else None
@@ -538,14 +539,19 @@ def _backfill_institutional_trend_from_toss(
             details["provider_keys"] = provider_keys
         events.append(("toss_attempt", ticker, details))
         # [INFRA-123] 서로 다른 종목의 연속 HTTP 400 도 공급자 오류다. 404·빈 응답·파싱 실패·요청 제한은 세지 않는다
-        consecutive_errors = consecutive_errors + 1 if outcome in {"provider_error", "http_400"} else 0
+        # [INFRA-124] invalid-client-state 거부도 같은 연속 오류로 세고, 연속 구간이 모두 거부였는지 따로 본다
+        if outcome in {"provider_error", "http_400", "client_state_rejected"}:
+            consecutive_errors += 1
+            client_state_streak = client_state_streak + 1 if outcome == "client_state_rejected" else 0
+        else:
+            consecutive_errors = client_state_streak = 0
         if outcome == "cooldown" or getattr(collector, "cooling_down", False):
             retry_at = time.time() + float(getattr(collector, "cooldown_remaining", 0))
             events.append(("toss_cooldown", "supply", {"retry_at_epoch": retry_at}))
             stop_reason = "cooldown"
             break
         if consecutive_errors >= SCREENING.SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT:
-            stop_reason = "provider_errors"
+            stop_reason = "client_state_rejected" if client_state_streak == consecutive_errors else "provider_errors"
             break
 
     try:
@@ -574,7 +580,8 @@ def _backfill_institutional_trend_from_toss(
     record_update_events(directory, run_id, target_day, events)
     log(
         f"수급 Toss 백필 종료: {target_day} 당일 {target_count}/{len(expected_tickers)}, "
-        f"유효 종가 5거래일 {complete_count}/{len(expected_tickers)}, 기준 {threshold}, 사유 {stop_reason}",
+        f"유효 종가 5거래일 {complete_count}/{len(expected_tickers)}, 기준 {threshold} "
+        f"({supply_shortfall_text(counts)}), 사유 {stop_reason}",
         "WARNING",
     )
     success = ready and stop_reason != "user_stop"
@@ -582,6 +589,7 @@ def _backfill_institutional_trend_from_toss(
         reason = {
             "cooldown": "supply_provider_cooldown",
             "provider_errors": "supply_provider_errors",
+            "client_state_rejected": "supply_provider_client_state",
             "user_stop": "supply_stopped",
             "empty_universe": "supply_universe_empty",
         }.get(stop_reason, "supply_coverage_shortfall")

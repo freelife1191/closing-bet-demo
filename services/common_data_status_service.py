@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
+from services.common_update_status_service import public_update_status
 from services.result_publication import is_result_filename, result_publication_lock
 
 from services.file_row_count_cache import (
@@ -263,10 +264,12 @@ def build_common_data_status_payload(
         current_status = load_update_status(deep_copy=False)
     except TypeError:
         current_status = load_update_status()
+    # [INFRA-124] 공개 응답이므로 상태 폴링과 같은 허용 기준(스칼라 값만)을 거친다
+    public = public_update_status(current_status)
     update_status = {
-        "isRunning": current_status.get("isRunning", False),
-        "lastRun": current_status.get("startTime"),
-        "progress": current_status.get("currentItem") or "",
+        "isRunning": public.get("isRunning", False),
+        "lastRun": public.get("startTime"),
+        "progress": public.get("currentItem") or "",
     }
     return {"files": files_status, "update_status": update_status, "closing_run": scheduler_closing_run}
 

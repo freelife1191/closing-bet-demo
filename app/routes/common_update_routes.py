@@ -17,6 +17,7 @@ from app.routes.common_route_context import CommonRouteContext
 from app.routes.route_guards import require_admin
 from services.admin_helpers import verify_admin_api_token
 from services.common_data_status_service import build_common_data_status_payload
+from services.common_update_status_service import public_closing_run, public_update_status
 from services.common_env_service import (
     read_masked_env_vars,
     resolve_env_path,
@@ -114,11 +115,8 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
             except TypeError:
                 loaded_status = ctx.load_update_status()
 
-            # 상태 폴링 응답에서 파생 필드를 주입하므로 원본 캐시 객체를 직접 변경하지 않는다.
-            status = dict(loaded_status) if isinstance(loaded_status, dict) else {}
-            # [INFRA-107] 소유 워커 판정용 pid 는 기동 초기화만 쓴다. 공개 폴링 응답의 계약은 그대로 둔다
-            status.pop("ownerPid", None)
-            status.pop("ownerPpid", None)
+            # [INFRA-124] 허용한 필드만 새 객체로 복사한다. 워커 pid·서버 경로 같은 내부 값은 공개 응답에 싣지 않는다
+            status = public_update_status(loaded_status)
             scheduler_data_dir = os.path.dirname(ctx.update_status_file) or "data"
             try:
                 scheduler_status = get_scheduler_runtime_status(data_dir=scheduler_data_dir)
@@ -127,12 +125,10 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
                 ctx.logger.warning("스케줄러 상태를 읽지 못했습니다.")
                 scheduler_status = {}
                 status["scheduler_status_error"] = True
-            status["closing_run"] = scheduler_status.get("closing_run")
+            status["closing_run"] = public_closing_run(scheduler_status.get("closing_run"))
             if scheduler_status.get("is_data_scheduling_running"):
                 status["isRunning"] = True
                 status["currentItem"] = "전체 스케쥴링 작업 진행 중인 상태"
-            status["_debug_path"] = ctx.update_status_file
-            status["_debug_exists"] = os.path.exists(ctx.update_status_file)
             return jsonify(status)
 
     @common_bp.route("/system/start-update", methods=["POST"])
@@ -242,7 +238,7 @@ def _register_data_status_route(common_bp, ctx: CommonRouteContext) -> None:
             data_files_to_check=DATA_FILES_TO_CHECK,
             load_update_status=ctx.load_update_status,
             logger=ctx.logger,
-            scheduler_closing_run=scheduler_status.get("closing_run"),
+            scheduler_closing_run=public_closing_run(scheduler_status.get("closing_run")),
         )
         payload["scheduler_status_error"] = scheduler_status_error
         return jsonify(payload)

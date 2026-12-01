@@ -86,3 +86,50 @@ def test_selection_universe_normalizes_codes_and_drops_blank_and_market_etf():
 
     values = pd.Series(["5930", " 000660 ", "   ", "", None, 35720.0, "069500", "12345X7", "0001A0"], dtype=object)
     assert selection_universe(values) == {"005930", "000660", "035720", "0001A0"}
+
+
+@pytest.mark.parametrize("window_complete,ready", [(1796, False), (1797, True)])
+def test_operational_threshold_holds_analysis_until_1797_complete_tickers(window_complete, ready):
+    """[INFRA-125] 1,996종목의 90% 기준은 1,797. 1,796에서는 보류하고 1,797에서 진입한다."""
+    from services.selection_input_quality import SelectionInputQuality, supply_coverage_ready, supply_shortfall_text
+
+    counts = {"target_valid": 1836, "window_complete": window_complete, "required": 1797,
+              "expected": 1996, "priced": 1970}
+    assert supply_coverage_ready(counts) is ready
+    assert SelectionInputQuality("2026-12-01", 1996, 1970, window_complete).ready is ready
+    assert supply_shortfall_text(counts) == ("당일 기준 충족, 5거래일 기준 충족" if ready
+                                             else "당일 기준 충족, 5거래일 1종목 부족")
+    assert supply_shortfall_text({**counts, "window_complete": 1759}) == "당일 기준 충족, 5거래일 38종목 부족"
+
+
+def test_supply_candidate_order_targets_the_shortfall_that_blocks_selection():
+    """[INFRA-125] 당일 충족 뒤에는 유효 종가·과거 결측이 적은 종목, 둘 다 부족하면 둘을 함께 줄이는 종목이 먼저다."""
+    from services.selection_input_quality import supply_candidate_order
+
+    day = "2026-12-01"
+    dates = frozenset(["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", day])
+    days = {
+        "complete": set(dates),
+        "past_one": dates - {"2026-11-27"},
+        "past_one_tried": dates - {"2026-11-25"},
+        "past_three": dates - {"2026-11-25", "2026-11-26", "2026-11-27"},
+        "target_only": dates - {day},
+        "unpriced_past": dates - {"2026-11-26"},
+        "unpriced_target": dates - {day},
+    }
+    priced = {"complete", "past_one", "past_one_tried", "past_three", "target_only"}
+    attempts = {"past_one_tried": 10}
+    window_only = supply_candidate_order(days, days, dates, day, priced, attempts,
+                                         target_short=False, window_short=True)
+    assert window_only == ["past_one", "target_only", "past_one_tried", "past_three"]
+    both = supply_candidate_order(days, days, dates, day, priced, attempts, target_short=True, window_short=True)
+    assert both == ["target_only", "past_one", "unpriced_target", "past_one_tried", "past_three"]
+    assert "unpriced_past" not in both
+
+
+def test_rounded_kis_source_marks_selection_inputs_approximate():
+    """[INFRA-125] 원 단위가 아닌 KIS 행(kis_rounded)이 섞이면 정확값으로 보고하지 않는다."""
+    from services.selection_input_quality import SelectionInputQuality
+
+    meta = lambda sources: SelectionInputQuality("2026-12-01", 1, 1, 1, sources).report_metadata()["approximate"]
+    assert (meta(("kis_exact", "pykrx")), meta(("kis_rounded", "pykrx"))) == (False, True)

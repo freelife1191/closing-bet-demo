@@ -4,6 +4,7 @@
 Common 라우트 분해 회귀 테스트
 """
 
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -80,14 +81,56 @@ def test_admin_check_ignores_email_query_parameter(monkeypatch):
     assert response.get_json() == {"isAdmin": False}
 
 
-def test_system_update_status_returns_debug_fields():
-    client = _create_client()
-    response = client.get("/api/system/update-status")
+def test_public_update_status_hides_internal_fields_and_keeps_consumed_ones(monkeypatch):
+    """[INFRA-124] 인증 없는 폴링은 200 이고, 저장 파일·캐시에 남은 내부 값은 중첩 항목까지 응답에 싣지 않는다."""
+    fake_path = "/srv/qa-secret-root/data/update_status.json"
+    coverage = {"target_valid": 1836, "window_complete": 1759, "required": 1797, "expected": 1996, "priced": 1990}
+    stored = {
+        "isRunning": False, "stopRequested": False, "startTime": "2026-12-01T23:00:00", "currentItem": None,
+        "_debug_path": fake_path, "_debug_exists": True, "ownerPid": 123, "ownerPpid": 45,
+        "items": [
+            {"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state",
+             "coverage": {**coverage, "_debug_path": fake_path}, "_debug_exists": True, "ownerPid": 9},
+            {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+        ],
+    }
+    snapshot = json.loads(json.dumps(stored))
+    closing = {"trade_date": "2026-12-01", "status": "failed", "attempt": 1, "stage": "supply",
+               "started_at": "2026-12-01T17:00:00+09:00", "finished_at": "2026-12-01T17:03:00+09:00",
+               "failed_steps": ["supply"], "ownerPid": 7, "_debug_path": fake_path,
+               "input_quality": {"trade_date": "2026-12-01", "expected_count": 1996, "price_count": 1990,
+                                 "supply_count": 1759, "supply_sources": ["pykrx"], "approximate": False,
+                                 "_debug_path": fake_path}}
+    monkeypatch.setattr(common.route_context, "load_update_status", lambda deep_copy=True: stored)
+    monkeypatch.setattr(common_update_routes, "get_scheduler_runtime_status",
+                        lambda data_dir: {"closing_run": closing, "ownerPid": 1})
+
+    response = _create_client().get("/api/system/update-status")
 
     assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    for leaked in ("_debug_path", "_debug_exists", "ownerPid", "ownerPpid", "qa-secret-root"):
+        assert leaked not in body
     payload = response.get_json()
-    assert "_debug_path" in payload
-    assert "_debug_exists" in payload
+    assert payload["isRunning"] is False and payload["scheduler_status_error"] is False
+    assert payload["items"] == [
+        {"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state",
+         "coverage": coverage},
+        {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+    ]
+    assert payload["closing_run"]["failed_steps"] == ["supply"]
+    assert payload["closing_run"]["input_quality"]["supply_count"] == 1759
+    assert stored == snapshot  # 원본 상태 객체를 바꾸지 않는다
+
+    stored["currentItem"] = {"_debug_path": fake_path}  # 허용 키에 객체가 들어와도 싣지 않는다
+    stored["items"][1]["reason"] = {"path": fake_path}
+    closing["failed_steps"] = [{"path": fake_path}]
+    odd = _create_client().get("/api/system/update-status")
+    assert odd.status_code == 200 and "qa-secret-root" not in odd.get_data(as_text=True)
+    assert "currentItem" not in odd.get_json() and "failed_steps" not in odd.get_json()["closing_run"]
+
+    data_status = _create_client().get("/api/system/data-status").get_data(as_text=True)
+    assert "qa-secret-root" not in data_status and "ownerPid" not in data_status
 
 
 def test_system_update_status_hides_owner_pids(monkeypatch):

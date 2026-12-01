@@ -27,6 +27,8 @@ from engine.toss_collector_parsers import (
 
 
 logger = logging.getLogger(__name__)
+# 2026-12-01 운영 진단에서 관측한 Toss 400 오류 코드. 공개 문서가 없어 의미는 관측으로만 확인했다
+CLIENT_STATE_REJECTED_CODE = "invalid-client-state"
 _PROVIDER_CODE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 
 
@@ -141,6 +143,9 @@ class TossCollector:
                     self.last_request_outcome = "no_data" if response.status_code == 404 else "http_400"
                 if response.status_code == 400:
                     self.last_provider_code, self.last_provider_keys = _provider_error(response)
+                    if self.last_provider_code == CLIENT_STATE_REJECTED_CODE:
+                        # [INFRA-124] 종목 자료 없음이 아니라 공급자가 요청 클라이언트를 거부한 것이다
+                        self.last_request_outcome = "client_state_rejected"
                 if response.status_code not in [404, 400]:
                     logger.warning("토스증권 API 상태 오류: HTTP %s", response.status_code)
                 else:

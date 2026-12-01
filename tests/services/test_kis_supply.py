@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 from types import SimpleNamespace
 
 import pandas as pd
@@ -13,11 +14,19 @@ def response(payload, status=200, headers=None):
     return SimpleNamespace(status_code=status, headers=headers or {}, json=lambda: payload)
 
 
-def test_kis_off_does_not_request_or_write(tmp_path, monkeypatch):
+def test_kis_off_does_not_request_or_write_rows_but_records_disabled(tmp_path, monkeypatch):
+    """[INFRA-124] 비활성은 요청·수급 CSV 쓰기 없이 진단에만 남겨 「실행되지 않음」과 구분한다."""
+    import sqlite3
+
     monkeypatch.delenv("KIS_SUPPLY_MODE", raising=False)
+    monkeypatch.setattr("requests.Session.request", lambda *a, **k: pytest.fail("비활성에서 요청하면 안 된다"))
     assert collect_kis_supply(str(tmp_path), "run", "2026-12-01", {"005930"},
                               pd.DataFrame(), lambda: False) == []
-    assert not list(tmp_path.iterdir())
+    assert [path.name for path in tmp_path.iterdir()] == ["update_diagnostics.db"]
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        rows = db.execute("SELECT kind, subject, details FROM update_events").fetchall()
+    assert [(kind, subject, json.loads(details)["reason"]) for kind, subject, details in rows] == [
+        ("kis_supply", "off", "disabled")]
 
 
 @pytest.mark.parametrize("mode", ["shadow", "backfill"])
@@ -39,7 +48,7 @@ def test_kis_normalizes_signed_amounts_and_preserves_shadow_boundary(tmp_path, m
         if method == "POST":
             return response({"access_token": "dummy", "expires_in": 3600})
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "-12", "orgn_ntby_tr_pbmn": "0"},
+            {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "-12", "orgn_ntby_tr_pbmn": "+3"},
             {"stck_bsop_date": "20261130", "frgn_ntby_tr_pbmn": "", "orgn_ntby_tr_pbmn": "10"},
             {"stck_bsop_date": "20261202", "frgn_ntby_tr_pbmn": "1", "orgn_ntby_tr_pbmn": "1"},
         ]})
@@ -48,7 +57,8 @@ def test_kis_normalizes_signed_amounts_and_preserves_shadow_boundary(tmp_path, m
     rows = collect_kis_supply(str(tmp_path), "run", "2026-12-01", {"005930"},
                               pd.DataFrame(), lambda: False)
     assert rows == ([] if mode == "shadow" else [
-        {"date": "2026-12-01", "ticker": "005930", "foreign_buy": -12000, "inst_buy": 0, "source": "kis_exact"},
+        # 원 단위가 아닌 배율(1000)은 공급자가 반올림한 값이므로 정확값으로 표기하지 않는다
+        {"date": "2026-12-01", "ticker": "005930", "foreign_buy": -12000, "inst_buy": 3000, "source": "kis_rounded"},
     ])
     assert [method for method, _, _ in calls] == ["POST", "GET"]
     assert calls[-1][2]["params"]["FID_COND_MRKT_DIV_CODE"] == "J"
@@ -361,3 +371,325 @@ def test_kis_shadow_reports_missing_ticker_availability_without_publishing(tmp_p
         summary = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'kis_supply'").fetchone()[0])
     assert attempts == {"000001": 1, "000002": 0}
     assert summary["reason"] == "candidates_exhausted"
+
+
+def _kis_case(tmp_path, monkeypatch, mode, handler, *, existing=None, key="test-key", multiplier="1"):
+    """[INFRA-124] 대역 응답으로 한 번 실행하고 반환 행과 kis 진단 이벤트를 돌려준다."""
+    import sqlite3
+
+    from services import kis_supply
+
+    for name, value in {"KIS_SUPPLY_MODE": mode, "KIS_APP_KEY": key, "KIS_APP_SECRET": "test-secret",
+                        "KIS_SUPPLY_KRW_MULTIPLIER": multiplier, "KIS_SUPPLY_FINAL_AFTER_KST": "17:00"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(kis_supply, "_TOKEN", None)
+    monkeypatch.setattr(kis_supply, "_MIN_INTERVAL", 0)
+    monkeypatch.setattr(kis_supply, "_kst_now", lambda: pd.Timestamp("2026-12-01T18:00:00+09:00"))
+    monkeypatch.setattr(kis_supply.requests.Session, "request", lambda _s, method, url, **kw: handler(method, kw))
+    rows = collect_kis_supply(str(tmp_path), "run", "2026-12-01", {"005930", "000660"},
+                              existing if existing is not None else pd.DataFrame(), lambda: False)
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        events = [(kind, subject, json.loads(details)) for kind, subject, details in db.execute(
+            "SELECT kind, subject, details FROM update_events WHERE kind LIKE 'kis%' ORDER BY id")]
+    return rows, events
+
+
+def _token_then(get_response):
+    return lambda method, _kw: response({"access_token": "dummy", "expires_in": 3600}) if method == "POST" else get_response
+
+
+_SESSIONS = ["20261125", "20261126", "20261127", "20261130", "20261201"]
+
+
+@pytest.mark.parametrize("key,handler,reason,valid_rows", [
+    ("", _token_then(None), "configuration_required", 0),
+    ("test-key", lambda method, _kw: response({"msg": "denied"}, status=401), "authorization_error", 0),
+    ("test-key", lambda method, _kw: response({}, status=429, headers={"Retry-After": "60"}), "rate_limited", 0),
+    ("test-key", _token_then(response({"rt_cd": "0", "output2": []})), "no_valid_rows", 0),
+    ("test-key", _token_then(response({"rt_cd": "0", "output2": [
+        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "5"} for day in _SESSIONS]})),
+     "candidates_exhausted", 10),  # 종가 파일이 없어 기준 충족 전 후보가 끝난다. 성공은 valid_rows 로 구분한다
+])
+def test_kis_outcomes_are_distinguishable_in_diagnostics(tmp_path, monkeypatch, key, handler, reason, valid_rows):
+    """[INFRA-124] 설정 부족·인증 실패·쿼터·유효 자료 없음·보완 성공을 kis_supply 사유로 구분한다."""
+    rows, events = _kis_case(tmp_path, monkeypatch, "backfill", handler, key=key)
+    summary = [details for kind, _, details in events if kind == "kis_supply"][-1]
+    assert (summary["reason"], summary["valid_rows"], len(rows)) == (reason, valid_rows, valid_rows)
+    assert summary["kst_time"] == "18:00"
+    assert ("kis_cooldown" in {kind for kind, _, _ in events}) is (reason == "rate_limited")
+    raw = (tmp_path / "update_diagnostics.db").read_bytes()
+    assert b"test-secret" not in raw and b"dummy" not in raw and b"denied" not in raw
+
+
+def test_kis_shadow_compares_unit_sign_and_real_zero_without_writing_rows(tmp_path, monkeypatch):
+    """[INFRA-124] 같은 종목·거래일의 pykrx 값과 대조해 일치·실제 0·부호·배율 차이를 값 없이 센다."""
+    days = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in _SESSIONS]
+    exact = {days[0]: (0, 0), days[1]: (1200, -300), days[2]: (1200, -300), days[3]: (1200, -300), days[4]: (1200, -300)}
+    existing = pd.DataFrame([{"date": day, "ticker": "005930", "foreign_buy": f, "inst_buy": i, "source": "pykrx"}
+                             for day, (f, i) in exact.items()])
+    kis_values = {_SESSIONS[0]: ("0", "0"), _SESSIONS[1]: ("1200", "-300"), _SESSIONS[2]: ("-1200", "-300"),
+                  _SESSIONS[3]: ("1200000", "-300000"), _SESSIONS[4]: ("1200", "-300")}
+    handler = _token_then(response({"rt_cd": "0", "output2": [
+        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in kis_values.items()]}))
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
+    assert rows == []
+    sample = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "005930")
+    assert sample["role"] == "sample"
+    assert {key: sample[key] for key in ("compared", "matched", "zero_compared", "zero_matched",
+                                         "sign_mismatch", "scale_mismatch")} == {
+        "compared": 5, "matched": 3, "zero_compared": 1, "zero_matched": 1, "sign_mismatch": 1, "scale_mismatch": 1}
+    candidate = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "000660")
+    assert candidate["role"] == "candidate" and candidate["valid_rows"] == 5
+    assert not (tmp_path / "all_institutional_trend_data.csv").exists()
+
+
+def test_kis_window_only_shortfall_prefers_priced_one_day_gaps_and_second_run_completes(tmp_path, monkeypatch):
+    """[INFRA-125] 당일은 통과하고 5거래일만 부족하면 유효 종가·과거 하루 결측 종목부터 부르고,
+    요청 한도로 일부만 복구되어도 다음 실행이 새 후보로 완전 종목 수를 늘린다."""
+    from services.selection_input_quality import selection_supply_window, supply_coverage, supply_coverage_ready
+
+    kis_supply = _configure_backfill(monkeypatch)
+    # 실행당 요청 2건. 첫 실행은 토큰 1 + 조회 1, 이후는 워커 메모리의 토큰으로 조회 2건이다
+    monkeypatch.setattr(kis_supply, "_MAX_REQUESTS", 2)
+    day = "2026-12-01"
+    sessions = sorted(selection_supply_window(day))
+    tickers = {f"{i:06d}" for i in range(1, 11)}  # 기준 9
+    priced = sorted(tickers - {"000010"})
+    pd.DataFrame({"ticker": priced, "date": day, "close": 100}).to_csv(tmp_path / "daily_prices.csv", index=False)
+    gaps = {"000006": {sessions[0]}, "000007": {sessions[2]}, "000008": set(sessions[:3]),
+            "000009": set(sessions[:2]), "000010": {sessions[1]}}  # 000010 은 유효 종가 없음
+    stored = pd.DataFrame([
+        {"date": session, "ticker": ticker, "foreign_buy": 1, "inst_buy": 0, "source": "pykrx"}
+        for ticker in sorted(tickers) for session in sessions if session not in gaps.get(ticker, ())
+    ])
+    before = supply_coverage(stored, tickers, day, set(priced))
+    assert (before["target_valid"], before["window_complete"], before["required"]) == (10, 5, 9)
+    queries, outputs = [], {}
+
+    def request(_session, method, _url, **kwargs):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        queries.append(kwargs["params"]["FID_INPUT_ISCD"])
+        assert kwargs["params"]["FID_INPUT_DATE_1"] == "20261201"
+        return response({"rt_cd": "0", "output2": outputs.get(queries[-1], [
+            {"stck_bsop_date": s.replace("-", ""), "frgn_ntby_tr_pbmn": "7", "orgn_ntby_tr_pbmn": "0"}
+            for s in sessions])})
+
+    monkeypatch.setattr(kis_supply.requests.Session, "request", request)
+    # 0회차: 000006 이 자료를 주지 않으면 다음 실행은 같은 조건의 000007 을 먼저 시도한다
+    outputs["000006"] = []
+    assert collect_kis_supply(str(tmp_path), "r0", day, tickers, stored, lambda: False) == []
+    assert queries == ["000006"]
+    outputs.clear()
+    queries.clear()
+
+    first = collect_kis_supply(str(tmp_path), "r1", day, tickers, stored, lambda: False)
+    assert queries == ["000007", "000006"]
+    assert {(row["ticker"], row["date"]) for row in first} == {("000007", sessions[2]), ("000006", sessions[0])}
+    stored = pd.concat([stored, pd.DataFrame(first)], ignore_index=True)
+    middle = supply_coverage(stored, tickers, day, set(priced))
+    assert middle["window_complete"] == 7 and not supply_coverage_ready(middle)
+
+    queries.clear()
+    second = collect_kis_supply(str(tmp_path), "r2", day, tickers, stored, lambda: False)
+    assert queries == ["000009", "000008"]  # 복구된 종목은 다시 부르지 않고, 빠진 날이 적은 종목부터
+    stored = pd.concat([stored, pd.DataFrame(second)], ignore_index=True)
+    after = supply_coverage(stored, tickers, day, set(priced))
+    assert after["window_complete"] == 9 and supply_coverage_ready(after)
+    # 기존 정상 행은 그대로이고 과거 결측은 0 이나 당일 값으로 채우지 않았다
+    assert stored.duplicated(["ticker", "date"]).sum() == 0
+    assert set(stored.loc[stored["source"].eq("kis_exact"), "foreign_buy"]) == {7}
+    assert len(stored.loc[stored["source"].eq("pykrx")]) == 50 - 8
+
+
+def test_kis_configuration_required_names_missing_settings_without_values(tmp_path, monkeypatch):
+    """[INFRA-125] 설정 부족은 빠진 변수 이름만 남긴다."""
+    rows, events = _kis_case(tmp_path, monkeypatch, "backfill", _token_then(None), key="")
+    summary = [details for kind, _, details in events if kind == "kis_supply"][-1]
+    assert (summary["reason"], summary["missing"]) == ("configuration_required", ["KIS_APP_KEY"])
+    assert rows == [] and b"test-secret" not in (tmp_path / "update_diagnostics.db").read_bytes()
+
+
+def test_kis_shadow_records_whether_response_reaches_missing_past_date(tmp_path, monkeypatch):
+    """[INFRA-125] 후보마다 필요한 거래일 수와 응답의 가장 이른 거래일을 남겨, 과거 결측일 확보 여부를 본다."""
+    (tmp_path / "daily_prices.csv").write_text("date,ticker,close\n2026-12-01,000660,100\n")
+    existing = pd.DataFrame([{"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "ticker": "000660", "foreign_buy": 1,
+                              "inst_buy": 1, "source": "toss"} for d in _SESSIONS[1:]])
+    handler = _token_then(response({"rt_cd": "0", "output2": [
+        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "1", "orgn_ntby_tr_pbmn": "1"} for day in _SESSIONS[2:]]}))
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
+    candidate = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "000660")
+    # 11/25 하나가 필요한데 응답은 11/27 까지만 닿는다
+    assert (candidate["wanted"], candidate["valid_rows"], candidate["earliest_date"]) == (1, 0, "2026-11-27")
+    assert (candidate["outcome"], candidate["missing_dates"], candidate["returned_wanted"]) == (
+        "not_returned", ["2026-11-25"], 0)
+    assert rows == [] and not (tmp_path / "all_institutional_trend_data.csv").exists()
+
+
+@pytest.mark.parametrize("kis,exact,scaled", [
+    ((-1000, 10), (-1, 10), True),
+    ((10**15, 1), (10**12, 1), True),
+    ((999_999_999_999_999, 1), (1, 1), False),  # log10 로 판정하면 15.0 이 되어 배율로 잘못 센다
+    ((3, 9), (1, 3), False),
+    ((0, 10), (1, 10), False),
+])
+def test_kis_scale_mismatch_counts_only_exact_powers_of_ten(kis, exact, scaled):
+    from services.kis_supply import _compare_amounts
+
+    stats = _compare_amounts([({"foreign_buy": kis[0], "inst_buy": kis[1]}, exact)])
+    assert stats["scale_mismatch"] == int(scaled) and stats["matched"] == 0
+
+
+@pytest.mark.parametrize("multiplier", ["1", "1000000"])
+def test_kis_shadow_identifies_rounded_million_won_unit_regardless_of_configured_multiplier(
+        tmp_path, monkeypatch, multiplier):
+    """[INFRA-125] KIS 가 백만 원 단위로 반올림해 주면 정확 일치는 0 이어도 unit_fit 이 배율을 가리키고,
+    단위 미만 금액이 0 으로 보이는 경우를 실제 0 과 따로 센다."""
+    days = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in _SESSIONS]
+    exact = {days[0]: (0, 0), days[1]: (1_499_999, -2_500_000), days[2]: (-300_000, 7_000_000),
+             days[3]: (12_345_678, -9_876_543), days[4]: (999_999, 0)}
+    raw = {_SESSIONS[0]: ("0", "0"), _SESSIONS[1]: ("1", "-3"), _SESSIONS[2]: ("0", "7"),
+           _SESSIONS[3]: ("12", "-10"), _SESSIONS[4]: ("1", "0")}
+    existing = pd.DataFrame([{"date": day, "ticker": "005930", "foreign_buy": f, "inst_buy": i, "source": "pykrx"}
+                             for day, (f, i) in exact.items()])
+    handler = _token_then(response({"rt_cd": "0", "output2": [
+        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in raw.items()]}))
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing, multiplier=multiplier)
+    sample = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "005930")
+    # 0·100만 원 미만 행은 어느 배율에도 맞으므로 배율 근거(unit_evidence)에서 뺀다
+    assert sample["unit_evidence"] == 3
+    assert sample["unit_fit"] == {"1": 0, "1000": 0, "10000": 0, "1000000": 3}
+    assert sample["foreign_fit"] == (5 if multiplier == "1000000" else 1)
+    assert sample["matched"] == 1  # 어느 배율이든 실제 0 인 날만 원 단위로 정확히 일치한다
+    assert (sample["zero_compared"], sample["zero_matched"], sample["rounded_zero"]) == (2, 1, 1)
+    assert sample["sign_mismatch"] == 0
+    assert rows == [] and not (tmp_path / "all_institutional_trend_data.csv").exists()
+
+
+def test_kis_shadow_summary_counts_only_candidate_rows(tmp_path, monkeypatch):
+    """[INFRA-124] sample 이 응답해도 결측 후보가 모두 빈 응답이면 보완 성공이 아니라 no_valid_rows 다."""
+    days = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in _SESSIONS]
+    existing = pd.DataFrame([{"date": day, "ticker": "005930", "foreign_buy": 1200, "inst_buy": -300, "source": "pykrx"}
+                             for day in days])
+    full = response({"rt_cd": "0", "output2": [
+        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "1200", "orgn_ntby_tr_pbmn": "-300"} for day in _SESSIONS]})
+    empty = response({"rt_cd": "0", "output2": []})
+
+    def handler(method, kwargs):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        return full if kwargs["params"]["FID_INPUT_ISCD"] == "005930" else empty
+
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
+    summary = [details for kind, _, details in events if kind == "kis_supply"][-1]
+    assert (rows, summary["reason"], summary["valid_rows"]) == ([], "no_valid_rows", 0)
+    sample = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "005930")
+    assert sample["role"] == "sample" and sample["valid_rows"] == 5
+
+
+_DAYS = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in _SESSIONS]
+
+
+def _rounded_case(tmp_path, monkeypatch, mode):
+    """[INFRA-125] 005930 은 pykrx 정확값이 있는 대조 표본, 000660 은 11/25·11/26 이 빠진 유효 종가 후보다.
+    KIS 는 백만 원 단위로 반올림한 값을 주고, 후보의 11/25 외국인 금액은 0 이다."""
+    (tmp_path / "daily_prices.csv").write_text("date,ticker,close\n2026-12-01,005930,100\n2026-12-01,000660,100\n")
+    exact = [(2_400_000, -300_000), (-5_100_000, 0), (0, 0), (800_000, 3_000_000), (-1_200_000, -7_600_000)]
+    existing = pd.DataFrame(
+        [{"date": day, "ticker": "005930", "foreign_buy": f, "inst_buy": i, "source": "pykrx"}
+         for day, (f, i) in zip(_DAYS, exact)]
+        # 000660 의 실제 0 은 pykrx 가 아닌 출처라 대조 표본이 되지 않고 결측 후보로 남는다
+        + [{"date": day, "ticker": "000660", "foreign_buy": 0, "inst_buy": 0, "source": "toss"} for day in _DAYS[2:]])
+    kis = {
+        "005930": [("2", "0"), ("-5", "0"), ("0", "0"), ("1", "3"), ("-1", "-8")],
+        "000660": [("0", "4"), ("6", "-2"), ("9", "9"), ("9", "9"), ("9", "9")],
+    }
+
+    def handler(method, kw):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        ticker = kw["params"]["FID_INPUT_ISCD"]
+        return response({"rt_cd": "0", "output2": [
+            {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i}
+            for day, (f, i) in zip(_SESSIONS, kis[ticker])]})
+
+    return _kis_case(tmp_path, monkeypatch, mode, handler, existing=existing, multiplier="1000000"), existing
+
+
+def test_kis_rounded_zero_with_pykrx_and_unverified_zero_without_it_are_separated(tmp_path, monkeypatch):
+    (rows, events), _ = _rounded_case(tmp_path, monkeypatch, "shadow")
+    attempts = {subject: details for kind, subject, details in events if kind == "kis_attempt"}
+    sample, candidate = attempts["005930"], attempts["000660"]
+    # 대조 표본: 11/25 기관 -30만·11/26 기관 0·11/30 외국인 80만 중 KIS 0 이면서 pykrx 0 이 아닌 행은 11/25 하나다
+    assert (sample["rounded_zero"], sample["zero_compared"], sample["zero_matched"]) == (1, 2, 1)
+    assert (sample["unit_evidence"], sample["unit_fit"]["1000000"], sample["unit_fit"]["1"]) == (4, 4, 0)
+    assert (sample["foreign_pos"], sample["foreign_neg"], sample["inst_neg"], sample["inst_small"]) == (1, 2, 1, 3)
+    assert sample["sign_mismatch"] == sample["foreign_sign_mismatch"] == sample["inst_sign_mismatch"] == 0
+    # 결측 후보: 비교할 pykrx 가 없으므로 rounded_zero 가 아니라 unverified_zero 로 세고 복구로 치지 않는다
+    assert (candidate["compared"], candidate["rounded_zero"], candidate["unverified_zero"]) == (0, 0, 1)
+    assert (candidate["outcome"], candidate["wanted_dates"], candidate["missing_dates"], candidate["valid_rows"]) == (
+        "unusable_amounts", _DAYS[:2], [_DAYS[0]], 1)
+    assert rows == [] and not (tmp_path / "all_institutional_trend_data.csv").exists()
+
+
+def test_kis_backfill_does_not_store_or_count_unverified_rounded_zero(tmp_path, monkeypatch):
+    from services.selection_input_quality import supply_coverage
+
+    (rows, events), existing = _rounded_case(tmp_path, monkeypatch, "backfill")
+    # 11/26 만 저장되고 11/25 의 미확인 0 은 저장하지 않아 000660 은 5거래일 미완성으로 남는다
+    assert rows == [{"date": _DAYS[1], "ticker": "000660", "foreign_buy": 6_000_000, "inst_buy": -2_000_000,
+                     "source": "kis_rounded"}]
+    merged = pd.concat([existing, pd.DataFrame(rows)], ignore_index=True)
+    assert supply_coverage(merged, {"005930", "000660"}, _DAYS[-1], {"005930", "000660"})["window_complete"] == 1
+    # 기존에 검증된 실제 0(pykrx)은 요청 대상이 아니어서 그대로 남는다
+    assert existing.loc[existing["ticker"].eq("000660"), "foreign_buy"].eq(0).all()
+    summary = [details for kind, _, details in events if kind == "kis_supply"][-1]
+    assert (summary["reason"], summary["valid_rows"]) == ("candidates_exhausted", 1)
+
+
+@pytest.mark.parametrize("pages,limit,outcome", [
+    ([("M", _SESSIONS[2:]), ("", _SESSIONS[:2])], 30, "recovered"),       # 연속조회 2쪽째에서 과거 결측일 확보
+    ([("M", _SESSIONS[3:]), ("M", _SESSIONS[2:3])], 30, "page_limit"),   # 종목당 2쪽 안에 못 닿았고 더 남음: 미확인
+    ([("", _SESSIONS[2:])], 30, "not_returned"),                          # 공급자가 필요한 날짜를 주지 않음
+    ([("M", _SESSIONS[3:]), ("", _SESSIONS[:2])], 2, "unconfirmed"),     # 요청 한도로 연속조회 중단: 미확인
+])
+def test_kis_candidate_outcome_separates_recovery_provider_gap_and_unconfirmed(
+        tmp_path, monkeypatch, pages, limit, outcome):
+    from services import kis_supply
+
+    monkeypatch.setattr(kis_supply, "_MAX_REQUESTS", limit)
+    (tmp_path / "daily_prices.csv").write_text("date,ticker,close\n2026-12-01,005930,100\n2026-12-01,000660,100\n")
+    existing = pd.DataFrame([{"date": day, "ticker": ticker, "foreign_buy": 1, "inst_buy": 1, "source": "toss"}
+                             for ticker in ("005930", "000660") for day in _DAYS
+                             if not (ticker == "000660" and day in _DAYS[:2])])
+    served = iter(pages)
+
+    def handler(method, kw):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        cont, days = next(served)
+        return response({"rt_cd": "0", "output2": [
+            {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "-4", "orgn_ntby_tr_pbmn": "5"} for day in days]},
+            headers={"tr_cont": cont})
+
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
+    attempt = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "000660")
+    assert attempt["outcome"] == outcome
+    if outcome != "unconfirmed":
+        assert attempt["missing_dates"] == ([] if outcome == "recovered" else _DAYS[:2])
+        assert attempt["requests"] == len(pages)
+    assert rows == []
+
+
+def test_kis_shadow_sample_covers_positive_negative_and_small_amounts_for_both_investors():
+    from services.kis_supply import _diverse_sample
+
+    exact = {
+        ("000001", "d1"): (5_000_000, 6_000_000), ("000001", "d2"): (7_000_000, 8_000_000),
+        ("000002", "d1"): (9_000_000, 9_000_000),  # 이미 덮인 유형만 있어 건너뛴다
+        ("000003", "d1"): (-5_000_000, 0),
+        ("000004", "d1"): (300_000, -2_000_000),
+    }
+    assert _diverse_sample(exact, {}) == ["000001", "000003", "000004"]
+    # 같은 유형을 덮는 종목끼리는 최근에 대조하지 않은 종목을 고른다
+    assert _diverse_sample(exact, {"000001": 9}) == ["000002", "000003", "000004"]

@@ -158,6 +158,7 @@ it('최근 수동 실행의 성공, 직접 실패, 보류를 카드에 각각 �
   expect(screen.getByText('유효 종가 5거래일 수급 1,664/1,996')).toBeInTheDocument();
   expect(screen.getByText('기준 1,797')).toBeInTheDocument();
   expect(screen.getByText('유효 종가 종목 1,990')).toBeInTheDocument();
+  expect(screen.getByText('당일 91종목 부족, 5거래일 133종목 부족')).toBeInTheDocument();
   expect(screen.getByText('실행 보류')).toBeInTheDocument();
   expect(screen.getByText('기관·외국인 수급 수집 실패로 실행하지 않았습니다.')).toBeInTheDocument();
 });
@@ -177,4 +178,33 @@ it('수급 수치 일부가 빠진 상태 파일도 화면을 깨뜨리지 않�
   expect(screen.getByText('유효 종가 5거래일 수급 -/-')).toBeInTheDocument();
   expect(screen.getByText('기준 0')).toBeInTheDocument();
   expect(screen.queryByText(/유효 종가 종목/)).toBeNull();
+  expect(screen.queryByText(/부족|충족/)).toBeNull();
+});
+
+it('[INFRA-125] 당일 기준을 넘고 5거래일만 부족하면 그 조건과 공급자 중단 사유를 함께 표시한다', async () => {
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: [{ name: 'Institutional Trend', path: 'x', exists: true, size: '1 KB', rowCount: 1 }],
+        update_status: { isRunning: false } }
+    : { isRunning: false, items: [
+      { name: 'Institutional Trend', status: 'error', reason: 'supply_provider_client_state',
+        coverage: { target_valid: 1836, window_complete: 1759, required: 1797, expected: 1996, priced: 1970 } },
+    ] });
+
+  render(<DataStatusPage />);
+  expect(await screen.findByText('당일 기준 충족, 5거래일 38종목 부족')).toBeInTheDocument();
+  expect(screen.getByText(/요청 클라이언트 상태를 거부해 보완 수집을 중단/)).toBeInTheDocument();
+});
+
+it('수급 기준 수가 빠진 수치는 NaN 문구 없이 표시한다', async () => {
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: [{ name: 'Institutional Trend', path: 'x', exists: true, size: '1 KB', rowCount: 1 }],
+        update_status: { isRunning: false } }
+    : { isRunning: false, items: [
+      { name: 'Institutional Trend', status: 'error', reason: 'supply_provider_errors',
+        coverage: { target_valid: 1836, window_complete: 1759, expected: 1996 } },
+    ] });
+
+  render(<DataStatusPage />);
+  expect(await screen.findByText('기준 -')).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain('NaN');
 });

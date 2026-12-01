@@ -135,6 +135,34 @@ def supply_coverage_ready(coverage: dict[str, int]) -> bool:
     return coverage["expected"] > 0 and min(coverage["target_valid"], coverage["window_complete"]) >= coverage["required"]
 
 
+def supply_shortfall_text(coverage: dict[str, int]) -> str:
+    """실제로 막힌 조건. 예: 「당일 기준 충족, 5거래일 38종목 부족」."""
+    return ", ".join(
+        f"{label} 기준 충족" if coverage[key] >= coverage["required"]
+        else f"{label} {coverage['required'] - coverage[key]}종목 부족"
+        for label, key in (("당일", "target_valid"), ("5거래일", "window_complete"))
+    )
+
+
+def supply_candidate_order(
+    tickers, days_by_ticker: dict[str, set[str]], dates: frozenset[str], trade_date: str,
+    priced: set[str], attempts: dict[str, int], *, target_short: bool, window_short: bool,
+) -> list[str]:
+    """보강 요청 순서. 줄일 수 있는 부족분이 많은 종목 → 빠진 거래일이 적은 종목 → 시도가 적은 종목.
+
+    당일 기준만 통과했다면 유효 종가 종목만 남고, 과거 하루만 빠진 종목이 먼저 온다.
+    어느 부족분도 줄이지 못하는 종목(당일 충족 뒤 유효 종가 없는 종목 등)은 요청하지 않는다.
+    """
+    def gains(ticker: str) -> int:
+        return (int(target_short and trade_date not in days_by_ticker.get(ticker, ()))
+                + int(window_short and ticker in priced))
+
+    useful = [t for t in tickers if days_by_ticker.get(t, set()) != dates and gains(t)]
+    return sorted(useful, key=lambda t: (
+        -gains(t), len(dates - days_by_ticker.get(t, set())), attempts.get(t, 0), t,
+    ))
+
+
 def valid_price_tickers(prices: pd.DataFrame, expected: set[str], trade_date: str) -> set[str]:
     priced: set[str] = set()
     if {"ticker", "date", "close"}.issubset(prices.columns):

@@ -2356,6 +2356,41 @@ def test_toss_backfill_stops_after_three_consecutive_http_400_on_different_ticke
     assert b"fixture text" not in raw
 
 
+_CLIENT_STATE = {"error": {"code": "invalid-client-state", "message": "fixture text must not be stored",
+                           "statusCode": 400}}
+_OTHER_400 = {"error": {"code": "INVALID_PRODUCT"}}
+
+
+def test_invalid_client_state_streak_is_reported_apart_from_no_data(monkeypatch, tmp_path):
+    """[INFRA-124] 2026-12-01 23:01 운영 응답 형태. 종목 자료 없음이 아니라 공급자 거부로 남긴다."""
+    result, calls, _, failure = _toss_backfill_case(
+        monkeypatch, tmp_path, {f"{i:06d}": (400, _CLIENT_STATE, {}) for i in range(1, 11)})
+    assert result is False and len(calls) == 3
+    assert failure[0] == "supply_provider_client_state"
+    attempts = [details for _, details in _toss_events(tmp_path, "toss_attempt")]
+    assert attempts == [{
+        "outcome": "client_state_rejected", "returned_rows": 0, "http_status": 400,
+        "provider_code": "invalid-client-state",
+        "provider_keys": ["error", "error.code", "error.message", "error.statusCode"],
+    }] * 3
+    assert _toss_events(tmp_path, "toss_backfill")[-1][1]["reason"] == "client_state_rejected"
+    assert b"fixture text" not in (tmp_path / "update_diagnostics.db").read_bytes()
+
+
+def test_mixed_400_streak_stays_provider_errors_and_single_rejection_recovers(monkeypatch, tmp_path):
+    from services.selection_input_quality import selection_supply_window
+
+    ok = {"result": {"body": [{"baseDate": day, "close": 1000, "netForeignerBuyVolume": 0,
+                               "netInstitutionBuyVolume": 0} for day in sorted(selection_supply_window("2026-12-01"))]}}
+    responses = {"000001": (400, _CLIENT_STATE, {}), "000002": (200, ok, {}),
+                 "000003": (400, _CLIENT_STATE, {}), "000004": (400, _OTHER_400, {}), "000005": (400, _CLIENT_STATE, {})}
+    result, calls, _, failure = _toss_backfill_case(monkeypatch, tmp_path, responses)
+    assert result is False and calls == ["000001", "000002", "000003", "000004", "000005"]
+    assert failure[0] == "supply_provider_errors"
+    outcomes = [details["outcome"] for _, details in _toss_events(tmp_path, "toss_attempt")]
+    assert outcomes == ["client_state_rejected", "ok", "client_state_rejected", "http_400", "client_state_rejected"]
+
+
 def test_provider_stop_reason_is_kept_even_when_prices_are_also_short(monkeypatch, tmp_path):
     """[INFRA-123] 종가 부족이 함께 있어도 공급자 400 연속 중단을 사유로 남기고 종가 수는 coverage 로 보인다."""
     monkeypatch.setattr(init_data, "valid_price_tickers", lambda _p, expected, _d: set(sorted(expected)[:5]))

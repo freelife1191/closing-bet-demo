@@ -82,9 +82,19 @@ function formatCount(value?: number): string {
   return typeof value === 'number' ? value.toLocaleString('ko-KR') : '-';
 }
 
+// 실제로 막힌 조건. 예: 「당일 기준 충족, 5거래일 38종목 부족」 (Python supply_shortfall_text 와 같은 문구)
+function supplyShortfallText(coverage: SupplyCoverage): string {
+  return ([['당일', coverage.target_valid], ['5거래일', coverage.window_complete]] as const)
+    .map(([label, count]) => (count >= coverage.required
+      ? `${label} 기준 충족`
+      : `${label} ${formatCount(coverage.required - count)}종목 부족`))
+    .join(', ');
+}
+
 const UPDATE_REASONS: Record<string, string> = {
   supply_coverage_shortfall: '기준일 수급 또는 유효 종가 종목의 5거래일 수급이 수집 기준에 미달했습니다.',
   supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 또는 5거래일 수급이 부족합니다.',
+  supply_provider_client_state: '공급자가 요청 클라이언트 상태를 거부해 보완 수집을 중단했습니다. 종목 자료 없음과 다른 공급자 측 거부입니다.',
   supply_provider_errors: '공급자 오류가 연속 발생해 보완 수집을 중단했습니다.',
   supply_universe_empty: '대상 종목 목록이 비어 있어 수급 기준을 판정할 수 없습니다. 종목 목록을 먼저 수집하세요.',
   supply_prices_missing: '기준일 유효 종가 종목이 부족해 5거래일 수급 기준을 충족할 수 없습니다. 일별 주가의 기준일 자료를 확인하세요.',
@@ -117,6 +127,10 @@ function UpdateOutcome({ item }: { item?: UpdateItem }) {
       {reason && <p className="mt-1 text-xs">{reason}</p>}
       {item.coverage && (
         <ul className="mt-1 text-xs">
+          {typeof item.coverage.target_valid === 'number' && typeof item.coverage.window_complete === 'number'
+            && typeof item.coverage.required === 'number' && (
+            <li className="font-semibold">{supplyShortfallText(item.coverage)}</li>
+          )}
           <li>당일 수급 {formatCount(item.coverage.target_valid)}/{formatCount(item.coverage.expected)}</li>
           <li>유효 종가 5거래일 수급 {formatCount(item.coverage.window_complete)}/{formatCount(item.coverage.expected)}</li>
           {item.coverage.priced !== undefined && <li>유효 종가 종목 {formatCount(item.coverage.priced)}</li>}

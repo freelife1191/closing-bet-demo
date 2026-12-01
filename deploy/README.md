@@ -29,6 +29,75 @@ sqlite3 -readonly data/update_diagnostics.db \
 
 진단 종류 `kis_supply`는 종료 사유와 실제 요청 수, `kis_attempt`는 후보 및 값 비교 건수, `kis_cooldown`은 공급자 대기 시간을 기록한다. 토큰은 워커 메모리에만 보관한다. 같은 저장소의 수집 잠금으로 동시 KIS 수집을 막고, 다른 워커가 최근 발급했다면 발급 대기 상태를 기록한다.
 
+`kis_supply.reason` 으로 다음 상태를 구분한다(`[INFRA-124]`). 비활성은 `disabled`(subject `off`), 설정 부족은 `configuration_required`, 인증 실패는 `authorization_error`, 쿼터 제한은 `rate_limited`(이번 실행에서 429·한도 코드 수신)와 `cooldown`(앞 실행의 대기 시간이 남아 요청하지 않음)이며, 대기 종료 시각은 별도 이벤트 `kis_cooldown`에 남는다. 유효 자료 없음은 `no_valid_rows`이다. 보완 성공은 `valid_rows`가 1 이상인 `coverage_met` 또는 `candidates_exhausted`이며, `valid_rows`는 결측 후보에서 얻은 행만 센다(shadow 대조용 sample 행은 제외). 그 밖의 주요 사유로 `request_limit`(실행당 30요청, 토큰 발급 1건 포함), `deadline`, `before_final_time`, `token_issuance_cooldown`, `no_missing_rows`, `collector_busy`, `transport_error`, `http_error`, `invalid_response`, `provider_error`, `user_stop`이 있다. `kst_time`은 기록 시각(KST)이다. 수급 판정 전에 기준일 유효 종가가 기준 수보다 적으면 KIS와 Toss를 부르지 않으므로 그 실행에는 `kis_supply` 기록이 없고, `supply_coverage.priced`로 원인을 확인한다.
+
+#### shadow 검증 절차
+
+실제 KIS 호출은 별도 승인 뒤에만 진행한다. 첫 검증은 운영 `.env`를 바꾸거나 재기동하지 않고 격리 실행기 `scripts/kis_supply_shadow.py`로 한다(`[INFRA-125]`).
+
+- 인자 없이 실행하면 `data/`의 종목 목록·일별 주가·수급 CSV를 읽기만 해 기준일 결측 목록을 다시 계산한다. 유효 종가가 있고 과거 하루만 빠진 종목 수를 결측일별로 보여 준다. KIS를 부르지 않는다.
+- `--call-kis`를 주면 세 CSV를 임시 디렉터리로 복사하고, 그 사본과 사본 쪽의 격리된 `update_diagnostics.db`로 KIS 조회 경로(`collect_kis_supply`, shadow 고정)만 실행한다. 전체 업데이트, Toss 백필, AI, 알림은 실행하지 않는다. 운영 `.env`는 읽기만 하고 키는 그 프로세스 환경에만 둔다. 실행 전후 원본 CSV의 해시가 다르면 오류로 끝난다. 출력과 진단 DB에는 키·토큰·응답 본문·금액이 없고 건수와 날짜만 있다.
+
+```bash
+venv/bin/python scripts/kis_supply_shadow.py --data-dir data
+```
+
+```bash
+venv/bin/python scripts/kis_supply_shadow.py --data-dir data --call-kis --multiplier 1
+```
+
+출력의 `shadow.checks`와 각 `kis_attempt`로 다음을 판정한다.
+
+1. **금액 필드**: 공식 예제(`koreainvestment/open-trading-api`의 `investor_trade_by_stock_daily`, `FHPTJ04160001`)는 `frgn_ntby_tr_pbmn`을 외국인 순매수 거래 대금, `orgn_ntby_tr_pbmn`을 기관계 순매수 거래 대금으로 정의한다. 단위와 반올림 규칙은 예제에 없다(2026-12-01 확인). 백만 원 단위 반올림은 추정이며, shadow 결과로만 확정한다.
+2. **대조 표본**: `role=sample`은 pykrx 값이 있는 종목·거래일과의 대조다. 외국인·기관 각각 절댓값 100만 원 이상인 양수(`*_pos`)와 음수(`*_neg`), 절댓값 100만 원 미만인 작은 금액·0(`*_small`)이 들어가도록 종목을 고른다. `checks.sample_cases`의 여섯 값이 모두 1 이상이어야 한다.
+3. **배율**: `unit_fit`은 설정 배율과 무관하게 배율 후보(1·1000·10000·1000000)마다 KIS 원값이 pykrx 금액의 반올림 또는 0 방향 절사로 설명되는 행 수다. 0과 작은 금액은 여러 배율에 동시에 맞으므로 `|pykrx| ≥ 100만 원`인 금액이 있는 행(`unit_evidence`)만 센다. `unit_evidence`가 10 이상이고 한 배율만 `unit_evidence`와 같을 때 `checks.unit`이 정해진다. 투자자별 `foreign_fit`·`inst_fit`은 설정 배율에서 맞은 건수다.
+4. **부호**: `sign_mismatch`, `foreign_sign_mismatch`, `inst_sign_mismatch`가 0이어야 한다.
+5. **0 처리**: `zero_matched`/`zero_compared`는 pykrx 실제 0의 일치 건수다. `rounded_zero`는 KIS가 0을 줬지만 같은 날 pykrx가 0이 아닌 표본 행으로, 단위 미만 금액이 감춰진 경우다. 비교할 pykrx가 없는 결측 후보의 KIS 0은 `rounded_zero`가 아니라 `unverified_zero`로 센다. 배율이 1이 아니면 금액 하나라도 0인 KIS 행은 실제 0으로 확정할 수 없으므로 backfill에서도 저장하지 않고 5거래일 커버리지에 세지 않는다. 그 날짜는 결측으로 남는다. 기존에 저장된 검증된 0은 요청 대상이 아니므로 그대로 보존된다. 0이 아닌 값은 `source=kis_rounded`로 저장되고 선정 리포트의 `approximate`가 참이 된다. 배율이 1일 때만 `kis_exact`다.
+6. **과거 결측일**: `role=candidate`마다 `base_date`(요청 기준일), `wanted_dates`(실제 필요한 날짜), `missing_dates`(복구하지 못한 날짜), `earliest_date`·`latest_date`·`returned_dates`(연속조회를 포함해 응답이 닿은 범위), `returned_wanted`, `unverified_zero`, `requests`, `outcome`을 남긴다. `outcome`은 다음과 같다.
+   - `recovered`: 필요한 날짜를 모두 두 투자자 금액이 유효한 값으로 확보했다.
+   - `not_returned`: 연속조회가 끝났는데 필요한 날짜가 응답에 없다. 다른 날짜만 돌아온 경우도 여기에 들어가며 복구로 세지 않는다.
+   - `page_limit`: 종목당 2쪽 안에 필요한 날짜에 닿지 못했고 쪽이 더 남았다. 미확인이다.
+   - `unconfirmed`: 요청 한도·마감 시간 등으로 그 종목 조회가 중간에 끊겼다. 미확인이다.
+   - `unusable_amounts`: 필요한 날짜는 돌아왔지만 금액이 무효이거나 확인할 수 없는 0이다.
+7. **당일 자료 확정 시각**: 같은 거래일을 다른 시각에 다시 실행해 `kis_supply.kst_time`별 결과를 비교하고, 값이 확정되는 가장 이른 시각을 `KIS_SUPPLY_FINAL_AFTER_KST`로 정한다. 한 번의 실행으로는 판정할 수 없으므로 실행기는 항상 `backfill_ready: false`와 남은 확인 항목(`pending`)을 출력한다.
+
+배율, 0 처리, 필요한 과거 거래일 반환, 당일 확정 시각이 모두 확인된 뒤에만 `backfill`로 바꾼다. 하나라도 부족하면 운영 모드는 `off`로 유지하고 `pending`에 적힌 표본을 더 확인한다. 예를 들어 `unit_evidence`가 10 미만이면 다른 거래일·종목으로 다시 실행하고, 과거 결측 후보가 모두 `page_limit`·`unconfirmed`이면 요청 한도 안에서 후보를 바꿔 다시 실행한다. 실행당 30요청이므로 부족 종목이 많으면 여러 실행에 걸쳐 결측 행만 누적되며, 두 기준(당일 수급과 유효 종가 5거래일 수급 90%)을 넘어야 후속 분석이 시작된다.
+
+#### 후보 순서와 5거래일 부족 복구(`[INFRA-125]`)
+
+KIS와 Toss는 `services/selection_input_quality.py`의 `supply_candidate_order`로 같은 순서를 쓴다. 기준일(당일) 수급과 유효 종가 종목의 5거래일 완전 수급 중 기준(90%)에 못 미친 쪽만 줄일 대상으로 본다.
+
+- 당일 기준을 이미 넘었으면 유효 종가가 있는 종목만 요청하고, 빠진 거래일이 적은 종목부터 부른다. 유효 종가가 없는 종목은 어느 기준도 늘리지 못하므로 부르지 않는다.
+- 당일 기준도 미달이면 유효 종가가 있고 당일 행이 빠진 종목(두 부족분을 함께 줄임)을 먼저 부른다.
+- 같은 조건이면 최근에 시도하지 않은 종목을 먼저 부르므로, 자료를 주지 않는 종목이 매 실행 한도를 차지하지 않는다.
+- 실행당 요청 한도(KIS 30, Toss 종목 한도), 요청 간격, 쿨다운, 수집 잠금, 사용자 중단은 그대로다. 한 실행에 부족분 전체를 채운다고 가정하지 않는다. 확보한 행은 기존 잠금 병합으로 누적되고, 5거래일이 채워진 종목은 다음 실행의 후보에서 빠진다.
+- 과거 결측을 당일 값으로 대체하거나 0으로 채우지 않는다. 기존 정상 행과 `source`는 덮어쓰지 않는다.
+
+설정 부족(`configuration_required`)은 `missing`에 빠진 변수 이름만 남긴다. 화면과 VCP 실패 문구는 `당일 기준 충족, 5거래일 38종목 부족`처럼 실제로 막힌 조건을 공급자 중단 사유와 함께 표시한다.
+
+#### 운영 적용 절차와 확인 지표
+
+실제 KIS 호출, `.env` 변경, 재기동은 각각 별도 승인 뒤 진행한다. 장 중에는 진행하지 않는다.
+
+1. 코드 배포 후 백엔드와 Next를 재기동한다. `KIS_SUPPLY_MODE`는 바꾸지 않는다(기본 `off`). 다음 수동 업데이트에서 `kis_supply` 기록이 `subject=off`, `reason=disabled`로 남는지 확인한다.
+2. 위 shadow 검증 절차를 진행한다. 특히 실제 결측 후보(`role=candidate`)의 `outcome`과 `missing_dates`로 과거 결측일을 확보할 수 있는지 본다.
+3. 단위·부호·실제 0·게시 시각이 확인되면 `backfill`로 바꾸고 재기동한다.
+4. 장 마감 뒤 Institutional Trend를 실행하고, 같은 `run_id`에서 다음을 확인한다.
+   - `supply_coverage`(`pykrx_merged`)와 `toss_backfill`의 `target_valid`, `window_complete`, `required`, `priced`
+   - `kis_supply.reason`, `requests`, `valid_rows`. 한도로 끝났다면 `request_limit`이다
+   - `kis_attempt`의 종목 순서. 당일 기준이 충족된 상태라면 과거 하루 결측 종목이 먼저 나와야 한다
+5. `window_complete`가 `required`에 못 미치면 같은 거래일에 다시 실행해 값이 늘어나는지 본다. 쿨다운이 기록됐다면 `retry_at_epoch` 뒤에 실행한다.
+6. 운영 복구 완료는 실제 자료로 `window_complete >= required`이고 `target_valid >= required`가 된 실행에서만 판단한다. 그 뒤에 후속 분석(VCP·종가베팅)이 시작되는지 확인한다.
+
+```bash
+sqlite3 -readonly data/update_diagnostics.db \
+  "SELECT kind, subject, details FROM update_events WHERE run_id = '<run_id>' AND kind IN ('supply_coverage','kis_supply','kis_attempt','toss_backfill') ORDER BY id;"
+```
+
+#### Toss 수급 경로의 한계
+
+현재 Toss 보강은 `wts-info-api.tossinvest.com/api/v1/stock-infos/trade/trend/trading-trend`를 쓴다. 이 호스트와 경로는 토스증권 공식 Open API 문서에 없다(2026-12-01 확인). 공식 문서의 투자자 동향은 `openapi.tossinvest.com`의 `GET /api/v1/stocks/{symbol}/investor-trading`이다. 이 경로는 OAuth 2.0 클라이언트 자격 증명과 허용 IP 등록이 필요하고, 거래량만 제공하며 금액은 제공하지 않는다. 운영에서 관측한 400 `invalid-client-state`도 공식 오류 코드 목록에 없다. 요청 형식이나 인증 방식을 바꿀 근거가 없으므로 코드는 바꾸지 않았다. 이 400은 `client_state_rejected`로 분류하며, 세 건이 연속되면 `supply_provider_client_state` 사유로 중단한다. 공식 경로로 옮기려면 자격 증명 발급, 약관상 사용 범위 검토, 별도 승인이 필요하다.
+
 ## systemd 사용자 서비스로 운영하는 경우
 
 두 사용자 유닛이 사용하는 체크아웃에 최신 소스를 반영한 뒤 `./restart_prod.sh`를 실행합니다. 두 서비스를 중지하고 `scripts/sync_dependencies.sh`로 Python 가상환경과 Python·Node 의존성을 준비한 뒤 Next.js 운영 빌드를 생성합니다. 백엔드를 먼저 시작해 `/api/kr/market-gate` 응답을 확인한 뒤 프런트엔드를 시작합니다. 준비 확인에 쓰는 포트는 루트 `.env`의 `FLASK_PORT`, `FRONTEND_PORT`와 유닛 설정을 일치시켜야 합니다.

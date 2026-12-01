@@ -21,7 +21,9 @@ import requests
 from engine.constants import SCREENING
 from engine.http_retry import retry_after_seconds
 from services.kr_market_data_cache_core import load_csv_file
-from services.selection_input_quality import KST, selection_supply_window, valid_price_tickers, valid_unique_supply_rows
+from services.selection_input_quality import (
+    KST, selection_supply_window, supply_candidate_order, valid_price_tickers, valid_unique_supply_rows,
+)
 from services.update_diagnostics import read_supply_backfill_history, record_update_events
 
 _HOSTS = {
@@ -34,6 +36,9 @@ _MAX_REQUESTS = 30
 _MAX_SECONDS = 90
 _MIN_AMOUNT = -(2**63)
 _MAX_AMOUNT = 2**63 - 1
+_UNITS = (1, 1000, 10000, 1000000)
+# 이보다 작은 금액은 여러 배율 후보에 동시에 맞을 수 있어 배율 근거로 쓰지 않는다
+_UNIT_EVIDENCE_MIN = max(_UNITS)
 _TOKEN: tuple[str, str, float] | None = None
 
 
@@ -83,9 +88,86 @@ def _parse_rows(payload: dict, ticker: str, wanted: frozenset[str], unit: int) -
         foreign_amount, institution_amount = (int(amount) * unit for amount in amounts)
         if not all(_MIN_AMOUNT <= amount <= _MAX_AMOUNT for amount in (foreign_amount, institution_amount)):
             continue
+        # [INFRA-125] 원 단위가 아니면 공급자가 그 단위로 반올림·절사한 값이므로 정확값으로 표기하지 않는다
         rows_by_date[day] = {"date": day, "ticker": ticker, "foreign_buy": foreign_amount,
-                             "inst_buy": institution_amount, "source": "kis_exact"}
+                             "inst_buy": institution_amount, "source": "kis_exact" if unit == 1 else "kis_rounded"}
     return list(rows_by_date.values())
+
+
+def _power_of_ten_ratio(left: int, right: int) -> bool:
+    """두 0 아닌 정수가 10, 100, ... 배 차이인지 정수로만 판정한다(log10 부동소수점 오차를 피한다)."""
+    small, large = sorted((abs(left), abs(right)))
+    if small == 0 or large % small:
+        return False
+    digits = str(large // small)
+    return len(digits) > 1 and digits == "1" + "0" * (len(digits) - 1)
+
+
+def _fits_unit(raw: int, exact: int, unit: int) -> bool:
+    """공급자 원값 raw 가 원 단위 exact 를 unit 단위로 반올림하거나 0 방향으로 절사한 값인지 본다."""
+    sign = -1 if exact < 0 else 1
+    return raw in {sign * (abs(exact) // unit), sign * ((abs(exact) + unit // 2) // unit)}
+
+
+def _amount_cases(amounts: tuple) -> set[str]:
+    """대조 표본의 금액 유형. 배율 근거가 되는 큰 양수·음수와 단위 미만(0 포함)을 투자자별로 나눈다."""
+    return {
+        f"{investor}_{'small' if abs(int(value)) < _UNIT_EVIDENCE_MIN else 'pos' if int(value) > 0 else 'neg'}"
+        for investor, value in zip(("foreign", "inst"), amounts)
+    }
+
+
+def _diverse_sample(exact: dict[tuple[str, str], tuple], attempts: dict[str, int], limit: int = 3) -> list[str]:
+    """[INFRA-125] 외국인·기관 각각 양수·음수·작은 금액이 표본에 들어가도록 대조 종목을 고른다.
+    같은 조건이면 최근에 대조하지 않은 종목을 고른다."""
+    cases: dict[str, set[str]] = {}
+    for (ticker, _), amounts in exact.items():
+        cases.setdefault(ticker, set()).update(_amount_cases(amounts))
+    covered: set[str] = set()
+    sample: list[str] = []
+    for ticker in sorted(cases, key=lambda t: (attempts.get(t, 0), t)):
+        if len(sample) < limit and cases[ticker] - covered:
+            sample.append(ticker)
+            covered |= cases[ticker]
+    return sample
+
+
+def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[str, object]:
+    """shadow 대조 집계. 값은 남기지 않고 건수만 센다.
+
+    - matched: 설정 배율에서 원 단위로 정확히 일치한 행. {investor}_fit 은 설정 배율의 반올림·절사로 설명되는 건수다.
+    - unit_fit: 설정과 무관하게 배율 후보마다 반올림·절사로 설명되는 행 수. 0·작은 금액은 여러 배율에 동시에 맞으므로
+      |pykrx| 가 가장 큰 배율 이상인 금액이 있는 행(unit_evidence)만 센다.
+    - rounded_zero: KIS 0 인데 같은 날 pykrx 가 0 이 아닌 행. 단위 미만 금액이 감춰진 것이지 실제 0 이 아니다.
+    """
+    stats: dict[str, object] = {"matched": 0, "zero_compared": 0, "zero_matched": 0, "sign_mismatch": 0,
+                                "scale_mismatch": 0, "rounded_zero": 0, "unit_evidence": 0}
+    for investor in ("foreign", "inst"):
+        stats.update({f"{investor}_{case}": 0 for case in ("pos", "neg", "small", "fit", "sign_mismatch")})
+    unit_fit = dict.fromkeys(map(str, _UNITS), 0)
+    for item, expected in compared:
+        pairs = list(zip((item["foreign_buy"], item["inst_buy"]), (int(value) for value in expected)))
+        for case in _amount_cases(tuple(exact for _, exact in pairs)):
+            stats[case] += 1
+        for investor, (kis, exact) in zip(("foreign", "inst"), pairs):
+            stats[f"{investor}_fit"] += _fits_unit(kis // unit, exact, unit)
+            stats[f"{investor}_sign_mismatch"] += kis * exact < 0
+        if any(abs(exact) >= _UNIT_EVIDENCE_MIN for _, exact in pairs):
+            stats["unit_evidence"] += 1
+            for candidate in _UNITS:
+                unit_fit[str(candidate)] += all(_fits_unit(kis // unit, exact, candidate) for kis, exact in pairs)
+        stats["rounded_zero"] += any(kis == 0 and exact != 0 for kis, exact in pairs)
+        matched = all(kis == exact for kis, exact in pairs)
+        stats["matched"] += matched
+        if any(exact == 0 for _, exact in pairs):
+            stats["zero_compared"] += 1
+            stats["zero_matched"] += matched
+        if any(kis * exact < 0 for kis, exact in pairs):
+            stats["sign_mismatch"] += 1
+        elif not matched and all(_power_of_ten_ratio(kis, exact) for kis, exact in pairs if kis != exact):
+            stats["scale_mismatch"] += 1
+    stats["unit_fit"] = unit_fit
+    return stats
 
 
 def collect_kis_supply(
@@ -94,24 +176,31 @@ def collect_kis_supply(
 ) -> list[dict]:
     """기본은 비활성. 비교 모드는 메타데이터만 기록하며 게시할 행을 반환하지 않는다."""
     mode = os.getenv("KIS_SUPPLY_MODE", "off").strip().lower()
-    if mode == "off":
-        return []
     key, secret = (os.getenv(name, "").strip() for name in ("KIS_APP_KEY", "KIS_APP_SECRET"))
     host = _HOSTS.get(os.getenv("KIS_SUPPLY_ENV", "real").strip().lower())
     unit = os.getenv("KIS_SUPPLY_KRW_MULTIPLIER", "").strip()
     final_after = os.getenv("KIS_SUPPLY_FINAL_AFTER_KST", "").strip()
     events = []
 
-    def finish(reason: str, requests_used: int = 0, rows: list[dict] | None = None) -> list[dict]:
-        record_update_events(directory, run_id, trade_date, [*events, ("kis_supply", mode if mode in {"shadow", "backfill"} else "invalid", {
+    def finish(reason: str, requests_used: int = 0, rows: list[dict] | None = None, **extra) -> list[dict]:
+        # [INFRA-124] 비활성도 기록해 「연동 꺼짐」과 「실행되지 않음」을 진단에서 구분한다. kst_time 은 게시 시각 대조용이다
+        record_update_events(directory, run_id, trade_date, [*events, ("kis_supply", mode if mode in {"off", "shadow", "backfill"} else "invalid", {
             "reason": reason, "requests": requests_used, "valid_rows": len(rows or ()),
+            "kst_time": _kst_now().strftime("%H:%M"), **extra,
         })])
         return (rows or []) if mode == "backfill" else []
 
-    if (mode not in {"shadow", "backfill"} or not key or not secret or not host or
-        unit not in {"1", "1000", "10000", "1000000"} or
-        (mode == "backfill" and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", final_after))):
-        return finish("configuration_required")
+    if mode == "off":
+        return finish("disabled")
+    # [INFRA-125] 어느 설정이 빠졌는지 이름만 남긴다. 값은 기록하지 않는다
+    missing = [name for name, ok in (
+        ("KIS_SUPPLY_MODE", mode in {"shadow", "backfill"}), ("KIS_APP_KEY", key), ("KIS_APP_SECRET", secret),
+        ("KIS_SUPPLY_ENV", host), ("KIS_SUPPLY_KRW_MULTIPLIER", unit in set(map(str, _UNITS))),
+        ("KIS_SUPPLY_FINAL_AFTER_KST",
+         mode != "backfill" or re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", final_after)),
+    ) if not ok]
+    if missing:
+        return finish("configuration_required", missing=missing)
     now = _kst_now()
     if trade_date > now.date().isoformat():
         return finish("future_trade_date")
@@ -159,11 +248,11 @@ def _collect_locked(
     if settings.mode == "shadow" and "source" in valid and not valid.empty:
         exact = {(row.ticker, row.date): (row.foreign_buy, row.inst_buy)
                  for row in valid.loc[valid["source"].eq("pykrx")].itertuples(index=False)}
-    sample = sorted({ticker for ticker, _ in exact}, key=lambda ticker: (attempts.get(ticker, 0), ticker))[:3]
-    candidates = sorted(
-        (ticker for ticker in eligible if ticker not in sample and coverage.get(ticker, set()) != dates),
-        key=lambda ticker: (trade_date in coverage.get(ticker, ()), ticker not in priced, attempts.get(ticker, 0),
-                            -len(coverage.get(ticker, ())), ticker),
+    sample = _diverse_sample(exact, attempts)
+    # [INFRA-125] 당일 기준을 이미 넘었으면 유효 종가 종목 중 빠진 거래일이 적은 종목부터 요청한다
+    candidates = supply_candidate_order(
+        eligible - set(sample), coverage, dates, trade_date, priced, attempts,
+        target_short=target_count < required, window_short=selected_count < required,
     )
     if not sample and not candidates:
         return finish("no_missing_rows")
@@ -260,18 +349,33 @@ def _collect_locked(
                     break
                 headers["tr_cont"] = "N"
             compared = [(item, exact[(ticker, item["date"])]) for item in parsed if (ticker, item["date"]) in exact]
+            returned = {f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in (row.get("stck_bsop_date") for row in records
+                        if isinstance(row, dict)) if isinstance(d, str) and re.fullmatch(r"[0-9]{8}", d)}
+            # [INFRA-125] 배율이 1이 아니면 KIS 0 은 단위 미만 금액일 수 있다. 실제 0 으로 확정할 수 없으므로
+            # 저장하지 않고 5거래일 커버리지에도 세지 않는다. 그 날짜는 결측으로 남는다
+            usable = [row for row in parsed if settings.unit == 1 or (row["foreign_buy"] and row["inst_buy"])]
+            recovered = {row["date"] for row in usable}
+            # 다른 날짜만 돌아온 경우는 복구가 아니다. 연속조회가 남았는데 멈췄으면 미확인, 끝까지 없으면 공급자 미반환이다
+            outcome = ("recovered" if recovered >= wanted else "page_limit" if has_more
+                       else "not_returned" if wanted - returned else "unusable_amounts")
             events.append(("kis_attempt", ticker, {
-                "valid_rows": len(parsed), "remaining_pages": int(has_more),
+                "role": "sample" if ticker in sample else "candidate", "outcome": outcome,
+                "base_date": trade_date, "wanted_dates": sorted(wanted), "missing_dates": sorted(wanted - recovered),
+                # 응답(연속조회 포함)이 닿은 거래일 범위. 과거 결측일까지 닿는지 shadow 로 확인한다
+                "returned_dates": len(returned), "earliest_date": min(returned, default=None),
+                "latest_date": max(returned, default=None), "wanted": len(wanted),
+                "returned_wanted": len(wanted & returned), "unverified_zero": len(parsed) - len(usable),
+                "valid_rows": len(usable), "remaining_pages": int(has_more),
                 "requests": requests_used - active_attempt[1],
-                "compared": len(compared), "matched": sum((item["foreign_buy"], item["inst_buy"]) == expected
-                                                        for item, expected in compared),
+                "compared": len(compared), **_compare_amounts(compared, settings.unit),
             }))
             active_attempt = None
-            rows.extend(parsed)
+            if ticker not in sample:
+                # [INFRA-124] 대조용 sample 은 이미 정확값이 있으므로 보완 행·요약 valid_rows 에 넣지 않는다
+                rows.extend(usable)
             if settings.mode == "backfill":
-                received = {row["date"] for row in parsed}
-                target_count += int(trade_date in received)
-                if ticker in priced and received == wanted:
+                target_count += int(trade_date in recovered)
+                if ticker in priced and recovered >= wanted:
                     selected_count += 1
                 if target_count >= required and selected_count >= required:
                     return finish("coverage_met", requests_used, rows)
@@ -282,11 +386,11 @@ def _collect_locked(
                 # 연속조회 도중 실패한 종목도 기록해야 다음 실행이 같은 후보부터 반복하지 않는다.
                 events.append(("kis_attempt", ticker, {
                     "reason": str(error), "requests": requests_used - started_at_request,
-                    "valid_rows": 0,
+                    "valid_rows": 0, "outcome": "unconfirmed",
                 }))
         if error.retry_at:
             events.append(("kis_cooldown", "supply", {"retry_at_epoch": error.retry_at}))
         if str(error) == "authorization_error" and _TOKEN is token_entry:
             _TOKEN = None
         return finish(str(error), requests_used, rows)
-    return finish("candidates_exhausted", requests_used, rows)
+    return finish("candidates_exhausted" if rows else "no_valid_rows", requests_used, rows)
