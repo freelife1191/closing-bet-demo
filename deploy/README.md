@@ -16,6 +16,8 @@ Codex 응답은 생성이 끝난 뒤 기존 대화 스트림으로 전달됩니�
 
 systemd 유닛의 `ExecStart`는 해당 체크아웃의 `venv/bin/gunicorn flask_app:app`과 `node scripts/run-next.js start`를 사용해야 합니다. 백엔드 실행 옵션은 `restart_all.sh`의 Gunicorn 명령을 참고합니다. 의존성 설치 또는 빌드가 실패하면 두 서비스는 중지된 상태로 남습니다. 빌드 오류는 `logs/frontend.log`, 기동 오류는 `journalctl --user -u <서비스명>`에서 확인한 뒤 다시 실행합니다.
 
+Codex 연동 시에는 백엔드 사용자 유닛을 관리하는 OS 계정으로, `command -v codex`와 `codex login status`가 성공하는 셸에서 실행합니다. 스크립트는 백엔드 전용 `60-project-codex.conf`를 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/closing-bet-backend.service.d/`에 생성하고, CLI를 찾은 `PATH`와 `CODEX_HOME`(기본값 `$HOME/.codex`)을 전달합니다. 인증 파일은 기존 위치에서 사용합니다. 유닛의 `EnvironmentFile` 또는 다른 설정에서 같은 변수를 지정했다면 값이 일치하는지 확인합니다. 재시작 후 **설정 → 시스템 → AI 공급자 연결 → 연결 상태 확인**에서 확인할 수 있습니다.
+
 ## 저장소 스크립트로 직접 운영하는 경우
 
 `./restart_all.sh`와 `./stop_all.sh`로 두 서비스를 관리합니다.

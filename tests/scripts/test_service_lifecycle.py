@@ -326,6 +326,8 @@ def test_code_and_scripts_never_name_the_production_domain() -> None:
     ("fail_at", "expected"),
     [
         ("", ["stop", "sync", "build", "start-backend", "probe-backend", "start-frontend", "probe-frontend", "probe-backend"]),
+        ("codex", ["daemon-reload", "stop", "sync", "build", "start-backend", "probe-backend", "start-frontend", "probe-frontend", "probe-backend"]),
+        ("daemon-reload", ["daemon-reload"]),
         ("stop", ["stop"]),
         ("sync", ["stop", "sync"]),
         ("build", ["stop", "sync", "build"]),
@@ -340,6 +342,10 @@ def test_systemd_restart_prepares_and_checks_both_services(
     project = _fixture(tmp_path)
     shutil.copy2(ROOT / "restart_prod.sh", project / "restart_prod.sh")
     trace = tmp_path / "trace"
+    config_home = tmp_path / "systemd config"
+    codex_home = tmp_path / 'codex % "home"'
+    if fail_at in {"codex", "daemon-reload"}:
+        _command(project, "codex", "raise AssertionError('restart must not run Codex')")
     (project / ".env").write_text(
         "FLASK_HOST=127.0.0.1\nFLASK_PORT=15501\nFRONTEND_PORT=13500\n", encoding="utf-8",
     )
@@ -351,8 +357,10 @@ import os, sys
 assert sys.argv[1] == '--user'
 action = sys.argv[2]
 units = sys.argv[3:]
-assert action in ('stop', 'start', 'is-active')
-if action == 'stop':
+assert action in ('daemon-reload', 'stop', 'start', 'is-active')
+if action == 'daemon-reload':
+    assert not units
+elif action == 'stop':
     assert units == ['closing-bet-frontend.service', 'closing-bet-backend.service']
 else:
     unit = units[-1]
@@ -390,11 +398,25 @@ sys.exit(action == os.environ['FAIL_AT'])
     venv_bin = project / "venv" / "bin"
     venv_bin.mkdir(parents=True)
     shutil.copy2(project / "bin" / "probe-python", venv_bin / "python")
+    for command in ("bash", "dirname", "sed", "tail", "mkdir", "python3", "chmod", "mktemp", "mv", "rm", "sleep"):
+        executable = shutil.which(command)
+        assert executable is not None
+        (project / "bin" / command).symlink_to(executable)
+    _command(project, "npm", "raise AssertionError('dependency installation is stubbed')")
     result = subprocess.run(
         ["bash", str(project / "restart_prod.sh")], cwd=tmp_path,
-        env={**os.environ, "PATH": f"{project / 'bin'}:{os.environ['PATH']}",
-             "TRACE": str(trace), "PROJECT": str(project), "FAIL_AT": fail_at},
+        env={**os.environ, "PATH": str(project / "bin"),
+             "TRACE": str(trace), "PROJECT": str(project), "FAIL_AT": fail_at,
+             "XDG_CONFIG_HOME": str(config_home), "CODEX_HOME": str(codex_home)},
         capture_output=True, text=True, check=False, timeout=10,
     )
     assert trace.read_text().splitlines() == expected
-    assert result.returncode == (1 if fail_at.startswith("probe") else 17 if fail_at else 0)
+    assert result.returncode == (1 if fail_at.startswith("probe") else 17 if fail_at not in {"", "codex"} else 0)
+    drop_in = config_home / "systemd/user/closing-bet-backend.service.d/60-project-codex.conf"
+    if fail_at in {"codex", "daemon-reload"}:
+        content = drop_in.read_text(encoding="utf-8")
+        assert f'Environment="PATH={project / "bin"}"' in content
+        assert r'codex %% \"home\"' in content
+        assert drop_in.stat().st_mode & 0o777 == 0o600
+    else:
+        assert not drop_in.exists()
