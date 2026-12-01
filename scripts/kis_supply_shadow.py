@@ -177,6 +177,9 @@ def run(data_dir: str, trade_date: Optional[str], multiplier: str, call_kis: boo
     if call_kis:
         # 공급자 경로는 사본 디렉터리만 본다. 진단 DB·잠금 파일도 사본 쪽에 생긴다
         work = work_dir or tempfile.mkdtemp(prefix="kis_shadow_")
+        if os.path.realpath(work) == os.path.realpath(data_dir):
+            # 진단 DB·잠금·사본이 운영 자료 디렉터리에 생기지 않게 한다
+            raise SystemExit("--work-dir 는 데이터 디렉터리와 달라야 합니다")
         os.makedirs(work, exist_ok=True)
         for path in sources:
             shutil.copy2(path, work)

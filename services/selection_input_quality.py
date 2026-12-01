@@ -139,7 +139,7 @@ def supply_shortfall_text(coverage: dict[str, int]) -> str:
     """실제로 막힌 조건. 예: 「당일 기준 충족, 5거래일 38종목 부족」."""
     return ", ".join(
         f"{label} 기준 충족" if coverage[key] >= coverage["required"]
-        else f"{label} {coverage['required'] - coverage[key]}종목 부족"
+        else f"{label} {coverage['required'] - coverage[key]:,}종목 부족"
         for label, key in (("당일", "target_valid"), ("5거래일", "window_complete"))
     )
 

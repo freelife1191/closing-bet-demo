@@ -466,7 +466,7 @@ def _backfill_institutional_trend_from_toss(
     counts = supply_coverage(existing, expected_tickers, target_day, priced)
     threshold, target_count, complete_count = counts["required"], counts["target_valid"], counts["window_complete"]
     attempts, retry_at = read_supply_backfill_history(directory, target_day)
-    # [INFRA-125] KIS 와 같은 순서. 줄일 수 있는 부족분이 많고 빠진 거래일이 적은 종목, 같으면 시도가 적은 종목부터.
+    # [INFRA-125] KIS 와 같은 순서. 줄일 수 있는 부족분이 많은 종목 → 시도하지 않은 종목 → 빠진 거래일이 적은 종목.
     # 유효 종가 종목이 기준보다 적으면 5거래일 기준은 백필로 채울 수 없으므로 그 요청을 쓰지 않는다
     candidates = supply_candidate_order(
         expected_tickers, coverage, dates, target_day, priced, attempts,
@@ -1432,7 +1432,9 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                         if len(complete_supply_rows(in_window, watch_tickers, frozenset({day}))) < len(watch_tickers)
                     )
             if 'source' in in_window.columns:
-                refetch_dates |= set(in_window.loc[in_window['source'] == 'toss', 'date'])
+                # [INFRA-126] 근사 출처(Toss 수량×종가, KIS 백만 원 반올림)가 든 날짜는 pykrx 정확값으로 다시 받는다.
+                # pykrx 가 그 종목을 주지 않으면 repair 병합이 아닌 일반 병합이라도 근사 행은 그대로 남는다
+                refetch_dates |= set(in_window.loc[in_window['source'].isin(['toss', 'kis_rounded']), 'date'])
         if refetch_dates:
             log(f"수급 데이터: 근사·부분 날짜 {len(refetch_dates)}개를 다시 수집합니다: {sorted(refetch_dates)}", "WARNING")
             start_date_obj = min(start_date_obj, datetime.strptime(min(refetch_dates)[:10], '%Y-%m-%d'))

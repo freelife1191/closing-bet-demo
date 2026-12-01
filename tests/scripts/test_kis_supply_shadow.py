@@ -9,12 +9,30 @@ import sys
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 _spec = importlib.util.spec_from_file_location("kis_supply_shadow", os.path.join(ROOT, "scripts", "kis_supply_shadow.py"))
 shadow = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(shadow)
+
+
+@pytest.fixture(autouse=True)
+def _no_repo_env(tmp_path, monkeypatch):
+    """[INFRA-126] --call-kis 경로가 저장소의 실제 .env 를 읽지 않게 한다."""
+    monkeypatch.setattr(shadow, "_ROOT", str(tmp_path / "repo-root"))
+
+
+def test_work_dir_equal_to_data_dir_is_rejected_before_any_copy_or_call(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_inputs(data)
+    before = sorted(path.name for path in data.iterdir())
+    monkeypatch.setattr("requests.Session.request", lambda *_a, **_k: pytest.fail("KIS 를 부르면 안 된다"))
+    with pytest.raises(SystemExit):
+        shadow.run(str(data), DAYS[-1], "1000000", call_kis=True, work_dir=str(data))
+    assert sorted(path.name for path in data.iterdir()) == before
 
 DAYS = ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"]
 

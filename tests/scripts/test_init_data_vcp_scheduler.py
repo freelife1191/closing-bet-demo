@@ -1739,8 +1739,9 @@ def test_institutional_trend_repairs_missing_required_rows(monkeypatch, tmp_path
     assert calls == [(day.replace("-", ""), investor) for day in fetched_days for investor in ("외국인", "기관합계")]
 
 
-def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window(monkeypatch, tmp_path):
-    # 창 안의 Toss 근사 날짜와 종목이 모자란 날짜는 pykrx 로 다시 받고, 나머지는 Skip 한다([INFRA-094])
+@pytest.mark.parametrize("approx_source", ["toss", "kis_rounded"])
+def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window(monkeypatch, tmp_path, approx_source):
+    # 창 안의 근사 날짜(Toss, [INFRA-126] KIS 반올림)와 종목이 모자란 날짜는 pykrx 로 다시 받고, 나머지는 Skip 한다([INFRA-094])
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame([{"ticker": "000001"}]).to_csv(data_dir / "korean_stocks_list.csv", index=False)
@@ -1750,8 +1751,8 @@ def test_create_institutional_trend_refetches_approx_and_partial_dates_in_window
         ("2026-09-17", "000001", 3, 4, None),  # 창 안 부분 날짜
         ("2026-09-18", "000001", 1, 2, None),
         ("2026-09-18", "069500", 1, 2, None),
-        ("2026-09-21", "000001", 7000, 9000, "toss"),
-        ("2026-09-21", "069500", 7000, 9000, "toss"),
+        ("2026-09-21", "000001", 7000, 9000, approx_source),
+        ("2026-09-21", "069500", 7000, 9000, approx_source),
         ("2026-09-22", "000001", 5, 6, None),
         ("2026-09-22", "069500", 5, 6, None),
     ]

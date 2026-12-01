@@ -72,7 +72,7 @@ def test_supply_failure_message_names_price_cause_and_counts(monkeypatch, tmp_pa
                                     logger=logging.getLogger("test.vcp_background"))
     assert status["status"] == "error"
     assert status["message"] == (
-        "실패: 수급 데이터 수집 실패 (기준일 유효 종가 부족: 당일 91종목 부족, 5거래일 1797종목 부족; "
+        "실패: 수급 데이터 수집 실패 (기준일 유효 종가 부족: 당일 91종목 부족, 5거래일 1,797종목 부족; "
         "당일 1706/1996, 유효 종가 5거래일 0/1996, 기준 1797)"
     )
 

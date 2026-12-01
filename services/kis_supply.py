@@ -319,7 +319,7 @@ def _collect_locked(
         exact = {(row.ticker, row.date): (row.foreign_buy, row.inst_buy)
                  for row in valid.loc[valid["source"].eq("pykrx")].itertuples(index=False)}
     sample = _diverse_sample(exact, attempts)
-    # [INFRA-125] 당일 기준을 이미 넘었으면 유효 종가 종목 중 빠진 거래일이 적은 종목부터 요청한다
+    # [INFRA-125] 당일 기준을 이미 넘었으면 유효 종가 종목만, 시도하지 않은 종목·빠진 거래일이 적은 종목 순으로 요청한다
     candidates = supply_candidate_order(
         eligible - set(sample), coverage, dates, trade_date, priced, attempts,
         target_short=target_count < required, window_short=selected_count < required,
