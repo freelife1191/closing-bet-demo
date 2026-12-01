@@ -585,3 +585,58 @@ def test_price_sync_failure_is_retried_by_one_minute_leader_job(monkeypatch):
     assert calls == [True]
     retry_job["job"]()
     assert calls == [True, True]
+
+
+@pytest.mark.parametrize("elapsed,attempt,steps,blocked,expected", [
+    (9, 1, ["supply"], None, False),
+    (10, 1, ["supply"], None, True),
+    (10, 1, ["supply"], "manual", False),
+    (10, 1, ["supply"], "result", False),
+    (10, 2, ["supply"], None, False),
+    (10, 1, ["jongga"], None, False),
+    (61, 1, ["supply"], None, False),
+])
+def test_pre_selection_failure_retry_is_bounded(monkeypatch, tmp_path, elapsed, attempt, steps, blocked, expected):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import set_scheduler_runtime_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    finished = datetime(2026, 12, 1, 17, 1, tzinfo=ZoneInfo("Asia/Seoul"))
+    set_scheduler_runtime_status(closing_run={
+        "trade_date": "2026-12-01", "status": "failed", "stage": steps[-1],
+        "failed_steps": steps, "attempt": attempt, "finished_at": finished.isoformat(),
+    })
+    monkeypatch.setattr(scheduler_module, "_resolve_daily_schedule_time", lambda *_: "17:00")
+    if blocked == "manual":
+        (tmp_path / "data" / "update_status.json").write_text('{"isRunning":true}', encoding="utf-8")
+    if blocked == "result":
+        (tmp_path / "data" / "jongga_v2_results_20261201.json").write_text('{"signals":[]}', encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(scheduler_module, "run_daily_closing_analysis", lambda **kwargs: calls.append(kwargs))
+    scheduler_module._retry_manual_block(finished + timedelta(minutes=elapsed), 0, 100)
+    assert bool(calls) is expected
+
+
+def test_unchanged_catchup_block_does_not_rewrite_runtime_status(monkeypatch, tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    day = "2026-12-01"
+    scheduler_module.set_scheduler_runtime_status(catchup_armed_date=day)
+    monkeypatch.setattr(scheduler_module, "_manual_work_running", lambda: True)
+    writes = []
+    set_status = scheduler_module.set_scheduler_runtime_status
+
+    def record_write(**kwargs):
+        writes.append(kwargs)
+        return set_status(**kwargs)
+
+    monkeypatch.setattr(scheduler_module, "set_scheduler_runtime_status", record_write)
+    now = datetime(2026, 12, 1, 17, 15, tzinfo=ZoneInfo("Asia/Seoul"))
+    scheduler_module._catch_up_closing("17:00", now=now)
+    scheduler_module._catch_up_closing("17:00", now=now)
+    assert writes == [{"closing_blocked": {"trade_date": day, "reason": "manual_running"}}]

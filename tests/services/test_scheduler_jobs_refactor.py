@@ -419,11 +419,11 @@ def test_run_daily_closing_analysis_does_not_log_completion_after_exception_and_
 
     assert "장 마감 정기 분석 및 종가베팅 완료" not in caplog.text
     assert f"장 마감 정기 분석 실패: {failure} failure" in caplog.text
-    assert scheduler_updates[-1] == {
-        "data_scheduling_running": False,
-        "vcp_scheduling_running": False,
-        "jongga_scheduling_running": False,
-    }
+    final_update = scheduler_updates[-1]
+    assert final_update["closing_run"]["status"] == "failed"
+    assert not any(final_update[key] for key in (
+        "data_scheduling_running", "vcp_scheduling_running", "jongga_scheduling_running",
+    ))
 
 
 def test_run_market_gate_sync_skips_when_market_closed(monkeypatch):
@@ -614,3 +614,72 @@ def test_run_jongga_v2_analysis_does_not_run_when_claim_write_fails(monkeypatch)
 
     assert scheduler_jobs.run_jongga_v2_analysis(send_notification=False) is False
     assert calls["analyze"] == 0
+
+
+def test_closing_supply_failure_then_retry_publishes_after_recovery(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+
+    from services import scheduler
+    from services.result_publication import commit_result_files
+    from services.scheduler_runtime_status_service import get_scheduler_runtime_status
+    from services.selection_input_quality import KST
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    day = "2026-12-01"
+    first = datetime(2026, 12, 1, 17, tzinfo=KST)
+    clock = [first]
+
+    class FakeClock:
+        @staticmethod
+        def now(_zone):
+            return clock[0]
+
+    events = []
+
+    def prices():
+        (data_dir / "daily_prices.csv").write_text("date,ticker,close\n2026-12-01,005930,100\n")
+        events.append("prices")
+        return True
+
+    def supply():
+        events.append("supply")
+        if clock[0] == first:
+            return False
+        (data_dir / "all_institutional_trend_data.csv").write_text("date,ticker\n2026-12-01,005930\n")
+        return True
+
+    def vcp(**kwargs):
+        assert kwargs["target_date"] == day
+        events.append("vcp")
+        commit_result_files(data_dir, {"vcp_signals_latest.json": '{"trade_date":"2026-12-01","signals":[]}'})
+        return True
+
+    def jongga(**kwargs):
+        assert kwargs["selection"].trade_date == day
+        events.append("jongga")
+        empty = '{"date":"2026-12-01","signals":[]}'
+        commit_result_files(data_dir, {"jongga_v2_latest.json": empty, "jongga_v2_results_20261201.json": empty})
+        return True
+
+    monkeypatch.setattr(scheduler_jobs, "datetime", FakeClock)
+    monkeypatch.setattr(scheduler_jobs.MarketSchedule, "is_market_open", lambda _: True)
+    monkeypatch.setattr(scheduler_jobs, "_load_init_data_functions", lambda: {
+        "create_daily_prices": prices, "create_institutional_trend": supply,
+        "create_signals_log": vcp, "send_jongga_notification": lambda: events.append("notify"),
+    })
+    monkeypatch.setattr(scheduler_jobs, "run_jongga_v2_analysis", jongga)
+
+    scheduler_jobs.run_daily_closing_analysis()
+    assert get_scheduler_runtime_status()["closing_run"]["failed_steps"] == ["supply"]
+    assert not (data_dir / "jongga_v2_latest.json").exists()
+    clock[0] += timedelta(minutes=10)
+    scheduler._catch_up_closing("17:00", now=clock[0])
+    scheduler._catch_up_closing("17:00", now=clock[0])
+    assert events == ["prices", "supply", "supply", "vcp", "jongga", "notify"]
+    assert (data_dir / "jongga_v2_results_20261201.json").is_file()
+    assert (data_dir / "vcp_signals_latest.json").is_file()
+    status = get_scheduler_runtime_status()
+    assert (status["closing_run"]["status"], status["closing_run"]["attempt"]) == ("success", 2)
+    assert not status["is_data_scheduling_running"]

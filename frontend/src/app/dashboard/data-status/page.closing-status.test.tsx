@@ -95,3 +95,43 @@ it('스케줄러 상태를 읽지 못하면 오류를 알리고 데이터 파일
   expect(await screen.findByText('장 마감 자동 분석 상태를 확인할 수 없습니다.')).toBeInTheDocument();
   expect(screen.getByText('Daily Prices')).toBeInTheDocument();
 });
+
+it('유휴 폴링 사이에 정기 작업이 끝나면 파일 정보를 한 번만 갱신한다', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  api.fetchAPI.mockClear();
+  let day = '2026-11-30';
+  api.fetchAPI.mockImplementation(async (path: string) => {
+    const closing_run = { trade_date: day, status: 'success', finished_at: day + 'T17:00:21+09:00' };
+    if (path === '/api/system/data-status') return {
+      files: [{ name: 'Daily Prices', path: 'data/daily_prices.csv', exists: true, dataDate: day, rowCount: 1, lastModified: day }],
+      update_status: { isRunning: false }, closing_run,
+    };
+    return { isRunning: false, items: [], closing_run };
+  });
+
+  render(<DataStatusPage />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  day = '2026-12-01';
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(screen.queryAllByText('2026-11-30', { exact: true })).toHaveLength(0);
+  expect(screen.getAllByText('2026-12-01', { exact: true })).toHaveLength(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(api.fetchAPI.mock.calls.filter(([path]) => path === '/api/system/data-status')).toHaveLength(2);
+});
+
+it('진행 중인 작업이 끝나면 다음 상태 조회에서 바로 파일 정보를 갱신한다', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  api.fetchAPI.mockClear();
+  let running = true;
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: [], update_status: { isRunning: running } }
+    : { isRunning: running, items: [] });
+
+  render(<DataStatusPage />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  running = false;
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(api.fetchAPI.mock.calls.filter(([path]) => path === '/api/system/data-status')).toHaveLength(2);
+});

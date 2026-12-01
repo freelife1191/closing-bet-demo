@@ -20,6 +20,7 @@ from services.common_update_status_service import _status_file_lock
 from services.kr_market_jongga_runtime_service import read_v2_status_uncached, write_v2_status
 from services.scheduler_runtime_status_service import (
     closing_entry_lock,
+    closing_input_retry_due,
     get_scheduler_runtime_status,
     manual_work_running,
     set_scheduler_runtime_status,
@@ -150,6 +151,7 @@ def run_daily_closing_analysis(
     closing_run = {
         "trade_date": now.date().isoformat(),
         "status": "running",
+        "attempt": 1,
         "stage": "prices",
         "started_at": now.isoformat(),
         "failed_steps": [],
@@ -159,6 +161,7 @@ def run_daily_closing_analysis(
         closing_run["stage"] = stage
         set_scheduler_runtime_status(closing_run={**closing_run, "failed_steps": list(closing_run["failed_steps"])})
 
+    retry_steps: list[str] = []
     with nullcontext() if test_mode else closing_entry_lock():
         if not test_mode:
             if catchup and datetime.now(KST).date().isoformat() != expected_trade_date:
@@ -166,8 +169,11 @@ def run_daily_closing_analysis(
                 return
             previous = get_scheduler_runtime_status().get("closing_run", {})
             if previous.get("trade_date") == now.date().isoformat():
-                logger.warning("[Scheduler] 오늘 장 마감 분석의 실행 기록이 있어 중복 실행을 건너뜁니다.")
-                return
+                if not catchup or not closing_input_retry_due(previous, datetime.now(KST)):
+                    logger.warning("[Scheduler] 오늘 장 마감 분석의 실행 기록이 있어 중복 실행을 건너뜁니다.")
+                    return
+                retry_steps = previous["failed_steps"]
+                closing_run["attempt"] = 2
             if manual_work_running():
                 set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "manual_running"})
                 logger.warning("[Scheduler] 수동 작업이 진행 중이어서 장 마감 실행을 보류합니다.")
@@ -191,8 +197,10 @@ def run_daily_closing_analysis(
         record_stage("prices")
         init_data_functions = _load_init_data_functions()
 
-        logger.info("[Scheduler] 일별 주가 데이터 수집...")
-        prices_ok = init_data_functions["create_daily_prices"]()
+        prices_ok = True
+        if retry_steps != ["supply"]:
+            logger.info("[Scheduler] 일별 주가 데이터 수집...")
+            prices_ok = init_data_functions["create_daily_prices"]()
         if prices_ok is False:
             closing_run["failed_steps"].append("prices")
             logger.error("[Scheduler] 일별 주가 데이터 수집 실패 감지")
@@ -266,8 +274,8 @@ def run_daily_closing_analysis(
         closing_run["finished_at"] = datetime.now(KST).isoformat()
         if closing_run["status"] == "success":
             closing_run["stage"] = "complete"
-        set_scheduler_runtime_status(closing_run=closing_run)
         set_scheduler_runtime_status(
+            closing_run=closing_run,
             data_scheduling_running=False,
             vcp_scheduling_running=False,
             jongga_scheduling_running=False,

@@ -15,7 +15,7 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -55,6 +55,26 @@ def _runtime_status_lock(data_dir: str):
                 yield
             finally:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
+    """재시도는 결과 생성 전 실패에만, 첫 실행 뒤 같은 거래일에 한 번 허용한다."""
+    steps = run.get("failed_steps")
+    if (
+        run.get("trade_date") != now.date().isoformat()
+        or run.get("status") != "failed"
+        or run.get("attempt", 1) != 1
+        or not isinstance(steps, list)
+        or not steps
+        or any(step not in ("prices", "supply", "quality") for step in steps)
+    ):
+        return False
+    try:
+        finished = datetime.fromisoformat(run.get("finished_at", ""))
+        elapsed = now - finished
+    except (ValueError, TypeError):
+        return False
+    return timedelta(minutes=10) <= elapsed <= timedelta(hours=1)
 
 
 def manual_work_running(data_dir: str = "data") -> bool:

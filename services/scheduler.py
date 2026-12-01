@@ -33,7 +33,10 @@ from services.scheduler_jobs import (
 )
 from services.scheduler_loop import compute_scheduler_sleep_seconds
 from services.scheduler_runtime_status_service import (
-    get_scheduler_runtime_status, manual_work_running as _manual_work_running, set_scheduler_runtime_status,
+    closing_input_retry_due,
+    get_scheduler_runtime_status,
+    manual_work_running as _manual_work_running,
+    set_scheduler_runtime_status,
     today_result_exists as _today_result_exists,
 )
 from services.selection_input_quality import KST
@@ -215,30 +218,37 @@ def _catch_up_closing(closing_time: str, *, now: datetime | None = None) -> None
         if status.get("catchup_armed_date") != today:
             set_scheduler_runtime_status(catchup_armed_date=today)
         return
-    if status.get("catchup_armed_date") != today:
+    previous = status.get("closing_run", {})
+    retry_due = closing_input_retry_due(previous, current)
+    if not retry_due and status.get("catchup_armed_date") != today:
         set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "not_armed"})
         return
-    if status.get("closing_run", {}).get("trade_date") == today:
+    if previous.get("trade_date") == today and not retry_due:
         return
     if _manual_work_running():
-        set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "manual_running"})
-        return
-    if _today_result_exists(today):
-        set_scheduler_runtime_status(closing_blocked={"trade_date": today, "reason": "existing_result"})
+        reason = "manual_running"
+    elif _today_result_exists(today):
+        reason = "existing_result"
+    else:
+        reason = None
+    if reason is not None:
+        blocked = {"trade_date": today, "reason": reason}
+        if status.get("closing_blocked") != blocked:
+            set_scheduler_runtime_status(closing_blocked=blocked)
         return
     logger.info("[Scheduler] 오늘 누락된 장 마감 작업을 보충합니다.")
     run_daily_closing_analysis(catchup=True, expected_trade_date=today)
 
 
 def _retry_manual_block(now: datetime, next_check: float, monotonic_now: float) -> float:
-    """수동 작업으로 보류된 당일 분석만 분당 한 번 다시 확인한다."""
+    """수동 작업 보류와 수집 단계 실패를 분당 한 번 확인한다."""
     if monotonic_now < next_check:
         return next_check
     next_check = monotonic_now + 60
     status = get_scheduler_runtime_status()
     today = now.date().isoformat()
     blocked = status.get("closing_blocked", {})
-    if (
+    if closing_input_retry_due(status.get("closing_run", {}), now) or (
         status.get("catchup_armed_date") == today
         and blocked.get("trade_date") == today
         and blocked.get("reason") == "manual_running"

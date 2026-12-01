@@ -54,6 +54,15 @@ describe('DataStatusPage 늦게 도착한 마운트 조회 [INFRA-110]', () => {
     backend.releaseStart = null;
   });
 
+  it('수동 업데이트가 끝난 후에도 실패 항목을 표시한다', async () => {
+    render(<DataStatusPage />);
+    await waitFor(() => expect(backend.releaseMountPoll).not.toBeNull());
+    backend.releaseMountPoll?.({
+      ...idle, items: [{ name: 'Institutional Trend', status: 'error' }, { name: 'Daily Prices', status: 'done' }],
+    });
+    expect(await screen.findByText('최근 수동 업데이트 실패 항목 Institutional Trend')).toBeTruthy();
+  });
+
   it('시작 전에 보낸 조회의 isRunning:false 는 새 진행 폴링을 끊지 않는다', async () => {
     render(<DataStatusPage />);
     await waitFor(() => expect(backend.releaseMountPoll).not.toBeNull());

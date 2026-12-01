@@ -43,6 +43,8 @@ interface DataStatusResponse {
     trade_date?: string | null;
     status?: 'running' | 'success' | 'failed' | 'interrupted';
     stage?: string | null;
+    attempt?: number;
+    finished_at?: string;
     failed_steps?: string[];
     input_quality?: {
       expected_count: number;
@@ -106,6 +108,7 @@ export default function DataStatusPage() {
   const pollInFlightRef = useRef(false);
   const pollFailuresRef = useRef(0);
   const pollPausedRef = useRef(false);
+  const fileSnapshotRef = useRef<{ closingFinishedAt?: string } | null>(null);
   const latestClosingRef = useRef<{ value: DataStatusResponse['closing_run']; error?: boolean; version: number } | null>(null);
   // startPolling 과 전체 업데이트 클릭이 올린다. 이전 세션에 보낸 조회의 응답은 반영하지 않는다([INFRA-110])
   const pollSessionRef = useRef(0);
@@ -127,6 +130,7 @@ export default function DataStatusPage() {
 
     try {
       const data: DataStatusResponse = await fetchAPI('/api/system/data-status', { timeout: 30000 });
+      fileSnapshotRef.current = { closingFinishedAt: data.closing_run?.finished_at };
       const latestClosing = latestClosingRef.current;
       setData(latestClosing && latestClosing.version !== closingVersion
         ? { ...data, closing_run: latestClosing.value, scheduler_status_error: latestClosing.error }
@@ -153,14 +157,6 @@ export default function DataStatusPage() {
         setData(previous => previous ? { ...previous, closing_run: status.closing_run, scheduler_status_error: status.scheduler_status_error } : previous);
       }
 
-      // 로컬 updating 상태를 우선시하되, 백엔드가 실행 중이고 로컬이 아니면 동기화 (선택적)
-      // 여기서는 handleUpdateAll이 클라이언트 주도이므로 백엔드 isRunning을 강제로 반영하지 않음
-      // 다만 개별 업데이트나 다른 세션에서의 업데이트 감지를 위해 참고할 수는 있음.
-      // 하지만 현재 문제 해결을 위해 handleUpdateAll 실행 중에는 백엔드 상태에 의해 updating이 덮어써지지 않도록 주의.
-
-      // 로컬에서 updating 중이라도 백엔드 상태와 동기화
-
-
       setUpdating(status.isRunning);
 
       if (status.isRunning) {
@@ -178,8 +174,7 @@ export default function DataStatusPage() {
           setUpdateProgress('');
         }
       } else {
-        // 진행 중이 아닐 때는 진행/완료 표시를 숨긴다.
-        setUpdateItems([]);
+        setUpdateItems(status.items?.filter(item => item.status === 'error') ?? []);
         setUpdateProgress('');
       }
 
@@ -188,12 +183,11 @@ export default function DataStatusPage() {
         clearInterval(pollingRef.current);
         pollingRef.current = null;
 
-        // 백엔드 파일 시스템 저장이 완료될 때까지 약간의 지연 시간을 둠 (정합성 보장)
-        setTimeout(async () => {
-          await loadData();
-          setUpdating(false);
-          setUpdatingItem(null);
-        }, 1000);
+        setUpdatingItem(null);
+        await loadData();
+      } else if (!status.isRunning && status.closing_run?.finished_at && fileSnapshotRef.current &&
+        fileSnapshotRef.current.closingFinishedAt !== status.closing_run.finished_at) {
+        await loadData();
       } else if (status.isRunning && !pollingRef.current) {
         // 실행 중인데 폴링이 없으면 시작 (페이지 마운트 대응)
         startPolling();
@@ -222,7 +216,7 @@ export default function DataStatusPage() {
     } finally {
       pollInFlightRef.current = false;
     }
-  }, [loadData, updating, updateItems.length]);
+  }, [loadData]);
 
   // 폴링 시작
   const startPolling = useCallback(() => {
@@ -676,6 +670,7 @@ export default function DataStatusPage() {
             ? <p role="status">장 마감 자동 분석 상태를 확인할 수 없습니다.</p>
             : <p>장 마감 자동 분석 · {closingStatusLabels[data.closing_run?.status || ''] || '실행 기록 없음'}</p>}
           {data.closing_run?.trade_date && <p>기준일 {data.closing_run.trade_date}</p>}
+          {data.closing_run?.attempt === 2 && <p>수집 실패 후 재시도</p>}
           {data.closing_run?.stage && <p>단계 {CLOSING_STAGE_LABELS[data.closing_run.stage] || data.closing_run.stage}</p>}
           {!!data.closing_run?.failed_steps?.length && (
             <p>실패 단계 {data.closing_run.failed_steps.map(step => CLOSING_STAGE_LABELS[step] || step).join(', ')}</p>
@@ -685,6 +680,12 @@ export default function DataStatusPage() {
               {' · '}5거래일 수급 충족 {data.closing_run.input_quality.supply_count}/{data.closing_run.input_quality.expected_count}</p>
           )}
         </div>
+      )}
+
+      {!updating && updateItems.length > 0 && (
+        <p role="status" className="rounded-xl border border-red-500/25 bg-red-500/10 p-4 text-sm text-red-200">
+          최근 수동 업데이트 실패 항목 {updateItems.map(item => item.name).join(', ')}
+        </p>
       )}
 
       {/* Data Files Grid */}
