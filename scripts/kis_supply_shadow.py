@@ -97,6 +97,9 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
         "compared": totals["compared"],
         "foreign_fit": totals["foreign_fit"],
         "inst_fit": totals["inst_fit"],
+        # 등록 외국인 금액(frgn_reg_ntby_pbmn)의 설정 배율 대조. pykrx 「외국인」 정의와 맞는 필드를 가린다
+        "foreign_reg_fit": f"{totals['foreign_reg_fit']}/{totals['foreign_reg_compared']}",
+        "foreign_reg_near": f"{totals['foreign_reg_near']}/{totals['foreign_reg_compared']}",
         "sign_mismatch": totals["sign_mismatch"],
         "scale_mismatch": totals["scale_mismatch"],
         "sample_cases": cases,
@@ -115,13 +118,23 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
         "past_date_recovered": past_recovered,
     }
     pending, notes = [], []
-    if unit is None:
+    plausible = [candidate for candidate, count in unit_near_fit.items() if count]
+    compared = totals["compared"]
+    if unit is None and len(plausible) == 1 and compared and totals["inst_fit"] == compared > totals["foreign_fit"]:
+        # 기관은 모두 맞고 외국인만 어긋나면 배율이 아니라 외국인 분류 차이다
+        pending.append(
+            f"외국인 금액 불일치: 배율은 {plausible[0]}로 보이고 기관은 {compared}/{compared}건 맞았지만 외국인 합계는 "
+            f"{totals['foreign_fit']}/{compared}건만 맞았다. pykrx 「외국인」은 기타외국인을 뺀 값이므로 등록 외국인 필드 "
+            f"대조({checks['foreign_reg_fit']})로 어느 필드를 쓸지 정한다")
+    elif unit is None:
         pending.append(
             f"배율 미확정: 100만 원 이상 대조 행 {_MIN_UNIT_EVIDENCE}건 이상에서 한 배율만 1단위 오차 안에 모두 맞아야 한다 "
             f"(근거 {evidence}건, 정확 반올림 {dict(unit_fit)}, 1단위 이내 {dict(unit_near_fit)})")
     elif unit_fit[unit] < evidence:
         notes.append(f"배율 {unit}에서 근거 {evidence}건 중 {evidence - unit_fit[unit]}건은 1단위 어긋남: "
                      "매수·매도를 따로 반올림한 값으로 추정되며 kis_rounded 로 저장된다")
+    if compared and totals["foreign_reg_compared"] == totals["foreign_reg_fit"] == compared > totals["foreign_fit"]:
+        notes.append("등록 외국인 금액(frgn_reg_ntby_pbmn)이 pykrx 외국인과 모두 맞았다: 외국인 금액 필드를 바꿀 근거다")
     if checks["sign_mismatch"] or min(cases.values(), default=0) == 0:
         pending.append("부호 근거 부족: 외국인·기관 각각 양수·음수·작은 금액 표본이 있고 부호 불일치가 0이어야 한다")
     if totals["zero_pairs"] and totals["zero_pairs_kis_zero"] < totals["zero_pairs"]:

@@ -161,6 +161,22 @@ def _zero_volume_stats(compared: list[tuple[dict, tuple]], records_by_day: dict[
     return stats
 
 
+def _registered_foreign_stats(
+    compared: list[tuple[dict, tuple]], records_by_day: dict[str, dict], unit: int,
+) -> dict[str, int]:
+    """[INFRA-125] pykrx 「외국인」은 기타외국인을 뺀 값이다. 운영 shadow(2026-12-02 00:16)에서 기관은 15/15 맞았지만
+    외국인 합계(frgn_ntby_tr_pbmn)는 11/15만 맞았다. 같은 표본에서 등록 외국인 금액(frgn_reg_ntby_pbmn)도 대조한다."""
+    stats = {"foreign_reg_compared": 0, "foreign_reg_fit": 0, "foreign_reg_near": 0}
+    for item, expected in compared:
+        raw = str(records_by_day.get(item["date"], {}).get("frgn_reg_ntby_pbmn", "")).strip()
+        if not re.fullmatch(r"[+-]?[0-9]{1,16}", raw):
+            continue
+        stats["foreign_reg_compared"] += 1
+        stats["foreign_reg_fit"] += _fits_unit(int(raw), int(expected[0]), unit)
+        stats["foreign_reg_near"] += _near_unit(int(raw), int(expected[0]), unit)
+    return stats
+
+
 def _diverse_sample(exact: dict[tuple[str, str], tuple], attempts: dict[str, int], limit: int = 3) -> list[str]:
     """[INFRA-125] 외국인·기관 각각 양수·음수·작은 금액이 표본에 들어가도록 대조 종목을 고른다.
     유형을 다 덮은 뒤 남은 자리는 배율 근거(100만 원 이상) 행이 많은 종목으로 채운다.
@@ -436,6 +452,7 @@ def _collect_locked(
                 "requests": requests_used - active_attempt[1],
                 "compared": len(compared), **_compare_amounts(compared, settings.unit),
                 **_zero_volume_stats(compared, records_by_day),
+                **_registered_foreign_stats(compared, records_by_day, settings.unit),
             }))
             active_attempt = None
             if ticker not in sample:

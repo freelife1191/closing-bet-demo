@@ -186,3 +186,20 @@ def test_summary_separates_returned_past_dates_from_recovery_and_requires_zero_v
     assert not any("반환 미확인" in item for item in result["pending"])
     assert any("실제 0 확인 규칙 근거 부족" in item for item in result["pending"])
     assert any("반환됐지만 복구는 0건" in note for note in result["notes"])
+
+
+def test_summary_reports_foreign_definition_gap_instead_of_unknown_multiplier(tmp_path):
+    """[INFRA-125] 세 번째 운영 shadow 처럼 기관은 모두 맞고 외국인 합계만 어긋나면 배율 미확정이 아니라
+    외국인 분류 차이로 보고하고, 등록 외국인 금액이 모두 맞으면 필드 교체 근거로 남긴다."""
+    from services.update_diagnostics import record_update_events
+
+    sample = {"role": "sample", "compared": 15, "unit_evidence": 15, "foreign_fit": 11, "inst_fit": 15,
+              "unit_fit": {"1": 0, "1000": 0, "10000": 0, "1000000": 11},
+              "unit_near_fit": {"1": 0, "1000": 0, "10000": 0, "1000000": 12},
+              "foreign_reg_compared": 15, "foreign_reg_fit": 15, "foreign_reg_near": 15}
+    record_update_events(str(tmp_path), "r", DAYS[-1], [("kis_attempt", "000001", sample)])
+    result = shadow.summarize(str(tmp_path / "update_diagnostics.db"), "r", DAYS[-1])
+    assert result["checks"]["unit"] is None and result["checks"]["foreign_reg_fit"] == "15/15"
+    assert any(item.startswith("외국인 금액 불일치: 배율은 1000000") for item in result["pending"])
+    assert not any(item.startswith("배율 미확정") for item in result["pending"])
+    assert any("frgn_reg_ntby_pbmn" in note for note in result["notes"])

@@ -773,3 +773,13 @@ def test_kis_shadow_checks_zero_volume_rule_against_pykrx_real_zero():
     }
     assert _zero_volume_stats(compared, records) == {
         "zero_volume_pairs": 4, "zero_volume_conflict": 1, "real_zero_volume_zero": 3}
+
+
+def test_kis_shadow_compares_registered_foreign_amount_with_pykrx_foreign():
+    """[INFRA-125] 외국인 합계가 어긋날 때 등록 외국인 금액이 pykrx 외국인과 맞는지 같은 표본으로 센다."""
+    from services.kis_supply import _registered_foreign_stats
+
+    compared = [({"date": "d1"}, (3_200_000, 1)), ({"date": "d2"}, (-5_400_000, 1)), ({"date": "d3"}, (9, 1))]
+    records = {"d1": {"frgn_reg_ntby_pbmn": "3"}, "d2": {"frgn_reg_ntby_pbmn": "-4"}, "d3": {}}
+    assert _registered_foreign_stats(compared, records, 1_000_000) == {
+        "foreign_reg_compared": 2, "foreign_reg_fit": 1, "foreign_reg_near": 2}
