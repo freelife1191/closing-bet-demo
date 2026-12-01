@@ -101,3 +101,64 @@ def test_call_kis_uses_isolated_copy_and_never_prints_secrets_or_marks_backfill_
         import shutil
 
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _write_evidence_inputs(directory):
+    """pykrx 대조 종목 3개(근거 15행, 그중 1행은 1단위 오차)와 11/26 이 빠진 후보 000004."""
+    tickers = [f"{i:06d}" for i in range(1, 6)]
+    pd.DataFrame({"ticker": tickers}).to_csv(directory / "korean_stocks_list.csv", index=False)
+    pd.DataFrame({"ticker": tickers, "date": DAYS[-1], "close": 100}).to_csv(directory / "daily_prices.csv", index=False)
+    exact = {t: [(2_400_000 * (k + 1), -3_100_000 * (k + 1)) for k in range(5)] for t in tickers[:3]}
+    exact["000002"][0] = (300_000, -3_100_000)   # 작은 양수
+    exact["000003"][0] = (-1_200_000, 0)         # 음수와 실제 0
+    rows = [{"date": day, "ticker": t, "foreign_buy": f, "inst_buy": i, "source": "pykrx"}
+            for t, values in exact.items() for day, (f, i) in zip(DAYS, values)]
+    rows += [{"date": day, "ticker": t, "foreign_buy": 1, "inst_buy": 1, "source": "toss"}
+             for t in tickers[3:] for day in DAYS if not (t == "000004" and day == DAYS[1])]
+    pd.DataFrame(rows).to_csv(directory / "all_institutional_trend_data.csv", index=False)
+    return exact
+
+
+def test_shadow_judges_million_won_with_one_unit_gap_and_reports_zero_rows_lost_at_that_unit(
+        tmp_path, monkeypatch, capsys):
+    from services import kis_supply
+
+    data = tmp_path / "data"
+    data.mkdir()
+    exact = _write_evidence_inputs(data)
+    monkeypatch.setattr(kis_supply, "_TOKEN", None)
+    monkeypatch.setattr(kis_supply, "_MIN_INTERVAL", 0)
+    monkeypatch.setattr(kis_supply, "_kst_now", lambda: pd.Timestamp("2026-12-01T18:00:00+09:00"))
+    for name, value in {"KIS_SUPPLY_MODE": "off", "KIS_SUPPLY_KRW_MULTIPLIER": "1", "KIS_SUPPLY_ENV": "real",
+                        "KIS_APP_KEY": "k", "KIS_APP_SECRET": "s"}.items():
+        monkeypatch.setenv(name, value)
+
+    def request(_session, method, _url, **kwargs):
+        if method == "POST":
+            return SimpleNamespace(status_code=200, headers={}, json=lambda: {"access_token": "t", "expires_in": 3600})
+        ticker = kwargs["params"]["FID_INPUT_ISCD"]
+        if ticker in exact:
+            values = [[round(f / 1e6), round(i / 1e6)] for f, i in exact[ticker]]
+            if ticker == "000001":
+                values[1][0] += 1  # 매수·매도 각각 반올림한 것 같은 1단위 오차
+        else:
+            values = [[0, -4]] * 5  # 후보의 외국인 금액 0: 배율 1 에서는 저장되지만 백만 원 단위면 확정할 수 없다
+        payload = {"rt_cd": "0", "output2": [
+            {"stck_bsop_date": day.replace("-", ""), "frgn_ntby_tr_pbmn": str(f), "orgn_ntby_tr_pbmn": str(i)}
+            for day, (f, i) in zip(DAYS, values)]}
+        return SimpleNamespace(status_code=200, headers={}, json=lambda: payload)
+
+    monkeypatch.setattr(kis_supply.requests.Session, "request", request)
+    work = tmp_path / "work"
+    assert shadow.main(["--data-dir", str(data), "--trade-date", DAYS[-1], "--call-kis", "--work-dir", str(work)]) == 0
+    result = json.loads(capsys.readouterr().out)["shadow"]
+    checks = result["checks"]
+    assert checks["unit_evidence"] == 15
+    assert checks["unit_fit"]["1000000"] == 14 and checks["unit_near_fit"]["1000000"] == 15
+    assert checks["unit"] == "1000000"
+    assert any("1단위 어긋남" in note for note in result["notes"])
+    assert checks["real_zero_kis_zero"] == "1/1"
+    assert checks["candidate_outcomes"] == {"recovered": 1}
+    assert (checks["candidate_zero_amount_rows"], checks["recovered_without_zero"]) == (1, 0)
+    assert result["backfill_ready"] is False
+    assert [item for item in result["pending"] if "배율" in item] == []

@@ -71,36 +71,56 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     samples = [d for _, d in attempts if d.get("role") == "sample"]
     totals: Counter = Counter()
     unit_fit: Counter = Counter()
+    unit_near_fit: Counter = Counter()
     for details in samples:
         totals.update({k: v for k, v in details.items() if isinstance(v, int) and not isinstance(v, bool)})
         unit_fit.update(details.get("unit_fit", {}))
+        unit_near_fit.update(details.get("unit_near_fit", {}))
     evidence = totals["unit_evidence"]
-    fitting = [unit for unit, count in unit_fit.items() if evidence and count == evidence]
+    # 1단위 오차까지 허용해 한 배율만 모든 근거 행을 설명할 때 배율로 본다. 정확 반올림 건수는 따로 보고한다
+    fitting = [unit for unit, count in unit_near_fit.items() if evidence and count == evidence]
     unit = fitting[0] if len(fitting) == 1 and evidence >= _MIN_UNIT_EVIDENCE else None
     candidates = [(subject, d) for subject, d in attempts if d.get("role") != "sample"]
     past_recovered = sum(d.get("outcome") == "recovered" and any(day < trade_date for day in d.get("wanted_dates", ()))
                          for _, d in candidates)
     cases = {case: totals[case] for case in ("foreign_pos", "foreign_neg", "inst_pos", "inst_neg",
                                              "foreign_small", "inst_small")}
+    recovered = [d for _, d in candidates if d.get("outcome") == "recovered"]
     checks = {
         "unit": unit,
         "unit_evidence": evidence,
         "unit_fit": dict(unit_fit),
+        "unit_near_fit": dict(unit_near_fit),
+        "compared": totals["compared"],
+        "foreign_fit": totals["foreign_fit"],
+        "inst_fit": totals["inst_fit"],
         "sign_mismatch": totals["sign_mismatch"],
+        "scale_mismatch": totals["scale_mismatch"],
         "sample_cases": cases,
         "rounded_zero": totals["rounded_zero"],
-        "zero_matched": f"{totals['zero_matched']}/{totals['zero_compared']}",
+        "real_zero_kis_zero": f"{totals['zero_pairs_kis_zero']}/{totals['zero_pairs']}",
         "candidate_outcomes": dict(Counter(d.get("outcome", "unknown") for _, d in candidates)),
         "candidate_unverified_zero": sum(d.get("unverified_zero", 0) for _, d in candidates),
+        "candidate_zero_amount_rows": sum(d.get("zero_amount_rows", 0) for _, d in candidates),
+        # 배율이 1이 아니면 0 이 섞인 행은 저장하지 않으므로 그때도 복구로 남는 후보 수
+        "recovered_without_zero": sum(not d.get("zero_amount_rows") for d in recovered),
         "past_date_recovered": past_recovered,
     }
-    pending = []
+    pending, notes = [], []
     if unit is None:
-        pending.append(f"배율 미확정: 100만 원 이상 대조 행 {_MIN_UNIT_EVIDENCE}건 이상에서 한 배율만 맞아야 한다")
+        pending.append(
+            f"배율 미확정: 100만 원 이상 대조 행 {_MIN_UNIT_EVIDENCE}건 이상에서 한 배율만 1단위 오차 안에 모두 맞아야 한다 "
+            f"(근거 {evidence}건, 정확 반올림 {dict(unit_fit)}, 1단위 이내 {dict(unit_near_fit)})")
+    elif unit_fit[unit] < evidence:
+        notes.append(f"배율 {unit}에서 근거 {evidence}건 중 {evidence - unit_fit[unit]}건은 1단위 어긋남: "
+                     "매수·매도를 따로 반올림한 값으로 추정되며 kis_rounded 로 저장된다")
     if checks["sign_mismatch"] or min(cases.values(), default=0) == 0:
         pending.append("부호 근거 부족: 외국인·기관 각각 양수·음수·작은 금액 표본이 있고 부호 불일치가 0이어야 한다")
-    if unit not in (None, "1") and checks["rounded_zero"]:
-        pending.append("배율이 1이 아니고 반올림 0이 관측됨: KIS 0 은 저장하지 않으므로 해당 결측은 복구되지 않는다")
+    if totals["zero_pairs"] and totals["zero_pairs_kis_zero"] < totals["zero_pairs"]:
+        pending.append("pykrx 실제 0 인데 KIS 가 0 이 아닌 금액이 있다: 투자자 분류나 자료 시점을 먼저 확인한다")
+    if checks["rounded_zero"]:
+        notes.append(f"반올림 0 {checks['rounded_zero']}건: 배율이 1이 아니면 KIS 0 은 실제 0 으로 확정할 수 없어 "
+                     "저장하지 않고 그 날짜는 결측으로 남는다")
     if not past_recovered:
         pending.append("과거 결측일 복구 미확인: 과거 날짜가 빠진 후보 중 recovered 가 1건 이상이어야 한다")
     pending.append("당일 자료 확정 시각 미확인: 같은 거래일을 다른 시각에 다시 shadow 해 kst_time 별 결과를 비교해야 한다")
@@ -110,10 +130,11 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
         "checks": checks,
         "attempts": [{"ticker": subject, **{k: d.get(k) for k in (
             "role", "outcome", "reason", "wanted_dates", "missing_dates", "earliest_date", "latest_date",
-            "returned_wanted", "unverified_zero", "requests") if k in d}} for subject, d in attempts],
+            "returned_wanted", "unverified_zero", "zero_amount_rows", "requests") if k in d}} for subject, d in attempts],
         # 확정 시각은 한 번의 실행으로 판정할 수 없으므로 이 스크립트는 backfill 가능으로 판정하지 않는다
         "backfill_ready": False,
         "pending": pending,
+        "notes": notes,
     }
 
 
@@ -160,8 +181,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--trade-date")
     parser.add_argument("--multiplier", default="1", choices=["1", "1000", "10000", "1000000"])
     parser.add_argument("--call-kis", action="store_true", help="실제 KIS 를 호출한다. 별도 승인 뒤에만 쓴다")
+    parser.add_argument("--work-dir", help="이전 shadow 의 작업 디렉터리. 시도 이력을 이어 받아 다른 표본·후보를 고른다")
     args = parser.parse_args(argv)
-    print(json.dumps(run(args.data_dir, args.trade_date, args.multiplier, args.call_kis),
+    print(json.dumps(run(args.data_dir, args.trade_date, args.multiplier, args.call_kis, args.work_dir),
                      ensure_ascii=False, indent=2))
     return 0
 

@@ -103,10 +103,20 @@ def _power_of_ten_ratio(left: int, right: int) -> bool:
     return len(digits) > 1 and digits == "1" + "0" * (len(digits) - 1)
 
 
+def _unit_values(exact: int, unit: int) -> set[int]:
+    """원 단위 exact 를 unit 단위로 반올림하거나 0 방향으로 절사한 값."""
+    sign = -1 if exact < 0 else 1
+    return {sign * (abs(exact) // unit), sign * ((abs(exact) + unit // 2) // unit)}
+
+
 def _fits_unit(raw: int, exact: int, unit: int) -> bool:
     """공급자 원값 raw 가 원 단위 exact 를 unit 단위로 반올림하거나 0 방향으로 절사한 값인지 본다."""
-    sign = -1 if exact < 0 else 1
-    return raw in {sign * (abs(exact) // unit), sign * ((abs(exact) + unit // 2) // unit)}
+    return raw in _unit_values(exact, unit)
+
+
+def _near_unit(raw: int, exact: int, unit: int) -> bool:
+    """반올림·절사 값과 1단위 이내인지 본다(매수·매도를 따로 반올림한 뒤 뺀 값의 오차 범위)."""
+    return any(abs(raw - value) <= 1 for value in _unit_values(exact, unit))
 
 
 def _amount_cases(amounts: tuple) -> set[str]:
@@ -119,17 +129,23 @@ def _amount_cases(amounts: tuple) -> set[str]:
 
 def _diverse_sample(exact: dict[tuple[str, str], tuple], attempts: dict[str, int], limit: int = 3) -> list[str]:
     """[INFRA-125] 외국인·기관 각각 양수·음수·작은 금액이 표본에 들어가도록 대조 종목을 고른다.
+    유형을 다 덮은 뒤 남은 자리는 배율 근거(100만 원 이상) 행이 많은 종목으로 채운다.
     같은 조건이면 최근에 대조하지 않은 종목을 고른다."""
     cases: dict[str, set[str]] = {}
+    evidence: dict[str, int] = {}
     for (ticker, _), amounts in exact.items():
         cases.setdefault(ticker, set()).update(_amount_cases(amounts))
+        evidence[ticker] = evidence.get(ticker, 0) + any(abs(int(v)) >= _UNIT_EVIDENCE_MIN for v in amounts)
+    order = sorted(cases, key=lambda t: (attempts.get(t, 0), t))
     covered: set[str] = set()
     sample: list[str] = []
-    for ticker in sorted(cases, key=lambda t: (attempts.get(t, 0), t)):
+    for ticker in order:
         if len(sample) < limit and cases[ticker] - covered:
             sample.append(ticker)
             covered |= cases[ticker]
-    return sample
+    # 운영 shadow(2026-12-01)에서 두 종목으로 유형을 다 덮어 배율 근거가 8행에 그쳤다
+    rest = sorted((t for t in order if t not in sample), key=lambda t: (-evidence[t], attempts.get(t, 0), t))
+    return sample + rest[:limit - len(sample)]
 
 
 def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[str, object]:
@@ -138,13 +154,18 @@ def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[
     - matched: 설정 배율에서 원 단위로 정확히 일치한 행. {investor}_fit 은 설정 배율의 반올림·절사로 설명되는 건수다.
     - unit_fit: 설정과 무관하게 배율 후보마다 반올림·절사로 설명되는 행 수. 0·작은 금액은 여러 배율에 동시에 맞으므로
       |pykrx| 가 가장 큰 배율 이상인 금액이 있는 행(unit_evidence)만 센다.
+    - unit_near_fit: 같은 근거 행에서 오차가 배율 1단위 이내인 행 수. 매수·매도를 따로 반올림한 뒤 뺀 값처럼
+      1단위 어긋난 행은 여기서만 맞고, 투자자 분류 차이처럼 크게 다른 행은 어느 쪽에도 맞지 않는다.
     - rounded_zero: KIS 0 인데 같은 날 pykrx 가 0 이 아닌 행. 단위 미만 금액이 감춰진 것이지 실제 0 이 아니다.
+    - zero_pairs / zero_pairs_kis_zero: pykrx 가 실제 0 인 투자자 금액 수와 그중 KIS 도 0 인 수(배율과 무관).
     """
     stats: dict[str, object] = {"matched": 0, "zero_compared": 0, "zero_matched": 0, "sign_mismatch": 0,
-                                "scale_mismatch": 0, "rounded_zero": 0, "unit_evidence": 0}
+                                "scale_mismatch": 0, "rounded_zero": 0, "unit_evidence": 0,
+                                "zero_pairs": 0, "zero_pairs_kis_zero": 0}
     for investor in ("foreign", "inst"):
         stats.update({f"{investor}_{case}": 0 for case in ("pos", "neg", "small", "fit", "sign_mismatch")})
     unit_fit = dict.fromkeys(map(str, _UNITS), 0)
+    unit_near_fit = dict.fromkeys(map(str, _UNITS), 0)
     for item, expected in compared:
         pairs = list(zip((item["foreign_buy"], item["inst_buy"]), (int(value) for value in expected)))
         for case in _amount_cases(tuple(exact for _, exact in pairs)):
@@ -152,10 +173,13 @@ def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[
         for investor, (kis, exact) in zip(("foreign", "inst"), pairs):
             stats[f"{investor}_fit"] += _fits_unit(kis // unit, exact, unit)
             stats[f"{investor}_sign_mismatch"] += kis * exact < 0
+            stats["zero_pairs"] += exact == 0
+            stats["zero_pairs_kis_zero"] += exact == 0 and kis == 0
         if any(abs(exact) >= _UNIT_EVIDENCE_MIN for _, exact in pairs):
             stats["unit_evidence"] += 1
             for candidate in _UNITS:
                 unit_fit[str(candidate)] += all(_fits_unit(kis // unit, exact, candidate) for kis, exact in pairs)
+                unit_near_fit[str(candidate)] += all(_near_unit(kis // unit, exact, candidate) for kis, exact in pairs)
         stats["rounded_zero"] += any(kis == 0 and exact != 0 for kis, exact in pairs)
         matched = all(kis == exact for kis, exact in pairs)
         stats["matched"] += matched
@@ -167,6 +191,7 @@ def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[
         elif not matched and all(_power_of_ten_ratio(kis, exact) for kis, exact in pairs if kis != exact):
             stats["scale_mismatch"] += 1
     stats["unit_fit"] = unit_fit
+    stats["unit_near_fit"] = unit_near_fit
     return stats
 
 
@@ -365,6 +390,8 @@ def _collect_locked(
                 "returned_dates": len(returned), "earliest_date": min(returned, default=None),
                 "latest_date": max(returned, default=None), "wanted": len(wanted),
                 "returned_wanted": len(wanted & returned), "unverified_zero": len(parsed) - len(usable),
+                # 설정 배율과 무관하게 금액 하나라도 0 인 행 수. 배율 1 로 돌린 shadow 에서도 1 이 아닐 때의 손실을 본다
+                "zero_amount_rows": sum(not (row["foreign_buy"] and row["inst_buy"]) for row in parsed),
                 "valid_rows": len(usable), "remaining_pages": int(has_more),
                 "requests": requests_used - active_attempt[1],
                 "compared": len(compared), **_compare_amounts(compared, settings.unit),

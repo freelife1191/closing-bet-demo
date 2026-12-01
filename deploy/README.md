@@ -49,17 +49,18 @@ venv/bin/python scripts/kis_supply_shadow.py --data-dir data --call-kis --multip
 출력의 `shadow.checks`와 각 `kis_attempt`로 다음을 판정한다.
 
 1. **금액 필드**: 공식 예제(`koreainvestment/open-trading-api`의 `investor_trade_by_stock_daily`, `FHPTJ04160001`)는 `frgn_ntby_tr_pbmn`을 외국인 순매수 거래 대금, `orgn_ntby_tr_pbmn`을 기관계 순매수 거래 대금으로 정의한다. 단위와 반올림 규칙은 예제에 없다(2026-12-01 확인). 백만 원 단위 반올림은 추정이며, shadow 결과로만 확정한다.
-2. **대조 표본**: `role=sample`은 pykrx 값이 있는 종목·거래일과의 대조다. 외국인·기관 각각 절댓값 100만 원 이상인 양수(`*_pos`)와 음수(`*_neg`), 절댓값 100만 원 미만인 작은 금액·0(`*_small`)이 들어가도록 종목을 고른다. `checks.sample_cases`의 여섯 값이 모두 1 이상이어야 한다.
-3. **배율**: `unit_fit`은 설정 배율과 무관하게 배율 후보(1·1000·10000·1000000)마다 KIS 원값이 pykrx 금액의 반올림 또는 0 방향 절사로 설명되는 행 수다. 0과 작은 금액은 여러 배율에 동시에 맞으므로 `|pykrx| ≥ 100만 원`인 금액이 있는 행(`unit_evidence`)만 센다. `unit_evidence`가 10 이상이고 한 배율만 `unit_evidence`와 같을 때 `checks.unit`이 정해진다. 투자자별 `foreign_fit`·`inst_fit`은 설정 배율에서 맞은 건수다.
+2. **대조 표본**: `role=sample`은 pykrx 값이 있는 종목·거래일과의 대조다. 외국인·기관 각각 절댓값 100만 원 이상인 양수(`*_pos`)와 음수(`*_neg`), 절댓값 100만 원 미만인 작은 금액·0(`*_small`)이 들어가도록 종목을 고른다. `checks.sample_cases`의 여섯 값이 모두 1 이상이어야 한다. 유형을 다 덮은 뒤 남은 자리(최대 3종목)는 100만 원 이상 금액이 많은 종목으로 채운다.
+3. **배율**: `unit_fit`은 설정 배율과 무관하게 배율 후보(1·1000·10000·1000000)마다 KIS 원값이 pykrx 금액의 반올림 또는 0 방향 절사로 설명되는 행 수다. 0과 작은 금액은 여러 배율에 동시에 맞으므로 `|pykrx| ≥ 100만 원`인 금액이 있는 행(`unit_evidence`)만 센다. `unit_near_fit`은 같은 근거 행에서 반올림·절사 값과 1단위 이내인 행 수로, 매수·매도를 따로 반올림한 뒤 뺀 값처럼 1단위 어긋난 행도 설명한다. 투자자 분류나 자료 시점이 달라 크게 어긋난 행은 어느 쪽에도 맞지 않는다. `unit_evidence`가 10 이상이고 한 배율만 `unit_near_fit`이 `unit_evidence`와 같을 때 `checks.unit`이 정해지며, 1단위 어긋난 건수는 `notes`에 남는다. 투자자별 `foreign_fit`·`inst_fit`은 설정 배율에서 정확히 맞은 건수다.
 4. **부호**: `sign_mismatch`, `foreign_sign_mismatch`, `inst_sign_mismatch`가 0이어야 한다.
-5. **0 처리**: `zero_matched`/`zero_compared`는 pykrx 실제 0의 일치 건수다. `rounded_zero`는 KIS가 0을 줬지만 같은 날 pykrx가 0이 아닌 표본 행으로, 단위 미만 금액이 감춰진 경우다. 비교할 pykrx가 없는 결측 후보의 KIS 0은 `rounded_zero`가 아니라 `unverified_zero`로 센다. 배율이 1이 아니면 금액 하나라도 0인 KIS 행은 실제 0으로 확정할 수 없으므로 backfill에서도 저장하지 않고 5거래일 커버리지에 세지 않는다. 그 날짜는 결측으로 남는다. 기존에 저장된 검증된 0은 요청 대상이 아니므로 그대로 보존된다. 0이 아닌 값은 `source=kis_rounded`로 저장되고 선정 리포트의 `approximate`가 참이 된다. 배율이 1일 때만 `kis_exact`다.
+5. **0 처리**: `real_zero_kis_zero`는 pykrx 실제 0인 투자자 금액 중 KIS도 0인 건수다(배율과 무관). 모두 일치해야 한다. `rounded_zero`는 KIS가 0을 줬지만 같은 날 pykrx가 0이 아닌 표본 행으로, 단위 미만 금액이 감춰진 경우다. 비교할 pykrx가 없는 결측 후보의 KIS 0은 `rounded_zero`가 아니라 `unverified_zero`로 센다. `unverified_zero`는 설정 배율이 1이 아닐 때만 생기므로, 배율 1로 실행한 shadow에서는 `zero_amount_rows`(배율과 무관하게 금액 하나라도 0인 행)와 `checks.recovered_without_zero`(배율이 1이 아니어도 복구로 남는 후보 수)를 본다. 배율이 1이 아니면 금액 하나라도 0인 KIS 행은 실제 0으로 확정할 수 없으므로 backfill에서도 저장하지 않고 5거래일 커버리지에 세지 않는다. 그 날짜는 결측으로 남는다. 기존에 저장된 검증된 0은 요청 대상이 아니므로 그대로 보존된다. 0이 아닌 값은 `source=kis_rounded`로 저장되고 선정 리포트의 `approximate`가 참이 된다. 배율이 1일 때만 `kis_exact`다.
 6. **과거 결측일**: `role=candidate`마다 `base_date`(요청 기준일), `wanted_dates`(실제 필요한 날짜), `missing_dates`(복구하지 못한 날짜), `earliest_date`·`latest_date`·`returned_dates`(연속조회를 포함해 응답이 닿은 범위), `returned_wanted`, `unverified_zero`, `requests`, `outcome`을 남긴다. `outcome`은 다음과 같다.
    - `recovered`: 필요한 날짜를 모두 두 투자자 금액이 유효한 값으로 확보했다.
    - `not_returned`: 연속조회가 끝났는데 필요한 날짜가 응답에 없다. 다른 날짜만 돌아온 경우도 여기에 들어가며 복구로 세지 않는다.
    - `page_limit`: 종목당 2쪽 안에 필요한 날짜에 닿지 못했고 쪽이 더 남았다. 미확인이다.
    - `unconfirmed`: 요청 한도·마감 시간 등으로 그 종목 조회가 중간에 끊겼다. 미확인이다.
    - `unusable_amounts`: 필요한 날짜는 돌아왔지만 금액이 무효이거나 확인할 수 없는 0이다.
-7. **당일 자료 확정 시각**: 같은 거래일을 다른 시각에 다시 실행해 `kis_supply.kst_time`별 결과를 비교하고, 값이 확정되는 가장 이른 시각을 `KIS_SUPPLY_FINAL_AFTER_KST`로 정한다. 한 번의 실행으로는 판정할 수 없으므로 실행기는 항상 `backfill_ready: false`와 남은 확인 항목(`pending`)을 출력한다.
+7. **표본 교체**: 실행기는 실행마다 새 임시 디렉터리를 쓰므로 시도 이력이 없어 같은 표본·후보를 다시 고른다. 다른 표본으로 근거를 늘리려면 앞 실행의 `work_dir`을 `--work-dir`로 넘긴다. CSV 사본은 새로 복사되고 진단 DB의 시도 이력은 이어진다.
+8. **당일 자료 확정 시각**: 같은 거래일을 다른 시각에 다시 실행해 `kis_supply.kst_time`별 결과를 비교하고, 값이 확정되는 가장 이른 시각을 `KIS_SUPPLY_FINAL_AFTER_KST`로 정한다. 한 번의 실행으로는 판정할 수 없으므로 실행기는 항상 `backfill_ready: false`와 남은 확인 항목(`pending`)을 출력한다.
 
 배율, 0 처리, 필요한 과거 거래일 반환, 당일 확정 시각이 모두 확인된 뒤에만 `backfill`로 바꾼다. 하나라도 부족하면 운영 모드는 `off`로 유지하고 `pending`에 적힌 표본을 더 확인한다. 예를 들어 `unit_evidence`가 10 미만이면 다른 거래일·종목으로 다시 실행하고, 과거 결측 후보가 모두 `page_limit`·`unconfirmed`이면 요청 한도 안에서 후보를 바꿔 다시 실행한다. 실행당 30요청이므로 부족 종목이 많으면 여러 실행에 걸쳐 결측 행만 누적되며, 두 기준(당일 수급과 유효 종가 5거래일 수급 90%)을 넘어야 후속 분석이 시작된다.
 

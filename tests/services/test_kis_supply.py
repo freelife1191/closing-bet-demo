@@ -693,3 +693,33 @@ def test_kis_shadow_sample_covers_positive_negative_and_small_amounts_for_both_i
     assert _diverse_sample(exact, {}) == ["000001", "000003", "000004"]
     # 같은 유형을 덮는 종목끼리는 최근에 대조하지 않은 종목을 고른다
     assert _diverse_sample(exact, {"000001": 9}) == ["000002", "000003", "000004"]
+
+
+def test_kis_shadow_sample_fills_remaining_slots_with_unit_evidence():
+    """[INFRA-125] 운영 shadow 에서 두 종목으로 유형을 다 덮어 배율 근거가 8행에 그쳤다. 남은 자리를 채운다."""
+    from services.kis_supply import _diverse_sample
+
+    exact = {
+        ("000001", "d1"): (5_000_000, -6_000_000), ("000001", "d2"): (-7_000_000, 8_000_000),
+        ("000002", "d1"): (0, 300_000),
+        ("000003", "d1"): (100, 100),
+        ("000004", "d1"): (9_000_000, 9_000_000), ("000004", "d2"): (2_000_000, 2_000_000),
+    }
+    assert _diverse_sample(exact, {}) == ["000001", "000002", "000004"]
+
+
+def test_kis_compare_separates_one_unit_rounding_gap_from_definition_gap_and_counts_real_zero():
+    """[INFRA-125] 매수·매도 각각 반올림한 것 같은 1단위 오차는 unit_near_fit 에서만 맞고, 큰 차이는 어디에도 맞지 않는다."""
+    from services.kis_supply import _compare_amounts
+
+    unit = 1_000_000
+    rows = [
+        ((3 * unit, -2 * unit), (3_200_000, -2_400_000)),   # 정확한 반올림
+        ((5 * unit, 1 * unit), (3_900_000, 1_100_000)),     # 외국인 1단위 차이
+        ((9 * unit, 0), (2_000_000, 0)),                    # 큰 차이, 기관 실제 0 일치
+        ((0, 4 * unit), (0, 0)),                            # 외국인 실제 0 일치, 기관 실제 0 불일치
+    ]
+    stats = _compare_amounts([({"foreign_buy": f, "inst_buy": i}, exact) for (f, i), exact in rows], unit)
+    assert stats["unit_evidence"] == 3
+    assert stats["unit_fit"]["1000000"] == 1 and stats["unit_near_fit"]["1000000"] == 2
+    assert (stats["zero_pairs"], stats["zero_pairs_kis_zero"]) == (3, 2)
