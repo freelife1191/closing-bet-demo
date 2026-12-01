@@ -135,3 +135,24 @@ it('진행 중인 작업이 끝나면 다음 상태 조회에서 바로 파일 �
   await act(async () => { await vi.advanceTimersByTimeAsync(500); });
   expect(api.fetchAPI.mock.calls.filter(([path]) => path === '/api/system/data-status')).toHaveLength(2);
 });
+
+it('최근 수동 실행의 성공, 직접 실패, 보류를 카드에 각각 표시한다', async () => {
+  const names = ['Daily Prices', 'Institutional Trend', 'VCP Signals'];
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: names.map(name => ({ name, path: name, exists: true, size: '1 KB', rowCount: 1 })),
+        update_status: { isRunning: false } }
+    : { isRunning: false, items: [
+      { name: names[0], status: 'done' },
+      { name: names[1], status: 'error', reason: 'supply_coverage_shortfall' },
+      { name: names[2], status: 'error', reason: 'blocked_supply' },
+    ] });
+
+  render(<DataStatusPage />);
+  const done = await screen.findByText('업데이트 완료');
+  expect(done.querySelector('.fa-check')).not.toBeNull();
+  expect(done.closest('.text-emerald-400')).not.toBeNull();
+  expect(screen.getByText('업데이트 실패')).toBeInTheDocument();
+  expect(screen.getByText('기준일 유효 수급 종목 수가 수집 기준에 미달했습니다.')).toBeInTheDocument();
+  expect(screen.getByText('실행 보류')).toBeInTheDocument();
+  expect(screen.getByText('기관·외국인 수급 수집 실패로 실행하지 않았습니다.')).toBeInTheDocument();
+});

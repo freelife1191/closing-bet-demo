@@ -19,6 +19,7 @@ from app.routes.common_notification_routes import register_common_notification_r
 from app.routes.common_portfolio_routes import register_common_portfolio_routes
 from app.routes.common_route_context import CommonRouteContext
 from app.routes.common_update_routes import register_common_update_routes
+from services.update_diagnostics import diagnostic_run
 from services.common_update_service import run_background_update_pipeline
 from services.common_update_status_service import (
     finish_update as finish_update_impl,
@@ -78,7 +79,7 @@ def start_update(items_list):
     )
 
 
-def update_item_status(name, status_code, start_time=None):
+def update_item_status(name, status_code, start_time=None, *, reason=None):
     """아이템 상태 업데이트."""
     update_item_status_impl(
         name=name,
@@ -87,6 +88,7 @@ def update_item_status(name, status_code, start_time=None):
         update_status_file=UPDATE_STATUS_FILE,
         logger=logger,
         start_time=start_time,
+        reason=reason,
     )
 
 
@@ -113,16 +115,18 @@ def run_background_update(target_date, selected_items=None, force=False):
     """백그라운드에서 순차적으로 데이터 업데이트 실행."""
     # [INFRA-101] 직전 start_update 가 이 워커에 정한 이 실행의 시각. 대체된 뒤의 항목 쓰기를 거른다
     run_start_time = getattr(shared_state, "LOCAL_RUN_START_TIME", None)
-    run_background_update_pipeline(
-        target_date=target_date,
-        selected_items=selected_items,
-        force=bool(force),
-        update_item_status=lambda name, status_code: update_item_status(name, status_code, start_time=run_start_time),
-        finish_update=lambda: finish_update(start_time=run_start_time),
-        shared_state=shared_state,
-        logger=logger,
-        load_update_status=load_update_status,
-    )
+    with diagnostic_run(run_start_time):
+        run_background_update_pipeline(
+            target_date=target_date,
+            selected_items=selected_items,
+            force=bool(force),
+            update_item_status=lambda name, status_code: update_item_status(name, status_code, start_time=run_start_time),
+            update_failed_item=lambda name, reason: update_item_status(name, "error", start_time=run_start_time, reason=reason),
+            finish_update=lambda: finish_update(start_time=run_start_time),
+            shared_state=shared_state,
+            logger=logger,
+            load_update_status=load_update_status,
+        )
 
 
 route_context = CommonRouteContext(

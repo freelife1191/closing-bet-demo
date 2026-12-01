@@ -50,6 +50,7 @@ interface DataStatusResponse {
       expected_count: number;
       price_count: number;
       supply_count: number;
+      supply_sources?: string[];
     };
   } | null;
 }
@@ -64,7 +65,43 @@ const CLOSING_STAGE_LABELS: Record<string, string> = {
 
 interface UpdateItem {
   name: string;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'error' | 'cancelled';
+  reason?: string;
+}
+
+const UPDATE_REASONS: Record<string, string> = {
+  supply_coverage_shortfall: '기준일 유효 수급 종목 수가 수집 기준에 미달했습니다.',
+  supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 수급이 부족합니다.',
+  supply_provider_errors: '공급자 오류가 연속 발생해 보완 수집을 중단했습니다.',
+  supply_stopped: '사용자 요청으로 수급 수집이 중단되었습니다.',
+  supply_collection_error: '수급 수집 또는 저장 중 오류가 발생했습니다.',
+  supply_collection_failed: '기준일 유효 수급을 충분히 확보하지 못했거나 수급 수집 중 오류가 발생했습니다.',
+  blocked_supply: '기관·외국인 수급 수집 실패로 실행하지 않았습니다.',
+  blocked_prices: '일별 주가 수집 실패로 실행하지 않았습니다.',
+  blocked_selection_quality: '유효 종가와 최근 5거래일 수급의 선정 기준을 충족하지 못했습니다.',
+  blocked_vcp: 'VCP 시그널 단계가 완료되지 않아 실행하지 않았습니다.',
+};
+
+function isUpdateBlocked(item: UpdateItem): boolean {
+  return item.status === 'error' && item.reason?.startsWith('blocked_') === true;
+}
+
+function UpdateOutcome({ item }: { item?: UpdateItem }) {
+  if (!item) return null;
+  const blocked = isUpdateBlocked(item);
+  const succeeded = item.status === 'done';
+  if (!succeeded && item.status !== 'error' && item.status !== 'cancelled') return null;
+  const label = succeeded ? '업데이트 완료' : blocked ? '실행 보류' : item.status === 'cancelled' ? '업데이트 취소' : '업데이트 실패';
+  const tone = succeeded ? 'text-emerald-400' : blocked || item.status === 'cancelled' ? 'text-amber-400' : 'text-red-400';
+  const icon = succeeded ? 'fa-check' : blocked || item.status === 'cancelled' ? 'fa-pause' : 'fa-times';
+  const reason = item.reason && UPDATE_REASONS[item.reason];
+
+  return (
+    <div className={`mb-4 text-sm ${tone}`}>
+      <span><i aria-hidden="true" className={`fas ${icon} mr-1.5`} />{label}</span>
+      {reason && <p className="mt-1 text-xs">{reason}</p>}
+    </div>
+  );
 }
 
 interface UpdateStatusResponse {
@@ -174,7 +211,7 @@ export default function DataStatusPage() {
           setUpdateProgress('');
         }
       } else {
-        setUpdateItems(status.items?.filter(item => item.status === 'error') ?? []);
+        setUpdateItems(status.items ?? []);
         setUpdateProgress('');
       }
 
@@ -351,6 +388,9 @@ export default function DataStatusPage() {
   }, []); // Run once on mount
 
   // 현재 선택된 날짜 (실시간 모드면 빈 문자열, 아니면 선택된 날짜)
+  const updateItemsByName = new Map(updateItems.map(item => [item.name, item]));
+  const failedItems = updateItems.filter(item => item.status === 'error' && !isUpdateBlocked(item));
+
   const getEffectiveTargetDate = () => {
     return useTodayMode ? null : targetDate;
   };
@@ -559,13 +599,14 @@ export default function DataStatusPage() {
                   key={item.name}
                   className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-[10px] font-medium border ${item.status === 'done' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' :
                     item.status === 'running' ? 'bg-blue-500/10 text-blue-400 border-blue-500/20' :
+                      isUpdateBlocked(item) ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' :
                       item.status === 'error' ? 'bg-red-500/10 text-red-400 border-red-500/20' :
                         'bg-gray-500/10 text-gray-400 border-gray-500/20'
                     }`}
                 >
                   {item.status === 'running' && <i className="fas fa-spinner animate-spin text-[8px]"></i>}
                   {item.status === 'done' && <i className="fas fa-check text-[8px]"></i>}
-                  {item.status === 'error' && <i className="fas fa-times text-[8px]"></i>}
+                  {item.status === 'error' && <i aria-hidden="true" className={`fas ${isUpdateBlocked(item) ? 'fa-pause' : 'fa-times'} text-[8px]`} />}
                   {item.status === 'pending' && <i className="fas fa-clock text-[8px]"></i>}
                   {item.name}
                 </div>
@@ -675,6 +716,9 @@ export default function DataStatusPage() {
           {!!data.closing_run?.failed_steps?.length && (
             <p>실패 단계 {data.closing_run.failed_steps.map(step => CLOSING_STAGE_LABELS[step] || step).join(', ')}</p>
           )}
+          {!!data.closing_run?.input_quality?.supply_sources?.length && (
+            <p>채택한 수급 출처 {data.closing_run.input_quality.supply_sources.join(', ')}</p>
+          )}
           {data.closing_run?.input_quality && (
             <p>유효 종가 {data.closing_run.input_quality.price_count}/{data.closing_run.input_quality.expected_count}
               {' · '}5거래일 수급 충족 {data.closing_run.input_quality.supply_count}/{data.closing_run.input_quality.expected_count}</p>
@@ -682,9 +726,9 @@ export default function DataStatusPage() {
         </div>
       )}
 
-      {!updating && updateItems.length > 0 && (
+      {!updating && failedItems.length > 0 && (
         <p role="status" className="rounded-xl border border-red-500/25 bg-red-500/10 p-4 text-sm text-red-200">
-          최근 수동 업데이트 실패 항목 {updateItems.map(item => item.name).join(', ')}
+          최근 수동 업데이트 실패 항목 {failedItems.map(item => item.name).join(', ')}
         </p>
       )}
 
@@ -722,6 +766,7 @@ export default function DataStatusPage() {
                 </div>
               </div>
 
+              <UpdateOutcome item={updateItemsByName.get(file.name)} />
               <div className="space-y-3 mb-6">
                 <div className="flex justify-between text-sm">
                   <span className="text-gray-500">크기</span>

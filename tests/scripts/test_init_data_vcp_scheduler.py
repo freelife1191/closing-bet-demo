@@ -1435,7 +1435,7 @@ def test_toss_backfill_coverage_counts_existing_valid_rows_and_excludes_duplicat
     monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
     monkeypatch.setattr(init_data, "SCREENING", types.SimpleNamespace(
         SUPPLY_FALLBACK_MAX_TICKERS=10, SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS=0,
-        SUPPLY_FALLBACK_EMPTY_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=0.75,
+        SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=0.75,
     ))
     monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: (
         [{"date": "2026-11-30", "ticker": ticker, "foreign_buy": 0, "inst_buy": 6}]
@@ -1462,7 +1462,7 @@ def test_toss_backfill_coverage_includes_complete_existing_ticker(monkeypatch, t
     monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
     monkeypatch.setattr(init_data, "SCREENING", types.SimpleNamespace(
         SUPPLY_FALLBACK_MAX_TICKERS=10, SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS=0,
-        SUPPLY_FALLBACK_EMPTY_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=1.0,
+        SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT=10, SELECTION_INPUT_MIN_COVERAGE=1.0,
     ))
     fetched = []
 
@@ -1903,7 +1903,7 @@ def test_create_institutional_trend_refetch_without_source_column_keeps_file_on_
     assert "20260917" in called
     assert sorted(zip(saved["date"], saved["ticker"], saved["foreign_buy"], saved["inst_buy"])) == sorted(rows)
     assert "source" not in saved.columns
-    assert toss_calls == []
+    assert toss_calls == ["000001"]  # 당일이 충분해도 선정 창의 결측은 보완한다.
 
 
 def test_create_institutional_trend_stop_request_skips_toss_backfill(monkeypatch, tmp_path):
@@ -2213,3 +2213,157 @@ def test_create_signals_log_keeps_log_bytes_when_write_fails(monkeypatch, tmp_pa
     # signals_log.csv.lock 은 [VCP-035] 의 잠금 파일이라 계속 남는다. 임시 파일만 본다
     leftovers = [p.name for p in data_dir.iterdir() if p.name.startswith("signals_log.csv.")]
     assert [name for name in leftovers if name != "signals_log.csv.lock"] == []
+
+
+@pytest.mark.parametrize("recovery_available", [False, True])
+def test_toss_backfill_handles_operational_coverage_and_early_empty_results(monkeypatch, tmp_path, recovery_available):
+    import sqlite3
+
+    path = tmp_path / "supply.csv"
+    tickers = {f"{i:06d}" for i in range(1, 1997)}
+    missing = sorted(tickers)[:290]
+    pd.DataFrame([
+        {"date": "2026-12-01", "ticker": ticker, "foreign_buy": 0, "inst_buy": 0}
+        for ticker in sorted(tickers.difference(missing))
+    ]).to_csv(path, index=False)
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    attempted = []
+
+    def collect(ticker, *_):
+        attempted.append(ticker)
+        return [] if not recovery_available or ticker in missing[:3] else [
+            {"date": "2026-12-01", "ticker": ticker, "foreign_buy": 0, "inst_buy": 1, "source": "toss"}
+        ]
+
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", collect)
+    result = init_data._backfill_institutional_trend_from_toss(
+        tickers_set=tickers, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
+    )
+    assert result is recovery_available
+    assert 94 <= len(attempted) <= 120
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        coverage = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'toss_backfill'").fetchone()[0])
+    assert coverage["required"] == 1797
+    assert coverage["target_shortfall"] == (0 if recovery_available else 91)
+    assert coverage["target_valid"] == len(_saved_rows_on(path, "2026-12-01"))
+
+
+@pytest.mark.parametrize("outcome,expected_calls,reason", [
+    ("no_data", 4, "request_limit"),
+    ("provider_error", 3, "provider_errors"),
+    ("cooldown", 1, "cooldown"),
+    ("user_stop", 1, "user_stop"),
+])
+def test_toss_backfill_limits_are_diagnosed_and_later_attempts_rotate(
+    monkeypatch, tmp_path, outcome, expected_calls, reason,
+):
+    import sqlite3
+    from engine import toss_collector
+
+    target = datetime.datetime(2026, 12, 1)
+    path = tmp_path / "supply.csv"
+    tickers = {f"{i:06d}" for i in range(1, 10)}
+    calls = []
+    shared = types.SimpleNamespace(STOP_REQUESTED=False)
+    monkeypatch.setattr(init_data, "shared_state", shared)
+    monkeypatch.setattr(init_data, "SCREENING", types.SimpleNamespace(
+        SUPPLY_FALLBACK_MAX_TICKERS=4, SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS=0,
+        SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT=3, SELECTION_INPUT_MIN_COVERAGE=0.9,
+    ))
+    monkeypatch.setattr(toss_collector, "TossCollector", lambda: types.SimpleNamespace(
+        last_request_outcome="no_data", cooling_down=False, cooldown_remaining=60,
+    ))
+
+    def collect(ticker, _date, collector):
+        calls.append(ticker)
+        collector.last_request_outcome = outcome
+        if outcome == "user_stop":
+            shared.STOP_REQUESTED = True
+            return [{"date": "2026-12-01", "ticker": ticker, "foreign_buy": 0, "inst_buy": 0}]
+        return []
+
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", collect)
+    kwargs = dict(tickers_set=tickers, file_path=str(path), expected_latest_dt=target)
+    assert not init_data._backfill_institutional_trend_from_toss(**kwargs)
+    assert len(calls) == expected_calls
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        record = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'toss_backfill'").fetchone()[0])
+    assert record["reason"] == reason
+    assert record["attempted"] == expected_calls
+    assert record["target_shortfall"] == (8 if outcome == "user_stop" else 9)
+    if outcome == "user_stop":
+        assert _saved_rows_on(path, "2026-12-01") == [("000001", 0, 0)]
+
+    seen = set(calls)
+    calls.clear()
+    shared.STOP_REQUESTED = False
+    assert not init_data._backfill_institutional_trend_from_toss(**kwargs)
+    if outcome == "cooldown":
+        assert not calls
+    else:
+        assert calls and set(calls).isdisjoint(seen)
+        if outcome == "user_stop":
+            assert ("000001", 0, 0) in _saved_rows_on(path, "2026-12-01")
+
+
+def test_pykrx_diagnostics_distinguish_raw_overlap_and_valid_rows(monkeypatch, tmp_path):
+    import sqlite3
+
+    frames = {
+        "외국인": pd.DataFrame({"순매수거래대금": [float("nan"), 0, 4]}, index=["000001", "069500", "000002"]),
+        "기관합계": pd.DataFrame({"순매수거래대금": [5, 0]}, index=["000001", "069500"]),
+    }
+    result, _ = _run_trend_with_fake_krx(monkeypatch, tmp_path, lambda: None, frames=frames)
+    assert result is False
+    with sqlite3.connect(tmp_path / "data" / "update_diagnostics.db") as db:
+        raw = db.execute(
+            "SELECT details FROM update_events WHERE kind = ? AND subject = ?",
+            ("pykrx_supply", "2026-09-22"),
+        ).fetchone()
+    assert json.loads(raw[0]) == {
+        "foreign_rows": 3, "institution_rows": 2, "universe_overlap": 1, "valid_rows": 0,
+    }
+
+
+def test_toss_csv_save_error_keeps_attempt_history(monkeypatch, tmp_path):
+    import sqlite3
+    from engine import toss_collector
+
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(toss_collector, "TossCollector", lambda: types.SimpleNamespace(cooling_down=False))
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda *_: [
+        {"date": "2026-12-01", "ticker": "000001", "foreign_buy": 0, "inst_buy": 0, "source": "toss"},
+    ])
+
+    def fail_write(*args, **kwargs):
+        raise OSError("fixture private exception details")
+
+    monkeypatch.setattr(init_data, "_merge_save_csv", fail_write)
+    with pytest.raises(OSError):
+        init_data._backfill_institutional_trend_from_toss(
+            tickers_set={"000001"}, file_path=str(tmp_path / "supply.csv"),
+            expected_latest_dt=datetime.datetime(2026, 12, 1),
+        )
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        rows = db.execute("SELECT kind, details FROM update_events ORDER BY id").fetchall()
+    assert [kind for kind, _ in rows] == ["toss_attempt", "toss_backfill"]
+    assert json.loads(rows[-1][1]) == {"reason": "save_error", "attempted": 1, "error_type": "OSError"}
+
+
+def test_kis_rows_fill_supply_gaps_through_existing_locked_csv_merge(monkeypatch, tmp_path):
+    from services.selection_input_quality import selection_supply_window
+
+    dates = selection_supply_window("2026-09-22")
+    monkeypatch.setattr(init_data, "collect_kis_supply", lambda *_: [
+        {"date": day, "ticker": "000001", "foreign_buy": 0, "inst_buy": -42, "source": "kis_exact"}
+        for day in sorted(dates)
+    ])
+    monkeypatch.setattr(init_data, "_backfill_institutional_trend_from_toss",
+                        lambda **_: pytest.fail("complete verified KIS rows remove the need for Toss"))
+    result, path = _run_trend_with_fake_krx(monkeypatch, tmp_path, lambda: None, toss_rows=[])
+    saved = pd.read_csv(path, dtype={"ticker": str})
+    rows = saved[saved["ticker"].eq("000001")].set_index("date")
+    assert result is True and set(rows.index) == dates
+    assert rows.loc["2026-09-21", "foreign_buy"] == 1
+    assert rows.loc["2026-09-22", "foreign_buy"] == 0
+    assert rows.loc["2026-09-22", "source"] == "kis_exact"

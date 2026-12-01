@@ -15,7 +15,7 @@ def retry_after_seconds(header: str | None, fallback: float) -> float:
     header = header.strip()
     try:
         if header.isdecimal():
-            return int(header)
+            return float(int(header))
         retry_at = parsedate_to_datetime(header)
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=timezone.utc)

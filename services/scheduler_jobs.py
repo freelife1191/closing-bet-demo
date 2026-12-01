@@ -26,7 +26,8 @@ from services.scheduler_runtime_status_service import (
     set_scheduler_runtime_status,
     today_result_exists,
 )
-from services.selection_input_quality import KST, SelectionInputQuality, require_selection_inputs
+from services.selection_input_quality import KST, SelectionInputQuality, SelectionInputShortfall, require_selection_inputs
+from services.update_diagnostics import diagnostic_run, record_update_events
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +208,8 @@ def run_daily_closing_analysis(
 
         record_stage("supply")
         logger.info("[Scheduler] 기관/외인 수급 데이터 수집...")
-        inst_ok = init_data_functions["create_institutional_trend"]()
+        with diagnostic_run(closing_run["started_at"]):
+            inst_ok = init_data_functions["create_institutional_trend"]()
         if inst_ok is False:
             closing_run["failed_steps"].append("supply")
             logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
@@ -266,6 +268,8 @@ def run_daily_closing_analysis(
         else:
             logger.info("<<< [Scheduler] 장 마감 정기 분석 및 종가베팅 완료")
     except Exception as e:
+        if isinstance(e, SelectionInputShortfall):
+            closing_run["input_quality"] = e.quality.report_metadata()
         if closing_run["stage"] not in closing_run["failed_steps"]:
             closing_run["failed_steps"].append(closing_run["stage"])
         logger.error(f"[Scheduler] 장 마감 정기 분석 실패: {e}")
@@ -280,6 +284,18 @@ def run_daily_closing_analysis(
             vcp_scheduling_running=False,
             jongga_scheduling_running=False,
         )
+
+        if not test_mode:
+            details = {
+                "status": closing_run["status"], "attempt": closing_run["attempt"],
+                "failed_steps": ",".join(closing_run["failed_steps"]),
+            }
+            quality = closing_run.get("input_quality")
+            if quality:
+                details.update({key: quality[key] for key in ("expected_count", "price_count", "supply_count")})
+            record_update_events("data", closing_run["started_at"], closing_run["trade_date"], [
+                ("scheduled_run", closing_run["stage"], details),
+            ])
 
 
 def run_market_gate_sync() -> None:

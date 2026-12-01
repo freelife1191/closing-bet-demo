@@ -10,6 +10,25 @@ Codex 응답은 생성이 끝난 뒤 기존 대화 스트림으로 전달됩니�
 
 관리자 설정의 **AI 공급자 연결**에서 서버 Codex 로그인 상태와 Claude 프로젝트 키 설정 여부를 확인하고 Codex 배정·추론 강도·VCP 모델을 저장할 수 있습니다. 배정 해제는 해당 기능의 사용 경로를 바꿉니다. CLI 로그인·로그아웃은 서버 서비스 계정에서 관리합니다.
 
+## 수급·업데이트 진단 이력
+
+서버는 `data/update_diagnostics.db`에 최근 30일간 구조화된 수급·업데이트 이벤트를 보관합니다. DB는 첫 이벤트에 자동 생성됩니다. 수동 실행은 업데이트 상태의 `startTime`, 정기 실행은 `closing_run.started_at`을 실행 ID로 사용합니다. 기록에는 단계 상태, pykrx 날짜별 응답·교집합·유효 행 수, Toss 시도 결과와 중단 사유, 수집·선정 충족 수가 남습니다. 조회 가능한 진단 정보만 저장하며 공급자 응답 원문, 인증 정보, 자유 형식 예외 메시지는 저장하지 않습니다.
+
+운영 서버의 서비스 작업 디렉터리에서 다음 읽기 전용 명령으로 최근 이벤트를 확인할 수 있습니다.
+
+```bash
+sqlite3 -readonly data/update_diagnostics.db \
+  'SELECT run_id, trade_date, kind, subject, details FROM update_events ORDER BY id DESC LIMIT 50;'
+```
+
+`toss_backfill`의 `target_shortfall`은 기준일 수급 부족 수이고, `window_shortfall`은 수급만으로 본 5거래일 부족 수입니다. 실제 선정 허용 여부는 유효 종가와 5거래일 수급을 함께 비교합니다. `manual_step.status_saved=0`이면 단계 결과가 진단 DB에는 남았지만 화면용 상태 파일에 반영되지 않았습니다. SQLite 진단 쓰기에 실패하면 애플리케이션 로그에 기록하며 분석 데이터의 저장 경로는 계속 동작합니다.
+
+### KIS 수급 비교 및 백필
+
+`KIS_SUPPLY_MODE=off`가 기본이다. `shadow`는 비교·호출 집계만 SQLite에 남긴다. `backfill`은 기존 수급의 결측만 채우며, 키 권한·금액 단위·게시 시각·데이터 사용 범위가 확인된 뒤 활성화한다. `KIS_SUPPLY_ENV`, `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_SUPPLY_KRW_MULTIPLIER`를 설정하고, 활성화 시 당일 확정 자료를 요청할 수 있는 `KIS_SUPPLY_FINAL_AFTER_KST`도 확인한다. 조회 데이터는 KRX 시장으로 제한한다. 인증·조회 이외의 엔드포인트는 연결하지 않는다. 공급자 기능과 운영 전환 조건은 [금융 API 연동 설계](../docs/superpowers/specs/2026-12-01-financial-api-resilience-design.md)를 참고한다.
+
+진단 종류 `kis_supply`는 종료 사유와 실제 요청 수, `kis_attempt`는 후보 및 값 비교 건수, `kis_cooldown`은 공급자 대기 시간을 기록한다. 토큰은 워커 메모리에만 보관한다. 같은 저장소의 수집 잠금으로 동시 KIS 수집을 막고, 다른 워커가 최근 발급했다면 발급 대기 상태를 기록한다.
+
 ## systemd 사용자 서비스로 운영하는 경우
 
 두 사용자 유닛이 사용하는 체크아웃에 최신 소스를 반영한 뒤 `./restart_prod.sh`를 실행합니다. 두 서비스를 중지하고 `scripts/sync_dependencies.sh`로 Python 가상환경과 Python·Node 의존성을 준비한 뒤 Next.js 운영 빌드를 생성합니다. 백엔드를 먼저 시작해 `/api/kr/market-gate` 응답을 확인한 뒤 프런트엔드를 시작합니다. 준비 확인에 쓰는 포트는 루트 `.env`의 `FLASK_PORT`, `FRONTEND_PORT`와 유닛 설정을 일치시켜야 합니다.

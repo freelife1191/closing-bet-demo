@@ -43,11 +43,17 @@ class SelectionInputQuality:
             "supply_count": self.supply_count,
             "supply_sources": list(self.supply_sources),
             "approximate": (
-                True if any(source not in {"pykrx", "unknown"} for source in self.supply_sources)
+                True if any(source not in {"pykrx", "kis_exact", "unknown"} for source in self.supply_sources)
                 else None if "unknown" in self.supply_sources
                 else False
             ),
         }
+
+
+class SelectionInputShortfall(ValueError):
+    def __init__(self, message: str, quality: SelectionInputQuality) -> None:
+        super().__init__(message)
+        self.quality = quality
 
 
 def _session_offset() -> pd.offsets.CustomBusinessDay:
@@ -84,15 +90,32 @@ def valid_supply_amounts(frame: pd.DataFrame) -> pd.Series:
     )
 
 
-def complete_supply_rows(frame: pd.DataFrame, tickers: set[str], dates: frozenset[str]) -> pd.DataFrame:
+def valid_unique_supply_rows(frame: pd.DataFrame, tickers: set[str], dates: frozenset[str]) -> pd.DataFrame:
     if not dates or not {"date", "ticker", "foreign_buy", "inst_buy"}.issubset(frame.columns):
         return pd.DataFrame()
     rows = frame.loc[frame["date"].isin(dates)].copy()
     rows["ticker"] = _normalize_tickers(rows["ticker"])
     rows = rows.loc[rows["ticker"].isin(tickers)].drop_duplicates(["ticker", "date"], keep=False)
-    rows = rows.loc[valid_supply_amounts(rows)]
+    return rows.loc[valid_supply_amounts(rows)]
+
+
+def complete_supply_rows(frame: pd.DataFrame, tickers: set[str], dates: frozenset[str]) -> pd.DataFrame:
+    rows = valid_unique_supply_rows(frame, tickers, dates)
+    if rows.empty:
+        return rows
     complete = rows.groupby("ticker")["date"].transform("size").eq(len(dates))
     return rows.loc[complete]
+
+
+def valid_price_tickers(prices: pd.DataFrame, expected: set[str], trade_date: str) -> set[str]:
+    priced: set[str] = set()
+    if {"ticker", "date", "close"}.issubset(prices.columns):
+        rows = prices.loc[prices["date"].eq(trade_date), ["ticker", "close"]].copy()
+        rows["ticker"] = _normalize_tickers(rows["ticker"])
+        rows = rows.drop_duplicates("ticker", keep=False)
+        closes = pd.to_numeric(rows["close"], errors="coerce")
+        priced = expected.intersection(rows.loc[closes.gt(0) & np.isfinite(closes), "ticker"])
+    return priced
 
 
 def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> SelectionInputQuality:
@@ -101,13 +124,7 @@ def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> 
     tickers = _normalize_tickers(stocks.get("ticker", pd.Series(dtype="string")))
     expected = set(tickers[tickers.str.fullmatch(r"[0-9A-Z]{6}", na=False)])
     prices = load_csv_file(directory, "daily_prices.csv", deep_copy=False)
-    priced: set[str] = set()
-    if {"ticker", "date", "close"}.issubset(prices.columns):
-        rows = prices.loc[prices["date"].eq(trade_date), ["ticker", "close"]].copy()
-        rows["ticker"] = _normalize_tickers(rows["ticker"])
-        rows = rows.drop_duplicates("ticker", keep=False)
-        closes = pd.to_numeric(rows["close"], errors="coerce")
-        priced = expected.intersection(rows.loc[closes.gt(0) & np.isfinite(closes), "ticker"])
+    priced = valid_price_tickers(prices, expected, trade_date)
     supply = load_csv_file(directory, "all_institutional_trend_data.csv", deep_copy=False)
     complete = complete_supply_rows(supply, priced, selection_supply_window(trade_date))
     sources = complete["source"].fillna("unknown").replace("", "unknown").unique() if "source" in complete else ["unknown"]
@@ -127,5 +144,5 @@ def require_selection_inputs(data_dir: str | PathLike[str], target_date: str | N
             f"5거래일 수급 {result.supply_count}/{result.expected_count})"
         )
         logger.warning(message)
-        raise ValueError(message)
+        raise SelectionInputShortfall(message, result)
     return result

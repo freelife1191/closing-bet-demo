@@ -7,6 +7,8 @@ Common Update Service 단위 테스트
 import sys
 import types
 
+import pytest
+
 from services.common_update_service import run_background_update_pipeline
 
 
@@ -716,3 +718,93 @@ def test_route_run_background_update_binds_local_start_time(monkeypatch):
     common.shared_state.LOCAL_RUN_START_TIME = None  # start_update 를 거치지 않은 실행은 종전처럼 확인하지 않는다
     common.run_background_update("2026-02-21", ["Daily Prices"], False)
     assert item_calls[-1]["start_time"] is None
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_selection_quality_and_blocked_reason_after_successful_supply(monkeypatch, tmp_path, complete):
+    import pandas as pd
+
+    from services import common_update_service as service
+    from services.selection_input_quality import selection_supply_window
+
+    date = "2026-12-01"
+    directory = tmp_path / "data"
+    directory.mkdir()
+    tickers = [f"{i:06d}" for i in range(1, 11)]
+    pd.DataFrame({"ticker": tickers}).to_csv(directory / "korean_stocks_list.csv", index=False)
+    pd.DataFrame({"date": date, "ticker": tickers, "close": 100}).to_csv(directory / "daily_prices.csv", index=False)
+    pd.DataFrame([
+        {"date": day, "ticker": ticker, "foreign_buy": 0, "inst_buy": 0, "source": "pykrx"}
+        for day in sorted(selection_supply_window(date))
+        for ticker in (tickers if day == date or complete else tickers[:8])
+    ]).to_csv(directory / "all_institutional_trend_data.csv", index=False)
+
+    fake_scripts = types.ModuleType("scripts")
+    fake_scripts.init_data = types.SimpleNamespace(BASE_DIR=str(tmp_path))
+    monkeypatch.setitem(sys.modules, "scripts", fake_scripts)
+    monkeypatch.setattr(service, "run_institutional_trend_step", lambda **_: True)
+    calls = []
+    monkeypatch.setattr(service, "run_vcp_signals_step", lambda **_: calls.append("vcp") or pd.DataFrame())
+    monkeypatch.setattr(service, "run_ai_analysis_step", lambda **_: calls.append("ai"))
+    monkeypatch.setattr(service, "run_ai_jongga_v2_step", lambda **_: calls.append("jongga"))
+    failures = []
+    service.run_background_update_pipeline(
+        target_date=date, selected_items=["Institutional Trend", "VCP Signals", "AI Analysis", "AI Jongga V2"],
+        force=True, update_item_status=lambda *_: None, finish_update=lambda: None,
+        update_failed_item=lambda *item: failures.append(item),
+        shared_state=types.SimpleNamespace(STOP_REQUESTED=False), logger=_noop_logger(),
+    )
+    assert calls == (["vcp", "ai", "jongga"] if complete else [])
+    assert failures == ([] if complete else [
+        ("VCP Signals", "blocked_selection_quality"),
+        ("AI Analysis", "blocked_vcp"),
+        ("AI Jongga V2", "blocked_selection_quality"),
+    ])
+
+
+def test_manual_failure_reason_is_available_in_status_and_history(tmp_path):
+    import json
+    import sqlite3
+    import threading
+
+    from services.common_update_status_service import load_update_status, start_update, update_item_status
+
+    directory = tmp_path
+    path = str(directory / "update_status.json")
+    options = dict(update_lock=threading.Lock(), update_status_file=path, logger=_noop_logger())
+    shared = types.SimpleNamespace(STOP_REQUESTED=False)
+    assert start_update(items_list=["Institutional Trend", "VCP Signals"], shared_state=shared, **options)
+    run = shared.LOCAL_RUN_START_TIME
+    update_item_status(name="Institutional Trend", status_code="error", reason="supply_coverage_shortfall", start_time=run, **options)
+    update_item_status(name="VCP Signals", status_code="error", reason="blocked_supply", start_time=run, **options)
+    status = load_update_status(update_status_file=path, logger=_noop_logger())
+    assert status["items"] == [
+        {"name": "Institutional Trend", "status": "error", "reason": "supply_coverage_shortfall"},
+        {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+    ]
+    with sqlite3.connect(directory / "update_diagnostics.db") as db:
+        rows = db.execute("SELECT subject, details FROM update_events WHERE run_id = ? ORDER BY id", (run,)).fetchall()
+    assert [(name, json.loads(details)["reason"]) for name, details in rows] == [
+        ("Institutional Trend", "supply_coverage_shortfall"), ("VCP Signals", "blocked_supply"),
+    ]
+
+
+def test_manual_diagnostic_marks_status_file_write_failure(monkeypatch, tmp_path):
+    import json
+    import sqlite3
+    import threading
+
+    from services import common_update_status_service as service
+
+    path = str(tmp_path / "update_status.json")
+    options = dict(update_lock=threading.Lock(), update_status_file=path, logger=_noop_logger())
+    shared = types.SimpleNamespace(STOP_REQUESTED=False)
+    assert service.start_update(items_list=["Daily Prices"], shared_state=shared, **options)
+    monkeypatch.setattr(service, "save_update_status", lambda **_: False)
+    service.update_item_status(name="Daily Prices", status_code="done", start_time=shared.LOCAL_RUN_START_TIME, **options)
+
+    status = service.load_update_status(update_status_file=path, logger=_noop_logger())
+    assert status["items"][0]["status"] == "pending"
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        event = json.loads(db.execute("SELECT details FROM update_events WHERE kind = 'manual_step'").fetchone()[0])
+    assert (event["status"], event["status_saved"]) == ("done", 0)

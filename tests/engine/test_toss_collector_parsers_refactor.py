@@ -7,6 +7,8 @@ Toss collector parser refactor 회귀 테스트
 import os
 import sys
 
+import pytest
+
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -345,3 +347,29 @@ def test_toss_detail_payload_keeps_missing_trend_as_none():
     trend = build_toss_detail_payload("005930", {"investor_trend": {}})["investorTrend"]
 
     assert trend["foreign"] is None and trend["institution"] is None
+
+@pytest.mark.parametrize("status,payload,outcome", [
+    (200, {"result": {"body": []}}, "no_data"),
+    (200, {"result": {"body": "unexpected"}}, "parse_error"),
+    (200, None, "parse_error"),
+    (400, None, "http_400"),
+    (404, None, "no_data"),
+    (503, None, "provider_error"),
+    (429, None, "cooldown"),
+])
+def test_toss_investor_trend_reports_sanitized_failure_category(monkeypatch, status, payload, outcome):
+    from types import SimpleNamespace
+
+    collector = TossCollector()
+
+    def decode():
+        if payload is None:
+            raise ValueError("fixture response body must not be logged")
+        return payload
+
+    monkeypatch.setattr(collector.session, "get", lambda *args, **kwargs: SimpleNamespace(
+        status_code=status, headers={"Retry-After": "60"}, json=decode,
+    ))
+    assert collector.get_investor_trend("005930") is None
+    assert collector.last_request_outcome == outcome
+    assert collector.last_http_status == status

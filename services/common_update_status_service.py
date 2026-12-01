@@ -30,6 +30,7 @@ from services.sqlite_utils import (
     sqlite_db_path_exists,
 )
 from services.sqlite_ready_gate import SqliteReadyGate
+from services.update_diagnostics import record_update_events
 
 
 _UPDATE_STATUS_CACHE: OrderedDict[str, tuple[tuple[int, int], Dict[str, Any]]] = OrderedDict()
@@ -637,6 +638,7 @@ def update_item_status(
     update_status_file: str,
     logger,
     start_time: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """아이템 상태 업데이트. start_time 이 주어지면 그 실행이 아직 상태의 주인일 때만 쓴다."""
     with update_lock, _status_file_lock(update_status_file, logger):
@@ -648,10 +650,23 @@ def update_item_status(
         for item in status["items"]:
             if item["name"] == name:
                 item["status"] = status_code
+                if reason is None:
+                    item.pop("reason", None)
+                else:
+                    item["reason"] = reason
                 if status_code == "running":
                     status["currentItem"] = name
                 break
-        save_update_status(status=status, update_status_file=update_status_file, logger=logger)
+        else:
+            return
+        saved = save_update_status(status=status, update_status_file=update_status_file, logger=logger)
+    if start_time is not None and status_code in {"done", "error"}:
+        record_update_events(os.path.dirname(update_status_file) or ".", start_time, "", [
+            ("manual_step", name, {
+                "status": status_code, "reason": reason or ("step_failed" if status_code == "error" else ""),
+                "status_saved": int(saved),
+            }),
+        ])
 
 
 def stop_update(

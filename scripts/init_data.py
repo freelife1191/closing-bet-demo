@@ -17,6 +17,7 @@ import yfinance as yf
 import time
 import random
 import logging
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timedelta, timezone
 
@@ -71,11 +72,16 @@ from engine.llm_analyzer import LLMAnalyzer
 from engine.market_schedule import MarketSchedule
 from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
+from services.kis_supply import collect_kis_supply
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
     KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window,
-    valid_supply_amounts,
+    valid_supply_amounts, valid_unique_supply_rows,
+)
+
+from services.update_diagnostics import (
+    diagnostic_run_id, read_supply_backfill_history, record_update_events, set_supply_failure,
 )
 
 # =====================================================
@@ -369,11 +375,14 @@ def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetim
             collector = TossCollector()
         trend_payload = collector.get_investor_trend(ticker, days=5) or {}
     except Exception as error:
-        log(f"[Supply Trend][Toss] {ticker} 조회 실패: {error}", "DEBUG")
+        if collector is not None:
+            collector.last_request_outcome = "provider_error"
+        log(f"[Supply Trend][Toss] {ticker} 조회 실패: {type(error).__name__}", "DEBUG")
         return []
 
     details = trend_payload.get("details", [])
     if not isinstance(details, list):
+        collector.last_request_outcome = "parse_error"
         return []
 
     rows = []
@@ -404,16 +413,22 @@ def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetim
             continue
         if not (close > 0 and math.isfinite(close) and math.isfinite(foreign_volume) and math.isfinite(institution_volume)):
             continue
+        foreign_amount = foreign_volume * close
+        institution_amount = institution_volume * close
+        if not (math.isfinite(foreign_amount) and math.isfinite(institution_amount)):
+            continue
         rows.append(
             {
                 "date": normalized_date,
                 "ticker": str(ticker).zfill(6),
-                "foreign_buy": int(foreign_volume * close),
-                "inst_buy": int(institution_volume * close),
+                "foreign_buy": int(foreign_amount),
+                "inst_buy": int(institution_amount),
                 "source": "toss",
             }
         )
 
+    if details and not rows:
+        collector.last_request_outcome = "parse_error"
     return rows
 
 
@@ -422,59 +437,134 @@ def _backfill_institutional_trend_from_toss(
     tickers_set: set[str],
     file_path: str,
     expected_latest_dt: datetime,
+    run_id: str | None = None,
 ) -> bool:
-    """
-    pykrx 수급 배치 응답이 비었을 때 Toss 최신 5거래일 상세로 CSV를 백필한다.
-
-    Toss는 과거 arbitrary 날짜 조회가 불가능하므로, 요청 기준일 이하 최신 5거래일만 채운다.
-    """
+    """유효 행을 보존하며 선정에 필요한 거래일의 결측만 복구한다."""
     from engine.toss_collector import TossCollector
 
     target_day = expected_latest_dt.strftime("%Y-%m-%d")
+    dates = selection_supply_window(target_day)
     expected_tickers = tickers_set - {"069500"}
+    directory = os.path.dirname(file_path) or "."
+    run_id = run_id or diagnostic_run_id()
+    existing = pd.DataFrame()
     if os.path.exists(file_path):
         try:
             existing = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
         except pd.errors.EmptyDataError:
-            existing = pd.DataFrame()
-        complete = complete_supply_rows(existing, tickers_set, selection_supply_window(target_day))
-        if not complete.empty:
-            tickers_set = tickers_set.difference(complete["ticker"])
-    # 069500은 Market Gate 참고용으로 추가되며 주식 유니버스 수급 폴백 대상이 아니다.
-    tickers = sorted(tickers_set - {"069500"})
+            pass
 
+    valid = valid_unique_supply_rows(existing, expected_tickers, dates)
+    coverage = {ticker: set(group["date"]) for ticker, group in valid.groupby("ticker")} if not valid.empty else {}
+    threshold = math.ceil(len(expected_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE)
+    target_count = sum(target_day in days for days in coverage.values())
+    complete_count = sum(days == dates for days in coverage.values())
+    attempts, retry_at = read_supply_backfill_history(directory, target_day)
+    candidates = sorted(
+        (ticker for ticker in expected_tickers if coverage.get(ticker, set()) != dates),
+        key=lambda ticker: (attempts.get(ticker, 0), -len(coverage.get(ticker, ())), ticker),
+    )
+    remaining = deque(candidates)
+    missing_target = deque(ticker for ticker in candidates if target_day not in coverage.get(ticker, ()))
+    attempted = set()
     collected_rows: list[dict] = []
-    collector = TossCollector() if tickers else None
-    consecutive_empty = 0
-    for index, ticker in enumerate(tickers[:SCREENING.SUPPLY_FALLBACK_MAX_TICKERS]):
-        if shared_state.STOP_REQUESTED or getattr(collector, "cooling_down", False):
+    events = []
+    consecutive_errors = 0
+    stop_reason = "candidate_exhausted"
+    collector = TossCollector() if candidates else None
+    while remaining:
+        if shared_state.STOP_REQUESTED:
+            stop_reason = "user_stop"
             break
-        if index:
+        if retry_at > time.time() or getattr(collector, "cooling_down", False):
+            stop_reason = "cooldown"
+            break
+        if target_count >= threshold and complete_count >= threshold:
+            stop_reason = "coverage_met"
+            break
+        queue = missing_target if target_count < threshold and missing_target else remaining
+        ticker = queue.popleft()
+        if ticker in attempted:
+            continue
+        if len(attempted) >= SCREENING.SUPPLY_FALLBACK_MAX_TICKERS:
+            stop_reason = "request_limit"
+            break
+        if attempted:
             time.sleep(SCREENING.SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS)
+            if shared_state.STOP_REQUESTED:
+                stop_reason = "user_stop"
+                break
+        attempted.add(ticker)
         ticker_rows = _collect_toss_trend_rows_for_ticker(ticker, expected_latest_dt, collector)
-        collected_rows.extend(ticker_rows)
-        consecutive_empty = 0 if ticker_rows else consecutive_empty + 1
-        if consecutive_empty >= SCREENING.SUPPLY_FALLBACK_EMPTY_LIMIT:
-            log(f"[Supply Trend][Toss] 연속 {consecutive_empty}종목 자료 없음, 백필 중단", "WARNING")
+        outcome = getattr(collector, "last_request_outcome", "no_data")
+        days = coverage.setdefault(ticker, set())
+        missing_rows = [row for row in ticker_rows if row["date"] in dates and row["date"] not in days]
+        if missing_rows:
+            frame = valid_unique_supply_rows(pd.DataFrame(missing_rows), {ticker}, dates)
+            if not frame.empty:
+                collected_rows.extend(frame.to_dict("records"))
+                added = set(frame["date"])
+                target_count += int(target_day in added)
+                days.update(added)
+                complete_count += int(days == dates)
+            outcome = "ok" if not frame.empty else "parse_error"
+        elif ticker_rows:
+            outcome = "no_missing_dates"
+        elif outcome == "ok":
+            outcome = "no_data"
+        details = {"outcome": outcome, "returned_rows": len(ticker_rows)}
+        http_status = getattr(collector, "last_http_status", None)
+        if isinstance(http_status, int):
+            details["http_status"] = http_status
+        events.append(("toss_attempt", ticker, details))
+        consecutive_errors = consecutive_errors + 1 if outcome == "provider_error" else 0
+        if outcome == "cooldown" or getattr(collector, "cooling_down", False):
+            retry_at = time.time() + float(getattr(collector, "cooldown_remaining", 0))
+            events.append(("toss_cooldown", "supply", {"retry_at_epoch": retry_at}))
+            stop_reason = "cooldown"
+            break
+        if consecutive_errors >= SCREENING.SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT:
+            stop_reason = "provider_errors"
             break
 
-    if collected_rows:
-        final_df = _merge_save_csv(pd.DataFrame(collected_rows), file_path, repair_supply=True)
-    elif os.path.exists(file_path):
-        try:
-            final_df = pd.read_csv(file_path, dtype={"ticker": str, "date": str})
-        except pd.errors.EmptyDataError:
-            final_df = pd.DataFrame()
-    else:
-        final_df = pd.DataFrame()
-
-    target_count = len(complete_supply_rows(final_df, expected_tickers, frozenset({target_day})))
-
+    try:
+        final_df = _merge_save_csv(pd.DataFrame(collected_rows), file_path, repair_supply=True) if collected_rows else existing
+    except Exception as error:
+        error_type = type(error).__name__
+        events.append(("toss_backfill", "supply", {
+            "reason": "save_error", "attempted": len(attempted), "error_type": error_type,
+        }))
+        record_update_events(directory, run_id, target_day, events)
+        log(f"수급 Toss 백필 저장 실패: {error_type}", "ERROR")
+        raise
+    final_rows = valid_unique_supply_rows(final_df, expected_tickers, dates)
+    target_count = int(final_rows["date"].eq(target_day).sum()) if not final_rows.empty else 0
+    complete_count = int(final_rows.groupby("ticker").size().eq(len(dates)).sum()) if not final_rows.empty else 0
+    if shared_state.STOP_REQUESTED:
+        stop_reason = "user_stop"
+    elif stop_reason == "candidate_exhausted" and target_count >= threshold and complete_count >= threshold:
+        stop_reason = "coverage_met"
+    events.append(("toss_backfill", "supply", {
+        "reason": stop_reason, "target_valid": target_count, "window_complete": complete_count,
+        "expected": len(expected_tickers), "required": threshold,
+        "target_shortfall": max(0, threshold - target_count),
+        "window_shortfall": max(0, threshold - complete_count),
+        "attempted": len(attempted), "retry_at_epoch": retry_at,
+    }))
+    record_update_events(directory, run_id, target_day, events)
     log(
-        f"수급 Toss 백필 저장: {target_day} {target_count}/{len(expected_tickers)}종목",
+        f"수급 Toss 백필 종료: {target_day} 당일 {target_count}/{len(expected_tickers)}, "
+        f"5거래일 {complete_count}/{len(expected_tickers)}, 기준 {threshold}, 사유 {stop_reason}",
         "WARNING",
     )
-    return bool(expected_tickers) and target_count >= len(expected_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE
+    success = bool(expected_tickers) and target_count >= threshold and stop_reason != "user_stop"
+    if not success:
+        set_supply_failure({
+            "cooldown": "supply_provider_cooldown",
+            "provider_errors": "supply_provider_errors",
+            "user_stop": "supply_stopped",
+        }.get(stop_reason, "supply_coverage_shortfall"))
+    return success
 
 
 def _build_vcp_signals_latest_payload(
@@ -1208,6 +1298,9 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         lookback_days: 강제 업데이트 시 재수집할 기간 (기본: 7일). force 와 무관하게 Toss 근사·부분 날짜를
             다시 받는 창으로도 쓴다([INFRA-094])
     """
+    set_supply_failure(None)
+    diagnostic_id = diagnostic_run_id()
+    target_day = ""
     log("수급 데이터 수집 중 (pykrx 실제 데이터)...", "DEBUG")
     try:
         from pykrx import stock
@@ -1235,6 +1328,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         end_date, end_date_obj = get_last_trading_date(reference_date=target_date_obj)
         target_day = end_date_obj.strftime("%Y-%m-%d")
         watch_tickers = tickers_set - {"069500"} or tickers_set
+        diagnostic_events = []
         
         # 기존 데이터 로드
         file_path = os.path.join(BASE_DIR, 'data', 'all_institutional_trend_data.csv')
@@ -1312,11 +1406,6 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
 
         start_date = start_date_obj.strftime('%Y%m%d')
         
-        # 시작일이 종료일보다 미래인 경우 (그리고 미싱 티커 없는 경우) 처리
-        if start_date > end_date:
-             log("수급 데이터: 이미 최신 상태입니다.", "SUCCESS")
-             return True
-
         log(f"수급 데이터 수집 구간(개선됨): {start_date} ~ {end_date} (Date-based Bulk Fetch)", "DEBUG")
         
         # 날짜 루프 시작
@@ -1344,15 +1433,18 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                          log(f"  -> {cur_date_fmt} 수급 데이터 존재 (Skip)", "DEBUG")
                          continue
             
+            metrics = {"foreign_rows": 0, "institution_rows": 0, "universe_overlap": 0, "valid_rows": 0}
             try:
                 # 1. 외국인 순매수 (전 종목)
                 df_foreign = stock.get_market_net_purchases_of_equities_by_ticker(cur_date_str, cur_date_str, "ALL", "외국인")
+                metrics["foreign_rows"] = len(df_foreign)
                 time.sleep(0.2) # Rate limit
-                
+
                 # 2. 기관 순매수 (전 종목)
                 df_inst = stock.get_market_net_purchases_of_equities_by_ticker(cur_date_str, cur_date_str, "ALL", "기관합계")
                 time.sleep(0.2)
                 
+                metrics["institution_rows"] = len(df_inst)
                 # 데이터 병합
                 # 인덱스: 티커
                 combined_rows = []
@@ -1361,22 +1453,31 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 # 다시 받는 날짜([INFRA-094])도 같은 교집합이라 한쪽 누락이 기존 값을 지우지 않는다.
                 # 순매수거래대금 열이 없으면 KeyError 로 아래 except 가 그 날짜를 저장 없이 건너뛴다
                 target_intersect = set(df_foreign.index) & set(df_inst.index) & tickers_set
+                metrics["universe_overlap"] = len(target_intersect & watch_tickers)
+                # 중복 티커와 비유한 수치는 결측이며 다른 종목의 유효 행은 유지한다.
+                target_intersect -= set(df_foreign.index[df_foreign.index.duplicated()])
+                target_intersect -= set(df_inst.index[df_inst.index.duplicated()])
                 if df_foreign.empty != df_inst.empty:
                     log(f"[Supply Trend] {cur_date_fmt} 한쪽 투자자 프레임만 비어 저장 생략", "WARNING")
 
                 for ticker in target_intersect:
                     f_val = df_foreign.loc[ticker, '순매수거래대금']
                     i_val = df_inst.loc[ticker, '순매수거래대금']
-                    if pd.isna(f_val) or pd.isna(i_val):
+                    try:
+                        if not (math.isfinite(float(f_val)) and math.isfinite(float(i_val))):
+                            continue
+                        foreign_amount, institution_amount = int(f_val), int(i_val)
+                    except (TypeError, ValueError, OverflowError):
                         continue
                     combined_rows.append({
                         'date': cur_date_fmt,
                         'ticker': ticker,
-                        'foreign_buy': int(f_val),
-                        'inst_buy': int(i_val),
+                        'foreign_buy': foreign_amount,
+                        'inst_buy': institution_amount,
                         'source': 'pykrx',
                     })
                 
+                metrics["valid_rows"] = sum(row["ticker"] in watch_tickers for row in combined_rows)
                 if combined_rows:
                     new_data_list.extend(combined_rows)
                     log(f"[Supply Trend] {cur_date_fmt} 수집 완료 ({len(combined_rows)}종목)", "DEBUG")
@@ -1384,31 +1485,56 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                     log(f"[Supply Trend] {cur_date_fmt} 데이터 없음 (휴장일?)", "DEBUG")
                 
             except Exception as e:
-                log(f"수급 데이터 날짜별 수집 실패 ({cur_date_str}): {e}", "WARNING")
-            
-        
+                metrics["error_type"] = type(e).__name__
+                log(f"수급 데이터 날짜별 수집 실패 ({cur_date_str}): {type(e).__name__}", "WARNING")
+            finally:
+                diagnostic_events.append(("pykrx_supply", cur_date_fmt, metrics))
+                log(f"[Supply Trend][pykrx] {cur_date_fmt} {metrics}", "DEBUG")
+
+        record_update_events(os.path.dirname(file_path), diagnostic_id, target_day, diagnostic_events)
         target_window = frozenset({target_day})
         if new_data_list:
             log("수급 데이터 병합 및 저장 중...", "DEBUG")
             existing_df = _merge_save_csv(pd.DataFrame(new_data_list), file_path)
             log(f"수급 자료 저장: 신규 {len(new_data_list)}행", "DEBUG")
         if shared_state.STOP_REQUESTED:
+            set_supply_failure("supply_stopped")
             log("⛔️ 사용자 요청으로 중단되어 수급 Toss 백필을 건너뜁니다", "WARNING")
             return False
         target_rows = complete_supply_rows(existing_df, watch_tickers, target_window)
-        if len(target_rows) >= len(watch_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE:
+        required = math.ceil(len(watch_tickers) * SCREENING.SELECTION_INPUT_MIN_COVERAGE)
+        full_window = selection_supply_window(target_day)
+        full_rows = complete_supply_rows(existing_df, watch_tickers, full_window)
+        full_count = full_rows["ticker"].nunique() if not full_rows.empty else 0
+        record_update_events(os.path.dirname(file_path), diagnostic_id, target_day, [
+            ("supply_coverage", "pykrx_merged", {"target_valid": len(target_rows), "window_complete": full_count,
+                                                 "required": required, "expected": len(watch_tickers)}),
+        ])
+        kis_rows = collect_kis_supply(
+            os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
+            lambda: shared_state.STOP_REQUESTED,
+        )
+        if shared_state.STOP_REQUESTED:
+            set_supply_failure("supply_stopped")
+            log("수급 수집 사용자 중단", "WARNING")
+            return False
+        if kis_rows:
+            existing_df = _merge_save_csv(pd.DataFrame(kis_rows), file_path, repair_supply=True)
+            target_rows = complete_supply_rows(existing_df, watch_tickers, target_window)
+            full_rows = complete_supply_rows(existing_df, watch_tickers, full_window)
+            full_count = full_rows["ticker"].nunique() if not full_rows.empty else 0
+        if len(target_rows) >= required and (not full_window or full_count >= required):
             return True
-        if _backfill_institutional_trend_from_toss(
-            tickers_set=watch_tickers, file_path=file_path, expected_latest_dt=end_date_obj,
-        ):
-            return True
-        log(f"수급 데이터 부족: {target_day} 기준 {len(target_rows)}/{len(watch_tickers)}종목", "ERROR")
-        return False
+        return _backfill_institutional_trend_from_toss(
+            tickers_set=watch_tickers, file_path=file_path, expected_latest_dt=end_date_obj, run_id=diagnostic_id,
+        )
 
     except Exception as e:
-        log(f"수급 데이터 수집 중 치명적 오류: {e}", "ERROR")
-        import traceback
-        traceback.print_exc()
+        log(f"수급 데이터 수집 중 치명적 오류: {type(e).__name__}", "ERROR")
+        set_supply_failure("supply_collection_error")
+        record_update_events(os.path.join(BASE_DIR, "data"), diagnostic_id, target_day, [
+            ("supply_error", "institutional_trend", {"error_type": type(e).__name__}),
+        ])
         return False
 
 

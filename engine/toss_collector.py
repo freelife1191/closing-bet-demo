@@ -48,10 +48,16 @@ class TossCollector:
         self.session = requests.Session()
         self.session.headers.update(self.DEFAULT_HEADERS)
         self._retry_deadline = 0.0
+        self.last_request_outcome = "no_data"
+        self.last_http_status: int | None = None
 
     @property
     def cooling_down(self) -> bool:
         return time.monotonic() < self._retry_deadline
+
+    @property
+    def cooldown_remaining(self) -> float:
+        return max(0.0, self._retry_deadline - time.monotonic())
 
     def _format_code(self, code: str) -> str:
         """종목코드를 토스증권 형식으로 변환 (010120 -> A010120)"""
@@ -69,38 +75,53 @@ class TossCollector:
         max_retries = 3
         retry_delay = 1
 
+        self.last_request_outcome = "provider_error"
+        self.last_http_status = None
         if self.cooling_down:
+            self.last_request_outcome = "cooldown"
             return None
 
         for attempt in range(max_retries):
+            self.last_http_status = None
             try:
                 if method.upper() == "POST":
                     response = self.session.post(url, json=json_data or {}, timeout=10)
                 else:
                     response = self.session.get(url, timeout=10)
 
+                self.last_http_status = response.status_code
                 if response.status_code == 200:
-                    return response.json()
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        self.last_request_outcome = "parse_error"
+                        logger.warning("토스증권 JSON 파싱 실패")
+                        return None
+                    self.last_request_outcome = "ok"
+                    return payload
 
                 if response.status_code == 429:
                     wait = retry_after_seconds(response.headers.get("Retry-After"), attempt + 1)
                     if wait > self.MAX_RETRY_WAIT_SECONDS or attempt == max_retries - 1:
+                        self.last_request_outcome = "cooldown"
                         self._retry_deadline = time.monotonic() + max(wait, self.MAX_RETRY_WAIT_SECONDS)
                         logger.warning("토스증권 요청 제한: %.1f초 후 재개", wait)
                         return None
                     time.sleep(wait)
                     continue
 
+                if response.status_code in (400, 404):
+                    self.last_request_outcome = "no_data" if response.status_code == 404 else "http_400"
                 if response.status_code not in [404, 400]:
-                    logger.warning(f"토스증권 API 상세 오류: {url} - {response.status_code}")
+                    logger.warning("토스증권 API 상태 오류: HTTP %s", response.status_code)
                 else:
-                    logger.debug(f"토스증권 API 데이터 없음 (Skip): {url} - {response.status_code}")
+                    logger.debug("토스증권 API 요청 결과: HTTP %s", response.status_code)
                 return None
             except Exception as e:
                 if attempt < max_retries - 1:
                     time.sleep(retry_delay * (attempt + 1))
                     continue
-                logger.error(f"토스증권 API 최종 실패: {url} - {e}")
+                logger.error("토스증권 API 최종 실패: %s", type(e).__name__)
                 return None
 
         return None
@@ -161,7 +182,22 @@ class TossCollector:
             f"productCode={toss_code}&size={days}"
         )
         data = self._safe_request(url)
-        return parse_investor_trend(data, days)
+        if data is not None and not isinstance(data, dict):
+            self.last_request_outcome = "parse_error"
+            return None
+        try:
+            parsed = parse_investor_trend(data, days)
+        except (TypeError, ValueError, OverflowError):
+            self.last_request_outcome = "parse_error"
+            logger.warning("토스증권 투자자 동향 파싱 실패")
+            return None
+        if parsed is None and self.last_request_outcome == "ok" and isinstance(data, dict):
+            result = data.get("result") if isinstance(data, dict) else None
+            body = result.get("body") if isinstance(result, dict) else None
+            self.last_request_outcome = (
+                "no_data" if body == [] or data.get("trends") == [] else "parse_error"
+            )
+        return parsed
 
     def get_financials(self, code: str) -> dict[str, Any]:
         """재무 정보 (매출, 영업이익, 순이익)"""

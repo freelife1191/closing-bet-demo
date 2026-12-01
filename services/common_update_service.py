@@ -23,7 +23,8 @@ from services.common_update_pipeline_steps import (
     run_market_gate_step,
     run_vcp_signals_step,
 )
-from services.selection_input_quality import require_selection_inputs
+from services.selection_input_quality import SelectionInputShortfall, require_selection_inputs
+from services.update_diagnostics import diagnostic_run_id, record_update_events, supply_failure_reason
 
 
 DEFAULT_UPDATE_ITEMS = [
@@ -86,8 +87,15 @@ def run_background_update_pipeline(
     shared_state: Any,
     logger: Any,
     load_update_status: Callable[[], dict] | None = None,
+    update_failed_item: Callable[[str, str], None] | None = None,
 ) -> None:
     """백그라운드에서 순차적으로 데이터 업데이트 실행."""
+    def fail_item(name: str, reason: str) -> None:
+        if update_failed_item is not None:
+            update_failed_item(name, reason)
+        else:
+            update_item_status(name, "error")
+
     items = selected_items or list(DEFAULT_UPDATE_ITEMS)
     vcp_df: pd.DataFrame | None = None
     daily_prices_ok = True
@@ -129,7 +137,9 @@ def run_background_update_pipeline(
                 init_data=init_data,
                 target_date=target_date,
                 force=force,
-                update_item_status=update_item_status,
+                update_item_status=lambda name, status: (
+                    fail_item(name, supply_failure_reason()) if status == "error" else update_item_status(name, status)
+                ),
                 shared_state=shared_state,
                 logger=logger,
             )
@@ -142,21 +152,27 @@ def run_background_update_pipeline(
                 logger=logger,
             )
 
-        inputs_ready = daily_prices_ok and institutional_trend_ok
+        input_block = (
+            "blocked_supply" if not institutional_trend_ok else "blocked_prices" if not daily_prices_ok else None
+        )
         input_quality = None
-        if inputs_ready and ("VCP Signals" in items or "AI Jongga V2" in items):
+        if input_block is None and ("VCP Signals" in items or "AI Jongga V2" in items):
             try:
                 input_quality = require_selection_inputs(os.path.join(init_data.BASE_DIR, "data"), target_date)
             except (OSError, ValueError) as error:
                 logger.error("Selection skipped: %s", error)
-                inputs_ready = False
+                input_block = "blocked_selection_quality"
+                if isinstance(error, SelectionInputShortfall):
+                    quality = error.quality
+                    record_update_events(os.path.join(init_data.BASE_DIR, "data"), diagnostic_run_id(), quality.trade_date, [
+                        ("selection_quality", "manual", {"expected": quality.expected_count,
+                                                          "prices": quality.price_count, "complete": quality.supply_count}),
+                    ])
         if "VCP Signals" in items:
-            if not inputs_ready:
+            if input_block is not None:
                 vcp_step_blocked = True
-                logger.error(
-                    "VCP Signals skipped: price or institutional data collection failed."
-                )
-                update_item_status("VCP Signals", "error")
+                logger.warning("VCP Signals skipped: %s", input_block)
+                fail_item("VCP Signals", input_block)
             else:
                 vcp_df = run_vcp_signals_step(
                     init_data=init_data,
@@ -174,7 +190,7 @@ def run_background_update_pipeline(
                 logger.error(
                     "AI Analysis skipped: VCP Signals step failed."
                 )
-                update_item_status("AI Analysis", "error")
+                fail_item("AI Analysis", "blocked_vcp")
             else:
                 run_ai_analysis_step(
                     target_date=input_quality.trade_date if input_quality is not None else target_date,
@@ -186,9 +202,9 @@ def run_background_update_pipeline(
                 )
 
         if "AI Jongga V2" in items:
-            if not inputs_ready:
-                logger.error("AI Jongga V2 skipped: price or institutional data collection failed.")
-                update_item_status("AI Jongga V2", "error")
+            if input_block is not None:
+                logger.warning("AI Jongga V2 skipped: %s", input_block)
+                fail_item("AI Jongga V2", input_block)
             else:
                 run_ai_jongga_v2_step(
                     target_date=input_quality.trade_date,
