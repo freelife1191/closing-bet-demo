@@ -27,6 +27,7 @@ Z.ai 계열 모델을 함께 쓴다.
 ## 프로젝트 스킬
 
 - Python 변경은 `.claude/skills/closing-bet-python/SKILL.md`, 프론트엔드 변경은 `.claude/skills/closing-bet-nextjs/SKILL.md`, 검증은 `.claude/skills/closing-bet-verify/SKILL.md`를 참고한다.
+- UI/UX와 Next.js 변경은 [프론트엔드 스킬 선택표](.claude/skills/closing-bet-nextjs/SKILL.md#먼저-읽을-것)에 따라 `vendor/skills`의 Vercel·Next.js·UI SDK 스킬을 적용한다. 작업 범위에 맞는 성능·접근성·화면 상태 검수를 설계에 포함한다.
 
 ---
 

@@ -6,6 +6,7 @@ vendor/skills 는 sources.lock.json 과 바이트 단위로 일치해야 하고,
 .claude/skills/ 가 정본이며 .agents/skills/ 의 같은 이름은 그 정본을 가리키는 링크다.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -29,6 +30,26 @@ def _frontmatter(path: Path) -> dict[str, str]:
 
 def test_vendor_skills_match_lock():
     assert skill_set_lock.verify() == []
+
+
+def test_verifier_detects_an_inconsistent_per_file_hash(monkeypatch, tmp_path):
+    manifest = json.loads(skill_set_lock.LOCK_PATH.read_text())
+    manifest['sources'][0]['files'][0]['sha256'] = '0' * 64
+    changed = tmp_path / 'sources.lock.json'
+    changed.write_text(json.dumps(manifest))
+    monkeypatch.setattr(skill_set_lock, 'LOCK_PATH', changed)
+    assert any('파일' in problem for problem in skill_set_lock.verify())
+
+
+def test_verifier_reports_duplicate_sources_and_invalid_manifest_json_shape(monkeypatch, tmp_path):
+    manifest = json.loads(skill_set_lock.LOCK_PATH.read_text())
+    manifest['sources'].append(manifest['sources'][0])
+    changed = tmp_path / 'sources.lock.json'
+    monkeypatch.setattr(skill_set_lock, 'LOCK_PATH', changed)
+    changed.write_text(json.dumps(manifest))
+    assert any('중복' in item for item in skill_set_lock.verify())
+    changed.write_text('[]')
+    assert any('형식' in item for item in skill_set_lock.verify())
 
 
 def test_vendor_lock_pins_every_source_to_a_commit():

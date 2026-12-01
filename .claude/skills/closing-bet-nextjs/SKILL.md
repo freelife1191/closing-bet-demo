@@ -23,10 +23,16 @@ Cache Components 는 켜져 있지 않다.
    |---|---|
    | `useEffect`·`useMemo` 로 렌더링을 제어하는 코드, 폴링·구독·타이머, `dynamic()`·번들 분할 | `vendor/skills/vercel-react-best-practices/AGENTS.md` 와 해당 `rules/` |
    | 프롭이 여덟 개를 넘거나 불리언 프롭이 셋을 넘는 컴포넌트, 같은 UI 를 두 곳 이상에서 쓰려고 경계를 다시 긋는 일 | `vendor/skills/vercel-composition-patterns/AGENTS.md` 와 해당 `rules/` |
-   | 접근성·UI 규칙 검토를 요청받았을 때 | `vendor/skills/web-design-guidelines/SKILL.md`. 규칙 본문을 URL 에서 받아오므로 조회 시각과 원문 해시를 기록하고, 네트워크가 없으면 그 검토를 미실행으로 남긴다 |
+   | 보이는 UI를 설계·구현·리뷰할 때 | `vendor/skills/web-design-guidelines/SKILL.md`로 로딩·빈 상태·오류·폼·키보드·초점·반응형 동작을 점검한다. 외부 규칙을 조회한 시각과 원문 해시를 기록한다. 네트워크 오류는 외부 규칙 검토 결과에 남긴다 |
+   | 화면 문구·필드명·버튼·오류 메시지를 쓰거나 편집할 때 | `vendor/skills/writing-guidelines/SKILL.md`와 프로젝트 한국어 문구 관례. 스킬이 조회하는 외부 문구 규칙에는 조회 시각과 원문 해시를 남긴다. 조회에 실패하면 프로젝트 문구 검수와 외부 규칙 검수의 결과를 각각 기록한다 |
+   | 새 입력·팝업·선택 인터랙션 또는 기존 동작 보완 | `vendor/skills/ui-sdk/references/testing.md`의 키보드·초점·ARIA 검수 항목을 기존 컴포넌트와 테스트 도구에 적용한다. UI SDK를 사용하는 작업은 `vendor/skills/ui-sdk/SKILL.md`의 구현 절차도 적용한다 |
+   | 경로 이동이나 상태 전환에 애니메이션을 붙일 때 | `vendor/skills/vercel-react-view-transitions/SKILL.md`. 설치 버전의 기능 지원과 모션 감소 설정을 확인한다 |
+   | 초기 화면·클라이언트 번들·중복 다운로드가 느릴 때 | `vendor/skills/next-bundle-optimizer/SKILL.md`의 절차에 필요한 CLI 명령과 스키마를 먼저 확인한다. `next analyze`가 없는 Next.js 16.3.5에서는 설치 문서의 `next experimental-analyze`로 지원되는 항목을 측정하고 실행할 수 없는 분석은 그 근거를 기록한다 |
+   | Cache Components 도입 또는 이미 도입한 경로의 첫 화면·캐시 개선 | `vendor/skills/next-cache-components-adoption/SKILL.md` 또는 `vendor/skills/next-cache-components-optimizer/SKILL.md` |
+   | Partial Prefetching 도입 또는 이미 도입한 경로의 탐색 성능 개선 | `vendor/skills/next-partial-prefetching-adoption/SKILL.md` 또는 `vendor/skills/next-partial-prefetching-optimizer/SKILL.md` |
+   | 실제 Vercel 배포의 지연·사용량·비용 검토 | 대상 배포와 지표에 접근할 수 있을 때 `vendor/skills/vercel-optimize/SKILL.md` |
 
-   해당 코드가 없으면 읽지 않는다. 판정 근거는 의도가 아니라 파일에 무엇이 들어 있는가다.
-   계획에서 파일 목록을 뽑는 자리에서 이미 보고 있기 때문이다.
+   변경하는 사용자 흐름에 해당하는 행을 모두 고른다. 보이는 UI는 기획 단계에서 로딩·빈 상태·오류·모바일·키보드 검증을 설계하고, 구현 후 격리 브라우저에서 확인한다. 버전과 기능 플래그의 정본은 설치된 Next.js 문서와 프로젝트 설정이다. `canary` 스킬은 참고 자료이며, Cache Components와 Partial Prefetching 활성화나 Next.js 업그레이드는 해당 도입 작업에서 결정한다. 스킬 내부가 다른 스킬의 최신 설치를 안내하면 이미 고정한 프로젝트 사본을 먼저 사용한다.
 
 ## 구현 경계
 
@@ -37,9 +43,12 @@ Cache Components 는 켜져 있지 않다.
 - **호출은 `frontend/src/lib/api.ts` 의 `fetchAPI` 를 재사용한다.** 시간 제한과 백엔드 오류 문구
   추출(`message`·`error`)이 거기 한 곳에 있다. 화면마다 사유를 꺼내는 코드를 다시 쓰지 않는다.
   남아 있는 맨 `fetch(` 호출은 기존 코드이며 새 코드에서 늘리지 않는다.
-- **신원은 서명된 헤더 하나다.** `frontend/src/proxy.ts` 가 브라우저가 보낸 `x-user-email` 과
-  `x-auth-identity` 를 지우고, NextAuth 세션의 이메일을 `INTERNAL_IDENTITY_SECRET` 으로 서명한
-  `v2.` 헤더만 Flask 로 넘긴다. 익명 사용자는 `lib/session.ts` 의 `X-Session-Id` 로 센다.
+- **신원은 NextAuth에서 서명해 전달한다.** `frontend/src/proxy.ts`가 브라우저의 `x-user-email`,
+  `x-auth-identity`, `x-chat-plan-identity`를 지운다. NextAuth 세션의 이메일을 `INTERNAL_IDENTITY_SECRET`으로
+  서명한 `v2.` 헤더를 Flask로 넘긴다. 채팅 전송·개인 이력 관리·계정 데이터 삭제는
+  검증된 Google 주체를 `v3.`로 따로 서명한다.
+  공급자가 기록되지 않은 기존 세션은 개인 플랜 사용 전에 다시 로그인한다.
+  익명 사용자는 `lib/session.ts` 의 `X-Session-Id` 로 센다.
   관리자 여부는 `hooks/useAdmin.ts` 가 `/api/admin/check` 로 묻는다. 클라이언트가 가진 값으로
   신원이나 권한을 판정하는 코드를 만들지 않는다. 「Refresh VCP」처럼 모두에게 보이는 버튼은
   클릭 핸들러가 비관리자를 권한 모달로 막고 서버가 403 으로 거부하는 이중 구조다.
@@ -76,5 +85,5 @@ Cache Components 는 켜져 있지 않다.
 환경을 세우는 요령과 증거 기록은 `closing-bet-verify` 스킬에 있다.
 `vendor/skills/next-dev-loop/SKILL.md` 는 그 두 관점을 묶은 upstream 절차인데 Next 16.3 이상과
 Turbopack, agent-browser 0.31.1 이상을 요구한다. 이 기기의 agent-browser 는 0.31.1 로 하한만
-충족한다. 조건을 같은 세션에서 확인했을 때만 그 절차를 쓰고, 아니면 `browser-notes.md` 의
-직접 조작으로 같은 두 관점을 확인한다. 어느 쪽이든 확인한 내용이 기준이지 스킬 이름이 아니다.
+충족한다. 조건을 같은 세션에서 확인했을 때만 그 절차를 쓰고, 아니면 인접한
+[격리 검증 스킬](../closing-bet-verify/SKILL.md)의 브라우저·프레임워크 절차를 따른다. 두 관점의 결과를 기록한다.

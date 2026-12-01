@@ -61,6 +61,46 @@ SOURCES: list[dict[str, Any]] = [
         "source_path": "skills/web-design-guidelines",
         "license": None,
     },
+    *[
+        {
+            "name": name,
+            "repository": "https://github.com/vercel-labs/agent-skills",
+            "commit": "5a37a6329fbad3666c3207392a6a7c0110e92efb",
+            "ref": "main",
+            "source_path": f"skills/{original_name}",
+            "license": None,
+        }
+        for name, original_name in (
+            ("vercel-react-view-transitions", "react-view-transitions"),
+            ("writing-guidelines", "writing-guidelines"),
+            ("vercel-optimize", "vercel-optimize"),
+        )
+    ],
+    *[
+        {
+            "name": name,
+            "repository": "https://github.com/vercel/next.js",
+            "commit": "751305e2bc3675e93b07571dfb5a9e21f201c8bf",
+            "ref": "canary",
+            "source_path": f"skills/{name}",
+            "license": {"source_path": "license.md", "local_path": "licenses/next-LICENSE.txt"},
+        }
+        for name in (
+            "next-bundle-optimizer",
+            "next-cache-components-adoption",
+            "next-cache-components-optimizer",
+            "next-partial-prefetching-adoption",
+            "next-partial-prefetching-optimizer",
+        )
+    ],
+    {
+        "name": "ui-sdk",
+        "repository": "https://github.com/vercel-labs/ui",
+        "commit": "b2711e71c55535587f56a21e98f85e1bcf9a010e",
+        "ref": "main",
+        "source_path": "packages/core/skills/ui-sdk",
+        "license": {"source_path": "LICENSE", "local_path": "licenses/ui-LICENSE.txt"},
+    },
 ]
 
 
@@ -130,10 +170,15 @@ def verify() -> list[str]:
         lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [f"lock 파일을 읽을 수 없다: {exc}"]
+    entries = lock.get('sources') if isinstance(lock, dict) else None
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) and isinstance(entry.get('name'), str) for entry in entries):
+        return ['lock 의 원본 목록 형식이 올바르지 않다']
     if lock.get("tree_hash_algorithm") != TREE_HASH_ALGORITHM:
         problems.append(f"해시 규칙이 다르다: {lock.get('tree_hash_algorithm')!r}")
 
-    locked = {entry["name"]: entry for entry in lock.get("sources", [])}
+    locked = {entry["name"]: entry for entry in entries}
+    if len(locked) != len(entries):
+        problems.append('lock 에 중복 원본 이름이 있다')
     expected = {source["name"] for source in SOURCES}
     for missing in sorted(expected - set(locked)):
         problems.append(f"lock 에 없는 원본: {missing} (--write 로 다시 만든다)")
@@ -148,11 +193,14 @@ def verify() -> list[str]:
         if not destination.is_dir():
             problems.append(f"사본이 없다: {destination.relative_to(REPO_ROOT)}")
             continue
-        for key in ("repository", "commit", "source_path"):
+        for key in ("repository", "commit", "source_path", "ref"):
             if entry.get(key) != source[key]:
                 problems.append(f"{source['name']}: lock 의 {key} 가 SOURCES 표와 다르다")
+        if entry.get('destination') != destination.relative_to(REPO_ROOT).as_posix():
+            problems.append(f"{source['name']}: lock 의 설치 경로가 다르다")
         try:
-            actual = tree_sha256(file_digests(destination))
+            digests = file_digests(destination)
+            actual = tree_sha256(digests)
         except ValueError as exc:
             problems.append(str(exc))
             continue
@@ -160,13 +208,18 @@ def verify() -> list[str]:
             problems.append(
                 f"{source['name']}: 폴더 해시가 다르다 (lock {entry.get('tree_sha256')}, 실제 {actual})"
             )
+        if entry.get('files') != digests:
+            problems.append(f"{source['name']}: lock 의 파일별 해시 목록이 다르다")
         license_spec = source["license"]
         if license_spec:
             local = VENDOR_DIR / license_spec["local_path"]
             if not local.is_file():
                 problems.append(f"{source['name']}: 라이선스 사본이 없다: {local.relative_to(REPO_ROOT)}")
-            elif (entry.get("license") or {}).get("sha256") != _sha256(local):
-                problems.append(f"{source['name']}: 라이선스 사본의 해시가 lock 과 다르다")
+            elif entry.get('license') != {'source_path': license_spec['source_path'],
+                                           'local_path': local.relative_to(REPO_ROOT).as_posix(), 'sha256': _sha256(local)}:
+                problems.append(f"{source['name']}: 라이선스 정보가 lock 과 다르다")
+        elif entry.get('license') is not None:
+            problems.append(f"{source['name']}: SOURCES 표에 없는 라이선스 정보가 있다")
 
     known = expected | {"licenses"}
     for child in sorted(VENDOR_DIR.iterdir()):

@@ -10,6 +10,15 @@
 | `vercel-react-best-practices` | https://github.com/vercel-labs/agent-skills | `063bee94` | `skills/react-best-practices` | 76 |
 | `vercel-composition-patterns` | https://github.com/vercel-labs/agent-skills | `063bee94` | `skills/composition-patterns` | 14 |
 | `web-design-guidelines` | https://github.com/vercel-labs/agent-skills | `063bee94` | `skills/web-design-guidelines` | 1 |
+| `vercel-react-view-transitions` | https://github.com/vercel-labs/agent-skills | `5a37a632` | `skills/react-view-transitions` | 9 |
+| `writing-guidelines` | https://github.com/vercel-labs/agent-skills | `5a37a632` | `skills/writing-guidelines` | 1 |
+| `vercel-optimize` | https://github.com/vercel-labs/agent-skills | `5a37a632` | `skills/vercel-optimize` | 156 |
+| `next-bundle-optimizer` | https://github.com/vercel/next.js | `751305e2` (`canary`) | `skills/next-bundle-optimizer` | 4 |
+| `next-cache-components-adoption` | https://github.com/vercel/next.js | `751305e2` (`canary`) | `skills/next-cache-components-adoption` | 3 |
+| `next-cache-components-optimizer` | https://github.com/vercel/next.js | `751305e2` (`canary`) | `skills/next-cache-components-optimizer` | 4 |
+| `next-partial-prefetching-adoption` | https://github.com/vercel/next.js | `751305e2` (`canary`) | `skills/next-partial-prefetching-adoption` | 2 |
+| `next-partial-prefetching-optimizer` | https://github.com/vercel/next.js | `751305e2` (`canary`) | `skills/next-partial-prefetching-optimizer` | 3 |
+| `ui-sdk` | https://github.com/vercel-labs/ui | `b2711e71` | `packages/core/skills/ui-sdk` | 9 |
 
 전체 커밋 해시와 파일별 SHA-256, 폴더 해시는 `sources.lock.json` 이 정본이다. 2026-09-22 에
 받을 때 vercel-labs/agent-skills 의 HEAD 가 위 커밋이었고, 같은 커밋을 고정한 레퍼런스
@@ -31,13 +40,12 @@ over project"). 그래서 upstream 이름 그대로 `.claude/skills/` 에 두면
 
 - `pydantic`: 이 저장소는 pydantic 을 직접 import 하지 않는다(전이 의존성으로만 설치된다).
 - `supabase`, `supabase-postgres-best-practices`: Supabase 를 쓰지 않는다. 자료는 CSV·JSON·SQLite 다.
-- `next-cache-components-adoption`, `next-cache-components-optimizer`,
-  `next-partial-prefetching-adoption`: 도입형 스킬이라 `frontend-skills.md` §2 의 착수 조건이
-  따로 있다. 착수할 때 그 항목에서 고정한다.
+- React Native, 배포·CLI 인증 전용 스킬과 upstream 저장소 자체를 유지보수하는 내부 스킬은 이 프로젝트의 UI/UX·Next.js 설치 범위에서 제외했다.
 
 ## 라이선스
 
 `licenses/next-LICENSE.txt` 는 next.js 저장소 루트 `license.md`(MIT) 그대로다.
+`licenses/ui-LICENSE.txt`는 UI SDK 저장소 루트 `LICENSE`(Apache-2.0) 그대로다.
 vercel-labs/agent-skills 는 위 커밋의 저장소 루트에 LICENSE 파일이 없어 임의로 만들지 않았다.
 각 스킬 폴더 안 `metadata.json`·`README.md` 의 출처 표기는 그대로 보존한다. upstream Markdown 에
 줄끝 공백이 있어 `.gitattributes` 가 `vendor/skills/**` 를 git 공백 검사에서 뺀다. 고치면 해시가 어긋난다.
