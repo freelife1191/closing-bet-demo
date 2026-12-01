@@ -14,6 +14,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 
+CODEX_CHAT_MODELS = (
+    'codex', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
+    'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5',
+)
+
 DISABLED_FEATURES = (
     'shell_tool', 'unified_exec', 'apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external',
     'computer_use', 'multi_agent', 'hooks', 'goals', 'code_mode', 'code_mode_host', 'code_mode_only',

@@ -5,6 +5,7 @@ import { useSession } from 'next-auth/react';
 import { AIRecommendation, isAuthenticationError, krAPI, KRChartData, KRSignal, KRSignalsResponse, KRAIAnalysis, KRMarketGate, paperTradingAPI } from '@/lib/api';
 import { useAccountActionGuard } from '@/lib/accountActionGuard';
 import StockChart from './StockChart';
+import VcpConsultSettings from './VcpConsultSettings';
 import { findChartDateGaps } from './chartUtils';
 import BuyStockModal from '@/app/components/BuyStockModal';
 import ConfirmationModal from '@/app/components/ConfirmationModal';
@@ -2140,7 +2141,10 @@ export default function VCPSignalsPage() {
                         <div className="flex items-center justify-between mb-3">
                           <div className="flex items-center gap-2">
                             <i className="fas fa-robot text-blue-400 text-xs"></i>
-                            <span className="text-xs font-bold text-gray-400">AI 상담 (VCP 전문가)</span>
+                            <div className="flex min-w-0 flex-col gap-1">
+                              <span className="text-xs font-bold text-gray-400">AI 상담 (VCP 전문가)</span>
+                              <VcpConsultSettings />
+                            </div>
                           </div>
                           <div className="flex items-center gap-3">
                             {chatHistory.some((message) => typeof message.serverMessageIndex === 'number') && (

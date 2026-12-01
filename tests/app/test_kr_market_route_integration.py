@@ -1219,3 +1219,62 @@ def test_provider_status_redacts_credentials_and_requires_admin(monkeypatch):
     assert result.get_json() == {'codex': 'connected', 'claude': 'configured', 'antigravity': 'unsupported'}
     assert result.headers['Cache-Control'] == 'no-store'
     assert checked == [True]
+
+
+def test_admin_codex_chat_model_catalog_and_turn_options(monkeypatch):
+    from engine.openai_profiles import AISettings
+
+    monkeypatch.setenv('ADMIN_EMAILS', 'admin@example.test')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings({
+        'ADMIN_CODEX_CHAT_ENABLED': 'true', 'ADMIN_CODEX_EFFORT': 'high',
+    }))
+    bot = _DummyChatbot([{'chunk': '검증 답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='admin@example.test')
+    catalog = client.get('/api/kr/chatbot/models')
+    assert catalog.headers['Cache-Control'] == 'private, no-store'
+    assert 'gpt-6.2-sol' in catalog.json['models']
+    assert catalog.json['effort'] == 'high'
+    assert catalog.json['efforts'] == ['low', 'medium', 'high']
+    for field, value in [('model', ['gpt-6.2-sol']), ('codex_effort', 'max')]:
+        assert client.post('/api/kr/chatbot', json={'message': '질문', field: value}).status_code == 400
+    assert not bot.calls
+    response = client.post('/api/kr/chatbot', json={
+        'message': '질문', 'model': 'gpt-6.2-sol', 'codex_effort': 'low',
+    }, buffered=True)
+    assert response.status_code == 200
+    assert bot.calls[0]['model'] == 'gpt-6.2-sol'
+    assert bot.calls[0]['ai_settings']['ADMIN_CODEX_EFFORT'] == 'low'
+    assert client.get('/api/kr/chatbot/models').json['effort'] == 'high'
+
+
+def test_chat_model_catalog_uses_vcp_consult_profile(monkeypatch):
+    from engine.openai_profiles import AISettings
+
+    settings = {
+        'CHATBOT_AI_PROVIDER': 'openai',
+        'CHATBOT_OPENAI_MODEL': 'gpt-6-luna',
+        'VCP_CONSULT_OPENAI_MODEL': 'gpt-6.2-sol',
+        'VCP_CONSULT_OPENAI_REASONING_EFFORT': 'high',
+    }
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings(settings))
+    client = _create_client_with_user()
+    assert client.get('/api/kr/chatbot/models').json['current'] == 'gpt-6-luna'
+    vcp = client.get('/api/kr/chatbot/models?persona=vcp').json
+    assert (vcp['current'], vcp['effort']) == ('gpt-6.2-sol', 'high')
+
+
+def test_stale_codex_selection_does_not_dispatch_to_another_provider(monkeypatch):
+    from engine.openai_profiles import AISettings
+
+    monkeypatch.setenv('ADMIN_EMAILS', 'admin@example.test')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings({
+        'CHATBOT_AI_PROVIDER': 'openai', 'OPENAI_API_KEY': 'fixture',
+    }))
+    bot = _DummyChatbot([{'chunk': 'unexpected'}])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client_with_user(user_email='admin@example.test').post('/api/kr/chatbot', json={
+        'message': '질문', 'model': 'gpt-6.2-sol', 'codex_effort': 'low',
+    })
+    assert response.status_code == 409
+    assert not bot.calls

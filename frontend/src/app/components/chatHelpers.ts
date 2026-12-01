@@ -48,6 +48,7 @@ export function getAuthHeaders(): Record<string, string> {
 
 // 스트림이 아닌 챗봇 응답의 본문. 백엔드는 실패 사유를 `error` 에 적는다.
 export interface ChatJsonResponse {
+  code?: string;
   response?: string;
   error?: string;
   session_id?: string;

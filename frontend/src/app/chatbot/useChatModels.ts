@@ -6,10 +6,13 @@ import { fetchAPI } from '@/lib/api';
 import { getStoredModel, setStoredModel } from '../components/chatHelpers';
 import { AI_SETTINGS_UPDATED_EVENT } from '../components/settingsEnv';
 
-interface ChatbotModelsResponse {
+export interface ChatbotModelsResponse {
   models?: string[];
   current?: string;
   supports_attachments?: boolean;
+  provider?: 'codex' | 'openai' | 'claude' | 'gemini';
+  effort?: string | null;
+  efforts?: string[];
 }
 
 type AttachmentMode = 'loading' | 'available' | 'text-only' | 'unavailable';
@@ -18,6 +21,8 @@ export function useChatModels() {
   const [models, setModels] = useState<string[]>([]);
   const [currentModel, setCurrentModel] = useState('');
   const [attachmentMode, setAttachmentMode] = useState<AttachmentMode>('loading');
+  const [codexSettings, setCodexSettings] = useState<ChatbotModelsResponse | null>(null);
+  const [selectedEffort, selectEffort] = useState('');
   const pending = useRef<Promise<ChatbotModelsResponse> | null>(null);
   const selectModel = useCallback((model: string) => {
     setCurrentModel(model);
@@ -30,7 +35,7 @@ export function useChatModels() {
 
     const refresh = async (force = false) => {
       if (force || !pending.current) {
-        pending.current = fetchAPI<ChatbotModelsResponse>('/api/kr/chatbot/models');
+        pending.current = fetchAPI<ChatbotModelsResponse>('/api/kr/chatbot/models', { cache: 'no-store' });
       }
       const request = pending.current;
       lastChecked = Date.now();
@@ -44,6 +49,7 @@ export function useChatModels() {
         }
         setAttachmentMode(data.supports_attachments === false ? 'text-only' : 'available');
         setModels(available);
+        setCodexSettings(data.provider === 'codex' ? data : null);
         const saved = getStoredModel();
         selectModel(saved && available.includes(saved) ? saved : data.current || available[0]);
       } catch {
@@ -67,5 +73,7 @@ export function useChatModels() {
     };
   }, [selectModel]);
 
-  return { models, currentModel, selectModel, attachmentMode };
+  const efforts = codexSettings?.efforts ?? [];
+  const codexEffort = efforts.includes(selectedEffort) ? selectedEffort : codexSettings?.effort ?? undefined;
+  return { models, currentModel, selectModel, attachmentMode, isCodex: codexSettings !== null, efforts, codexEffort, selectEffort };
 }

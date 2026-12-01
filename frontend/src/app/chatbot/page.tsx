@@ -57,7 +57,9 @@ export default function ChatbotPage() {
   } = useChatSessions();
 
   const [input, setInput] = useState('');
-  const { models, currentModel, selectModel: setCurrentModel, attachmentMode } = useChatModels();
+  const {
+    models, currentModel, selectModel: setCurrentModel, attachmentMode, isCodex, efforts, codexEffort, selectEffort,
+  } = useChatModels();
   const modelLabel = currentModel.startsWith('claude-')
     ? currentModel : currentModel.split('-').pop()?.toUpperCase() || 'MODEL';
   const supportsAttachments = attachmentMode === 'available';
@@ -147,6 +149,7 @@ export default function ChatbotPage() {
   const { isLoading, handleSend, handleStop } = useChatStream({
     currentSessionId,
     currentModel,
+    codexEffort,
     persona: userProfile.persona,
     attachedFiles,
     isDisabled: isHistoryLoading || (!supportsAttachments && attachedFiles.length > 0),
@@ -900,8 +903,21 @@ export default function ChatbotPage() {
                   </div>
                 )}
 
+                {isCodex && (
+                  <div className="flex flex-wrap justify-center gap-2 pointer-events-auto">
+                    <select aria-label="Codex 모델" value={currentModel} onChange={event => setCurrentModel(event.target.value)}
+                      className="max-w-full rounded-full border border-white/10 bg-[#2a2b2d] px-3 py-1.5 text-xs text-gray-200">
+                      {models.map(model => <option key={model} value={model}>{model === 'codex' ? 'Codex 기본 모델' : model}</option>)}
+                    </select>
+                    <select aria-label="Codex 추론 강도" value={codexEffort} onChange={event => selectEffort(event.target.value)}
+                      className="rounded-full border border-white/10 bg-[#2a2b2d] px-3 py-1.5 text-xs text-gray-200">
+                      {efforts.map(effort => <option key={effort} value={effort}>추론 {effort}</option>)}
+                    </select>
+                  </div>
+                )}
+
                 {/* 2. Model Selector (Mobile Only - Moved from Input Bar) */}
-                <div className="pointer-events-auto md:hidden relative group">
+                <div className={isCodex ? "hidden" : "pointer-events-auto md:hidden relative group"}>
                   <button
                     className="flex items-center gap-2 px-3 py-1.5 bg-[#1e1f20]/90 backdrop-blur-md border border-white/10 rounded-full text-xs text-gray-300 shadow-lg"
                   >
@@ -930,7 +946,7 @@ export default function ChatbotPage() {
                 {/* Attached Files Preview */}
                 {!supportsAttachments && (
                   <p id="chat-attachment-status" role="status" className="px-4 pt-2 text-xs text-gray-300">
-                    {attachmentMode === 'text-only' ? 'Claude 프로젝트 채팅은 텍스트만 지원합니다.'
+                    {attachmentMode === 'text-only' ? (isCodex ? 'Codex 채팅은 텍스트만 지원합니다.' : 'Claude 프로젝트 채팅은 텍스트만 지원합니다.')
                       : attachmentMode === 'unavailable' ? '파일 첨부 가능 여부를 확인하지 못했습니다.'
                         : '파일 첨부 가능 여부를 확인 중입니다.'}
                     {attachedFiles.length > 0 && ' 첨부 파일을 제거하면 메시지를 보낼 수 있습니다.'}
@@ -982,7 +998,7 @@ export default function ChatbotPage() {
                   />
 
                   {/* Tools / Model Selector (Desktop Only) */}
-                  <div className="relative group flex-shrink-0 hidden md:block">
+                  <div className={isCodex ? "hidden" : "relative group flex-shrink-0 hidden md:block"}>
                     <button
                       className="flex items-center gap-2 px-3 py-1.5 bg-black/20 hover:bg-white/10 rounded-full text-xs text-gray-300 transition-colors border border-white/5 h-8"
                     >

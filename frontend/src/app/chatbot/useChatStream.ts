@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { appendStreamCutNotice, getAuthHeaders, readChatJsonResponse } from '../components/chatHelpers';
+import { AI_SETTINGS_UPDATED_EVENT } from '../components/settingsEnv';
 import { getMessagePartText, type Message } from './chatMessageParser';
 
 export interface StreamEvent {
@@ -53,6 +54,7 @@ export function applyStreamEvent(message: Message, data: StreamEvent): Message {
 export interface UseChatStreamOptions {
   currentSessionId: string | null;
   currentModel: string;
+  codexEffort?: string;
   persona?: string;
   attachedFiles: File[];
   /** 훅 밖의 사유로 전송을 막아야 할 때 참으로 준다. 히스토리를 읽는 동안이 그렇다. */
@@ -69,6 +71,7 @@ export interface UseChatStreamOptions {
 export function useChatStream({
   currentSessionId,
   currentModel,
+  codexEffort,
   persona,
   attachedFiles,
   isDisabled = false,
@@ -216,6 +219,7 @@ export function useChatStream({
           body: JSON.stringify({
             message: text,
             model: currentModel,
+            codex_effort: codexEffort,
             session_id: currentSessionId,
             watchlist,
             persona,
@@ -320,6 +324,9 @@ export function useChatStream({
               : prev
           ));
         } else if (data.error) {
+          if (data.code === 'CODEX_CHAT_SETTINGS_CHANGED') {
+            window.dispatchEvent(new Event(AI_SETTINGS_UPDATED_EVENT));
+          }
           setMessages(prev => (
             isCurrentRequest() ? [...prev, { role: 'model', parts: [`⚠️ 오류: ${data.error}`] }] : prev
           ));
@@ -359,6 +366,7 @@ export function useChatStream({
     isDisabled,
     currentSessionId,
     currentModel,
+    codexEffort,
     persona,
     setMessages,
     onSendStart,

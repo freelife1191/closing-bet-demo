@@ -32,7 +32,7 @@ def _resolve_target_model_name(bot: Any, model: Optional[str], persona: Optional
     provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
     role = 'vcp_consult' if persona == 'vcp' else 'chat'
     if provider == 'codex':
-        return 'codex'
+        return model or 'codex'
     if provider == 'claude':
         return resolve_claude_profile(role, settings).model
     if provider == 'openai':
@@ -58,7 +58,9 @@ def _project_stream(
         return stream_openai_response(client, model, None, history, parts, session_id,
                                       before_request=validate_dispatch, on_rate_limit=settings.personal_pause)
     if provider == 'codex':
-        return stream_codex_chat(history, parts, session_id, before_request)
+        return stream_codex_chat(history, parts, session_id, before_request,
+                                 model=None if model == 'codex' else model,
+                                 effort=settings.get('ADMIN_CODEX_EFFORT'))
     if provider == 'claude':
         profile = resolve_claude_profile(role, settings)
         return stream_claude_response(client, settings['ANTHROPIC_API_KEY'].strip(), model, profile.effort,

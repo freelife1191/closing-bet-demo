@@ -23,7 +23,8 @@ def test_codex_uses_chatgpt_login_and_private_text_transport(monkeypatch, tmp_pa
             return SimpleNamespace(returncode=0, stdout=login, stderr='')
         assert '--ignore-user-config' in args and '--ephemeral' in args
         assert 'forced_login_method="chatgpt"' in args
-        assert 'model_reasoning_effort="high"' in args
+        assert 'model_reasoning_effort="low"' in args
+        assert args[args.index('--model') + 1] == 'gpt-6.2-sol'
         assert '저장 질문' in kwargs['input']
         Path(args[args.index('--output-last-message') + 1]).write_text('테스트 답변', encoding='utf-8')
         return SimpleNamespace(returncode=0)
@@ -31,6 +32,7 @@ def test_codex_uses_chatgpt_login_and_private_text_transport(monkeypatch, tmp_pa
     monkeypatch.setattr(codex_subscription.subprocess, 'run', run)
     stream = codex_chat.stream_codex_chat(
         [{'role': 'user', 'parts': [{'text': '저장 질문'}]}], ['새 질문'], 'fixture', None,
+        model='gpt-6.2-sol', effort='low',
     )
     if logged_in:
         assert list(stream)[0]['chunk'] == '테스트 답변'

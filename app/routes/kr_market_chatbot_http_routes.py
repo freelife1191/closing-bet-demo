@@ -19,7 +19,9 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from app.routes.route_execution import execute_json_route as _execute_json_route
 from app.routes.route_guards import require_admin
+from engine.codex_subscription import CODEX_CHAT_MODELS
 from engine.constants import CHATBOT_JSON_MAX_BYTES, PERSONAL_CHAT_MESSAGE_MAX_BYTES
+from engine.openai_profiles import OPENAI_EFFORTS
 from services.admin_helpers import is_admin_email
 from services.kr_market_chatbot_quota_helpers import requires_chatbot_model_response
 from services.personal_plan_chat import PersonalPlanBackend, PersonalPlanTurn, PersonalPlanUnavailable, personal_plan_store
@@ -250,8 +252,19 @@ def _register_chatbot_stream_route(
                     personal_cleanup.enter_context(_personal_write_lock(owner_id))
             if source == 'server':
                 server_settings = read_ai_settings()
+                turn = request.form if is_multipart else (request_json if isinstance(request_json, dict) else {})
+                effort = turn.get('codex_effort')
                 if _admin_codex_enabled(server_settings):
                     server_settings['CHATBOT_AI_PROVIDER'] = 'codex'
+                    model = turn.get('model')
+                    if model is not None and model != '' and model not in CODEX_CHAT_MODELS:
+                        return jsonify({'error': '지원하지 않는 Codex 모델입니다.'}), 400
+                    if effort is not None and (not isinstance(effort, str) or effort not in OPENAI_EFFORTS):
+                        return jsonify({'error': '지원하지 않는 Codex 추론 강도입니다.'}), 400
+                    server_settings['ADMIN_CODEX_EFFORT'] = effort or server_settings.get('ADMIN_CODEX_EFFORT') or 'medium'
+                elif effort is not None:
+                    return jsonify({'error': 'Codex 채팅 설정이 변경되었습니다. 모델을 다시 확인한 뒤 보내 주세요.',
+                                    'code': 'CODEX_CHAT_SETTINGS_CHANGED'}), 409
                 ai_settings = AISettingsSnapshot(server_settings)
             elif personal is None:
                 ai_settings = AISettingsSnapshot({}, personal_command=True)
@@ -412,19 +425,22 @@ def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
             from chatbot import get_chatbot
             from engine.openai_profiles import read_ai_settings, resolve_claude_profile, resolve_openai_profile
             settings = read_ai_settings()
+            role = 'vcp_consult' if request.args.get('persona') == 'vcp' else 'chat'
             provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
             if _admin_codex_enabled(settings):
-                return jsonify({'models': ['codex'], 'current': 'codex', 'supports_attachments': False})
-            if provider == 'claude':
-                model = resolve_claude_profile('chat', settings).model
-                return jsonify({'models': [model], 'current': model, 'supports_attachments': False})
-            if provider == 'openai':
-                model = resolve_openai_profile('chat', settings).model
-                return jsonify({'models': [model], 'current': model})
-            bot = get_chatbot()
-            models = bot.get_available_models()
-            current = bot.current_model_name
-            return jsonify({"models": models, "current": current})
+                default_effort = settings.get('ADMIN_CODEX_EFFORT') or 'medium'
+                data = {'models': CODEX_CHAT_MODELS, 'current': 'codex', 'supports_attachments': False,
+                        'provider': 'codex', 'effort': default_effort, 'efforts': ['low', 'medium', 'high']}
+            elif provider in {'claude', 'openai'}:
+                profile = (resolve_claude_profile if provider == 'claude' else resolve_openai_profile)(role, settings)
+                data = {'models': [profile.model], 'current': profile.model, 'provider': provider,
+                        'effort': profile.effort, 'supports_attachments': provider != 'claude'}
+            else:
+                bot = get_chatbot()
+                data = {'models': bot.get_available_models(), 'current': bot.current_model_name, 'provider': 'gemini'}
+            response = jsonify(data)
+            response.headers['Cache-Control'] = 'private, no-store'
+            return response
 
         return _execute_json_route(handler=_handler, logger=logger, error_label="Chatbot models error")
 

@@ -127,6 +127,40 @@ describe('ChatbotPage - 새 대화의 세션 전환', () => {
     if (originalFetchAPI) mockedFetchAPI.mockImplementation(originalFetchAPI);
   });
 
+  it('Codex 모델과 추론 강도를 다음 채팅 요청에 보낸다', async () => {
+    mockedFetchAPI.mockResolvedValueOnce({
+      provider: 'codex', models: ['codex', 'gpt-6.2-sol'], current: 'codex',
+      effort: 'medium', efforts: ['low', 'medium', 'high'], supports_attachments: false,
+    });
+    render(<ChatbotPage />);
+    const model = await screen.findByRole('combobox', { name: 'Codex 모델' });
+    const effort = screen.getByRole('combobox', { name: 'Codex 추론 강도' });
+    expect(effort).toHaveValue('medium');
+    fireEvent.change(model, { target: { value: 'gpt-6.2-sol' } });
+    fireEvent.change(effort, { target: { value: 'high' } });
+    send('안녕');
+    await screen.findByText('안녕하세요');
+    const [url, request] = vi.mocked(fetch).mock.calls.find(([path, init]) =>
+      path === '/api/kr/chatbot' && init?.method === 'POST') ?? [];
+    expect(url).toBe('/api/kr/chatbot');
+    expect(JSON.parse(String(request?.body))).toMatchObject({ model: 'gpt-6.2-sol', codex_effort: 'high' });
+  });
+
+  it('전송 직전에 Codex 배정이 바뀌면 모델 목록을 다시 불러온다', async () => {
+    mockedFetchAPI.mockResolvedValueOnce({
+      provider: 'codex', models: ['codex'], current: 'codex',
+      effort: 'medium', efforts: ['low', 'medium', 'high'], supports_attachments: false,
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json(
+      { error: 'Codex 채팅 설정이 변경되었습니다.', code: 'CODEX_CHAT_SETTINGS_CHANGED' }, { status: 409 },
+    ));
+    render(<ChatbotPage />);
+    await screen.findByRole('combobox', { name: 'Codex 모델' });
+    send('안녕');
+    await screen.findByText('⚠️ 오류: Codex 채팅 설정이 변경되었습니다.');
+    await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Codex 모델' })).toBeNull());
+  });
+
   it('세션 목록을 청크마다 다시 부르지 않는다', async () => {
     await startNewChatAndSend();
 
