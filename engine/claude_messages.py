@@ -6,15 +6,14 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Generator
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from collections.abc import Callable, Generator
 from math import ceil
 from typing import Any
 
 import httpx
 
 from services.claude_rate_limit import key_fingerprint, update_admission
+from engine.provider_retry_after import retry_after_seconds
 
 logger = logging.getLogger(__name__)
 MESSAGES_URL = 'https://api.anthropic.com/v1/messages'
@@ -52,20 +51,6 @@ def _admission_wait(fingerprint: str, deadline: float) -> float:
     return wait
 
 
-def _retry_delay(value: str | None) -> float:
-    if value is None:
-        return 30.0
-    if value.isascii() and value.isdecimal() and len(value) <= 9:
-        return max(1, int(value))
-    try:
-        scheduled = parsedate_to_datetime(value)
-        if scheduled.tzinfo is not None:
-            return max(1, (scheduled - datetime.now(timezone.utc)).total_seconds())
-    except (ValueError, OverflowError):
-        logger.info('Claude Retry-After 형식을 확인할 수 없습니다.')
-    return 30.0
-
-
 def _check_status(response: httpx.Response, fingerprint: str) -> None:
     if response.is_success:
         return
@@ -73,7 +58,7 @@ def _check_status(response: httpx.Response, fingerprint: str) -> None:
     logger.warning('Claude Messages HTTP %s', status)
     if status == 429:
         retry_after = response.headers.get('Retry-After')
-        delay = _retry_delay(retry_after)
+        delay = retry_after_seconds(retry_after)
         update_admission(fingerprint, cooldown=delay)
         raise ClaudeError(f'Claude 호출 한도에 도달했습니다. {ceil(delay)}초 후 다시 시도해 주세요.', retry_after)
     if status in (401, 403):
@@ -81,13 +66,17 @@ def _check_status(response: httpx.Response, fingerprint: str) -> None:
     raise ClaudeError('Claude 응답을 생성하지 못했습니다.')
 
 
-def stream_text(client: httpx.Client, key: str, payload: dict) -> Generator[str, None, dict]:
+def stream_text(
+    client: httpx.Client, key: str, payload: dict, *, before_request: Callable[[], None] | None = None,
+) -> Generator[str, None, dict]:
     fingerprint = key_fingerprint(key)
     deadline = time.monotonic() + MAX_ADMISSION_WAIT
     while wait := _admission_wait(fingerprint, deadline):
         time.sleep(wait)
     usage: dict[str, Any] = {}
     stop_reason = None
+    if before_request is not None:
+        before_request()
     with client.stream('POST', MESSAGES_URL, headers=_headers(key), json={**payload, 'stream': True}) as response:
         _check_status(response, fingerprint)
         for line in response.iter_lines():

@@ -24,11 +24,15 @@ def stream_with_fallback_models(
     session_id: str,
     user_id: str,
     logger: logging.Logger,
+    *,
+    before_request: Callable[[], None] | None = None,
 ) -> Generator[Dict[str, Any], None, Tuple[str, str, str, Dict[str, int], Optional[str]]]:
     """폴백 모델 순회로 스트리밍을 수행한다."""
     last_error = None
 
     for current_model in build_fallback_models(target_model_name):
+        if before_request is not None:
+            before_request()
         try:
             chat_session = active_client.chats.create(
                 model=current_model,

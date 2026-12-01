@@ -26,10 +26,14 @@ def run_non_stream_response(
     api_history: List[dict],
     content_parts: List[Any],
     normalize_response: Callable[[str], str],
+    *,
+    before_request: Callable[[], None] | None = None,
 ) -> Tuple[str, Dict[str, int]]:
     """단일 응답 요청을 실행하고 정규화/usage 메타를 반환한다."""
     last_error: Exception | None = None
     for current_model in build_fallback_models(target_model_name):
+        if before_request is not None:
+            before_request()
         try:
             chat_session = active_client.chats.create(
                 model=current_model,
@@ -60,6 +64,8 @@ def run_stream_response(
     user_id: str,
     logger: logging.Logger,
     normalize_response: Callable[[str], str],
+    *,
+    before_request: Callable[[], None] | None = None,
 ) -> Generator[Dict[str, Any], None, Tuple[Optional[str], Dict[str, int], Optional[str]]]:
     """
     스트림 응답을 실행하고 이벤트를 중계한다.
@@ -83,6 +89,7 @@ def run_stream_response(
             session_id=session_id,
             user_id=user_id,
             logger=logger,
+            before_request=before_request,
         )
         if fallback_error:
             # 여기 오는 오류는 모두 재시도 대상이었다(아니면 위에서 raise 된다). 마지막

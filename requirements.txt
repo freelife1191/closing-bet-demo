@@ -25,6 +25,7 @@ beautifulsoup4==4.14.3
 # 승격을 분리한다([INFRA-001]). 아래 openai 핀에는 해당하지 않는다.
 google-genai==1.62.0
 openai==2.24.0
+cryptography==50.0.1
 
 python-dotenv==1.2.2
 schedule==1.2.2

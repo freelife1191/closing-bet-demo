@@ -9,6 +9,7 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -147,6 +148,35 @@ def test_run_non_stream_response_retries_with_fallback_on_500_internal():
 
     assert bot_response == "복구 응답"
     assert usage_metadata == {}
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_gemini_does_not_call_fallback_if_history_changes_after_first_attempt(streaming):
+    dispatched = []
+    checks = []
+
+    def create(model, history):
+        dispatched.append(model)
+        raise RuntimeError('503 UNAVAILABLE')
+
+    def validate():
+        checks.append(True)
+        if len(checks) == 2:
+            raise ValueError('테스트 이력 변경')
+
+    args = dict(active_client=SimpleNamespace(chats=SimpleNamespace(create=create)),
+                target_model_name='gemini-3.7-flash', api_history=[], content_parts=['질문'],
+                normalize_response=lambda text: text, before_request=validate)
+    if streaming:
+        _, result = _drain_generator(run_stream_response(
+            **args, session_id='fixture', user_id='fixture', logger=logging.getLogger(__name__),
+        ))
+        assert '테스트 이력 변경' in result[-1]
+    else:
+        with pytest.raises(ValueError, match='테스트 이력 변경'):
+            run_non_stream_response(**args)
+    assert len(checks) == 2
+    assert dispatched == ['gemini-3.7-flash']
 
 
 def test_run_stream_response_retries_and_returns_success():

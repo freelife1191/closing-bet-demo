@@ -114,6 +114,27 @@ def test_rate_limit_never_retries_or_exposes_provider_body():
     assert 'private provider detail' not in str(caught.value)
 
 
+def test_claude_rechecks_after_spacing_wait_and_before_transport(monkeypatch):
+    import engine.claude_messages as messages
+
+    events = []
+    waits = iter([0.25, 0])
+    monkeypatch.setattr(messages, '_admission_wait', lambda *_: next(waits))
+    monkeypatch.setattr(messages.time, 'sleep', lambda delay: events.append(("wait", delay)))
+
+    def reject():
+        events.append(("validate", None))
+        raise ValueError('테스트 이력 변경')
+
+    def transport(_):
+        pytest.fail('대기 중 이력이 바뀌면 Claude를 호출하면 안 됩니다.')
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as client:
+        with pytest.raises(ValueError, match='테스트 이력 변경'):
+            list(stream_text(client, 'fixture', {}, before_request=reject))
+    assert events == [('wait', 0.25), ('validate', None)]
+
+
 @pytest.mark.parametrize('reason', ['end_turn', 'max_tokens'])
 async def test_batch_requires_complete_response(reason):
     def respond(request):
