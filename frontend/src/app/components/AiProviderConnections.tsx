@@ -21,6 +21,9 @@ const CODEX_ROLES = [
   ['ADMIN_CODEX_VCP_ENABLED', 'VCP 상세 분석'],
 ] as const;
 
+// Codex subscription models from the vibe-trading Codex catalog.
+const CODEX_MODELS = ['gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5'];
+
 const CODEX_STATUS_LABELS = {
   connected: 'ChatGPT 로그인 확인됨',
   disconnected: 'ChatGPT 로그인 필요',
@@ -34,6 +37,8 @@ export default function AiProviderConnections({ values, onChange }: AiProviderCo
   const [status, setStatus] = useState<ProviderStatus>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const vcpModel = values.ADMIN_CODEX_VCP_MODEL || '';
+  const needsVcpModel = values.ADMIN_CODEX_VCP_ENABLED === 'true' && !vcpModel;
 
   async function refreshStatus() {
     setPending(true);
@@ -90,10 +95,20 @@ export default function AiProviderConnections({ values, onChange }: AiProviderCo
           </label>
           <label className="grid gap-1 text-sm text-gray-200">
             VCP Codex 모델
-            <input className={CONTROL} value={values.ADMIN_CODEX_VCP_MODEL || ''}
-              onChange={event => onChange('ADMIN_CODEX_VCP_MODEL', event.target.value)} />
+            <select className={CONTROL} value={vcpModel}
+              aria-describedby={needsVcpModel ? 'vcp-codex-model-help' : undefined}
+              onChange={event => onChange('ADMIN_CODEX_VCP_MODEL', event.target.value)}>
+              <option value="">모델 선택</option>
+              {vcpModel && !CODEX_MODELS.includes(vcpModel) && <option value={vcpModel}>{vcpModel}</option>}
+              {CODEX_MODELS.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
           </label>
         </div>
+        {needsVcpModel && (
+          <p id="vcp-codex-model-help" className="text-sm text-amber-300">
+            VCP 상세 분석을 켜려면 모델을 선택한 뒤 저장하세요.
+          </p>
+        )}
         <button type="button" className={CONTROL}
           onClick={() => CODEX_ROLES.forEach(([key]) => onChange(key, 'false'))}>Codex 배정 해제</button>
         <p className="text-sm text-gray-300">계정 로그인은 서버 서비스 계정의 Codex CLI에서 관리합니다.</p>

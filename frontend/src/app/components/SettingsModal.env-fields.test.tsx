@@ -123,12 +123,12 @@ describe('SettingsModal 저장 환경값 입력', () => {
     renderModal();
     fireEvent.click(screen.getByText('시스템'));
     fireEvent.change(await screen.findByLabelText('Codex 추론 강도'), { target: { value: 'high' } });
-    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'wrong model' } });
+    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'gpt-6-astra' } });
     fireEvent.click(screen.getByRole('button', { name: '저장' }));
     await screen.findByText('일부 저장 실패');
-    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'fixture-model' } });
+    fireEvent.change(screen.getByLabelText('VCP Codex 모델'), { target: { value: 'gpt-6-sol' } });
     fireEvent.click(screen.getByRole('button', { name: '저장' }));
-    await waitFor(() => expect(posted[1]).toEqual({ ADMIN_CODEX_VCP_MODEL: 'fixture-model' }));
+    await waitFor(() => expect(posted[1]).toEqual({ ADMIN_CODEX_VCP_MODEL: 'gpt-6-sol' }));
   });
 
   it('종가베팅 리포트 공급자를 OpenAI로 바꾸고 저장한다', async () => {
