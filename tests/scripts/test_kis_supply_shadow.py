@@ -73,7 +73,7 @@ def test_call_kis_uses_isolated_copy_and_never_prints_secrets_or_marks_backfill_
         values = ([(str(round(f / 1e6)), str(round(i / 1e6))) for f, i in amounts] if ticker == "000001"
                   else [("3", "-4")] * 5)
         payload = {"rt_cd": "0", "output2": [
-            {"stck_bsop_date": day.replace("-", ""), "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i}
+            {"stck_bsop_date": day.replace("-", ""), "frgn_reg_ntby_pbmn": f, "orgn_ntby_tr_pbmn": i}
             for day, (f, i) in zip(DAYS, values)]}
         return SimpleNamespace(status_code=200, headers={}, json=lambda: payload)
 
@@ -144,7 +144,7 @@ def test_shadow_judges_million_won_with_one_unit_gap_and_reports_zero_rows_lost_
         else:
             values = [[0, -4]] * 5  # 후보의 외국인 금액 0: 배율 1 에서는 저장되지만 백만 원 단위면 확정할 수 없다
         payload = {"rt_cd": "0", "output2": [
-            {"stck_bsop_date": day.replace("-", ""), "frgn_ntby_tr_pbmn": str(f), "orgn_ntby_tr_pbmn": str(i)}
+            {"stck_bsop_date": day.replace("-", ""), "frgn_reg_ntby_pbmn": str(f), "orgn_ntby_tr_pbmn": str(i)}
             for day, (f, i) in zip(DAYS, values)]}
         return SimpleNamespace(status_code=200, headers={}, json=lambda: payload)
 
@@ -190,16 +190,14 @@ def test_summary_separates_returned_past_dates_from_recovery_and_requires_zero_v
 
 def test_summary_reports_foreign_definition_gap_instead_of_unknown_multiplier(tmp_path):
     """[INFRA-125] 세 번째 운영 shadow 처럼 기관은 모두 맞고 외국인 합계만 어긋나면 배율 미확정이 아니라
-    외국인 분류 차이로 보고하고, 등록 외국인 금액이 모두 맞으면 필드 교체 근거로 남긴다."""
+    외국인 분류 차이로 보고한다."""
     from services.update_diagnostics import record_update_events
 
     sample = {"role": "sample", "compared": 15, "unit_evidence": 15, "foreign_fit": 11, "inst_fit": 15,
               "unit_fit": {"1": 0, "1000": 0, "10000": 0, "1000000": 11},
-              "unit_near_fit": {"1": 0, "1000": 0, "10000": 0, "1000000": 12},
-              "foreign_reg_compared": 15, "foreign_reg_fit": 15, "foreign_reg_near": 15}
+              "unit_near_fit": {"1": 0, "1000": 0, "10000": 0, "1000000": 12}}
     record_update_events(str(tmp_path), "r", DAYS[-1], [("kis_attempt", "000001", sample)])
     result = shadow.summarize(str(tmp_path / "update_diagnostics.db"), "r", DAYS[-1])
-    assert result["checks"]["unit"] is None and result["checks"]["foreign_reg_fit"] == "15/15"
+    assert result["checks"]["unit"] is None
     assert any(item.startswith("외국인 금액 불일치: 배율은 1000000") for item in result["pending"])
     assert not any(item.startswith("배율 미확정") for item in result["pending"])
-    assert any("frgn_reg_ntby_pbmn" in note for note in result["notes"])

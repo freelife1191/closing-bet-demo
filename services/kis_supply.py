@@ -71,7 +71,9 @@ def _parse_rows(payload: dict, ticker: str, wanted: frozenset[str], unit: int) -
         if not isinstance(row, dict):
             continue
         raw_date, foreign, institution = (
-            row.get(key) for key in ("stck_bsop_date", "frgn_ntby_tr_pbmn", "orgn_ntby_tr_pbmn")
+            # [INFRA-125] 외국인은 등록 외국인 금액을 쓴다. pykrx 「외국인」(기타외국인 제외)과 같은 정의로,
+            # 2026-12-02 pykrx 대조에서 107/107 일치했고 외국인 합계(frgn_ntby_tr_pbmn)는 기타외국인 거래일에 어긋났다
+            row.get(key) for key in ("stck_bsop_date", "frgn_reg_ntby_pbmn", "orgn_ntby_tr_pbmn")
         )
         if not isinstance(raw_date, str) or not re.fullmatch(r"[0-9]{8}", raw_date):
             continue
@@ -131,11 +133,20 @@ def _amount_cases(amounts: tuple) -> set[str]:
     return cases
 
 
+def _record_days(records: list) -> set[str]:
+    """응답(연속조회 포함)에 들어 있는 거래일."""
+    return {f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in (row.get("stck_bsop_date") for row in records
+            if isinstance(row, dict)) if isinstance(d, str) and re.fullmatch(r"[0-9]{8}", d)}
+
+
 def _no_trades(record: dict, prefix: str) -> bool:
     """[INFRA-125] 그 투자자의 매수·매도 거래량(주 단위 정수)이 모두 0 인지. 형식이 다르거나 없으면 거짓이다.
 
     금액 필드는 백만 원 단위 반올림이라 0 이 단위 미만 금액일 수 있지만, 거래량은 반올림되지 않으므로
     둘 다 0 이면 순매수 금액도 실제 0 이다(공식 필드: frgn/orgn_shnu_vol, frgn/orgn_seln_vol).
+    shortcut: 외국인 금액은 등록 외국인이지만 거래량은 외국인 전체로 본다. 기타외국인만 거래한 날의 등록 외국인 0 은
+    확정하지 못하고 결측으로 남는다(보수적). 등록 외국인 수량(frgn_reg_bidp/askp_qty)을 pykrx 외국인 0 과 대조해
+    근거가 생기면 그쪽으로 바꾼다.
     """
     values = [str(record.get(f"{prefix}_{side}_vol", "")).strip() for side in ("shnu", "seln")]
     return all(re.fullmatch(r"[+-]?[0-9]{1,16}", value) and int(value) == 0 for value in values)
@@ -158,22 +169,6 @@ def _zero_volume_stats(compared: list[tuple[dict, tuple]], records_by_day: dict[
                 stats["zero_volume_pairs"] += 1
                 stats["zero_volume_conflict"] += int(exact) != 0
                 stats["real_zero_volume_zero"] += int(exact) == 0
-    return stats
-
-
-def _registered_foreign_stats(
-    compared: list[tuple[dict, tuple]], records_by_day: dict[str, dict], unit: int,
-) -> dict[str, int]:
-    """[INFRA-125] pykrx 「외국인」은 기타외국인을 뺀 값이다. 운영 shadow(2026-12-02 00:16)에서 기관은 15/15 맞았지만
-    외국인 합계(frgn_ntby_tr_pbmn)는 11/15만 맞았다. 같은 표본에서 등록 외국인 금액(frgn_reg_ntby_pbmn)도 대조한다."""
-    stats = {"foreign_reg_compared": 0, "foreign_reg_fit": 0, "foreign_reg_near": 0}
-    for item, expected in compared:
-        raw = str(records_by_day.get(item["date"], {}).get("frgn_reg_ntby_pbmn", "")).strip()
-        if not re.fullmatch(r"[+-]?[0-9]{1,16}", raw):
-            continue
-        stats["foreign_reg_compared"] += 1
-        stats["foreign_reg_fit"] += _fits_unit(int(raw), int(expected[0]), unit)
-        stats["foreign_reg_near"] += _near_unit(int(raw), int(expected[0]), unit)
     return stats
 
 
@@ -420,12 +415,12 @@ def _collect_locked(
                 records.extend(page)
                 parsed = _parse_rows({"output2": records}, ticker, wanted, settings.unit)
                 has_more = response_headers.get("tr_cont") in {"M", "F"}
-                if not has_more or {row["date"] for row in parsed} >= wanted:
+                # 필요한 날짜가 응답에 모두 있으면 금액을 못 쓰더라도 다음 쪽은 도움이 되지 않는다
+                if not has_more or _record_days(records) >= wanted:
                     break
                 headers["tr_cont"] = "N"
             compared = [(item, exact[(ticker, item["date"])]) for item in parsed if (ticker, item["date"]) in exact]
-            returned = {f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in (row.get("stck_bsop_date") for row in records
-                        if isinstance(row, dict)) if isinstance(d, str) and re.fullmatch(r"[0-9]{8}", d)}
+            returned = _record_days(records)
             records_by_day = {f"{d[:4]}-{d[4:6]}-{d[6:]}": row for row in records if isinstance(row, dict)
                               and isinstance(d := row.get("stck_bsop_date"), str) and re.fullmatch(r"[0-9]{8}", d)}
             # [INFRA-125] 배율이 1이 아니면 KIS 0 은 단위 미만 금액일 수 있다. 그 투자자의 매수·매도 거래량이 모두 0 일
@@ -433,9 +428,10 @@ def _collect_locked(
             usable = [row for row in parsed
                       if settings.unit == 1 or _zero_confirmed(row, records_by_day.get(row["date"], {}))]
             recovered = {row["date"] for row in usable}
-            # 다른 날짜만 돌아온 경우는 복구가 아니다. 연속조회가 남았는데 멈췄으면 미확인, 끝까지 없으면 공급자 미반환이다
-            outcome = ("recovered" if recovered >= wanted else "page_limit" if has_more
-                       else "not_returned" if wanted - returned else "unusable_amounts")
+            # 다른 날짜만 돌아온 경우는 복구가 아니다. 필요한 날짜가 다 왔으면 금액 문제이고, 연속조회가 남았는데
+            # 멈췄으면 미확인, 끝까지 없으면 공급자 미반환이다
+            outcome = ("recovered" if recovered >= wanted else "unusable_amounts" if returned >= wanted
+                       else "page_limit" if has_more else "not_returned")
             events.append(("kis_attempt", ticker, {
                 "role": "sample" if ticker in sample else "candidate", "outcome": outcome,
                 "base_date": trade_date, "wanted_dates": sorted(wanted), "missing_dates": sorted(wanted - recovered),
@@ -452,7 +448,6 @@ def _collect_locked(
                 "requests": requests_used - active_attempt[1],
                 "compared": len(compared), **_compare_amounts(compared, settings.unit),
                 **_zero_volume_stats(compared, records_by_day),
-                **_registered_foreign_stats(compared, records_by_day, settings.unit),
             }))
             active_attempt = None
             if ticker not in sample:

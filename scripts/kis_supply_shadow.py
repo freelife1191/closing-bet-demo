@@ -21,6 +21,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -65,7 +66,7 @@ def missing_report(directory: str, trade_date: str) -> Dict[str, object]:
 
 def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     """격리 진단 DB 의 한 실행을 판정용으로 모은다. 금액은 원래 기록되지 않는다."""
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
         events = [(kind, subject, json.loads(details)) for kind, subject, details in db.execute(
             "SELECT kind, subject, details FROM update_events WHERE run_id = ? ORDER BY id", (run_id,))]
     summary = next((d for kind, _, d in reversed(events) if kind == "kis_supply"), {})
@@ -97,9 +98,6 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
         "compared": totals["compared"],
         "foreign_fit": totals["foreign_fit"],
         "inst_fit": totals["inst_fit"],
-        # 등록 외국인 금액(frgn_reg_ntby_pbmn)의 설정 배율 대조. pykrx 「외국인」 정의와 맞는 필드를 가린다
-        "foreign_reg_fit": f"{totals['foreign_reg_fit']}/{totals['foreign_reg_compared']}",
-        "foreign_reg_near": f"{totals['foreign_reg_near']}/{totals['foreign_reg_compared']}",
         "sign_mismatch": totals["sign_mismatch"],
         "scale_mismatch": totals["scale_mismatch"],
         "sample_cases": cases,
@@ -123,9 +121,8 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     if unit is None and len(plausible) == 1 and compared and totals["inst_fit"] == compared > totals["foreign_fit"]:
         # 기관은 모두 맞고 외국인만 어긋나면 배율이 아니라 외국인 분류 차이다
         pending.append(
-            f"외국인 금액 불일치: 배율은 {plausible[0]}로 보이고 기관은 {compared}/{compared}건 맞았지만 외국인 합계는 "
-            f"{totals['foreign_fit']}/{compared}건만 맞았다. pykrx 「외국인」은 기타외국인을 뺀 값이므로 등록 외국인 필드 "
-            f"대조({checks['foreign_reg_fit']})로 어느 필드를 쓸지 정한다")
+            f"외국인 금액 불일치: 배율은 {plausible[0]}로 보이고 기관은 {compared}/{compared}건 맞았지만 외국인은 "
+            f"{totals['foreign_fit']}/{compared}건만 맞았다. 투자자 분류(등록·기타외국인) 차이를 먼저 확인한다")
     elif unit is None:
         pending.append(
             f"배율 미확정: 100만 원 이상 대조 행 {_MIN_UNIT_EVIDENCE}건 이상에서 한 배율만 1단위 오차 안에 모두 맞아야 한다 "
@@ -133,8 +130,6 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     elif unit_fit[unit] < evidence:
         notes.append(f"배율 {unit}에서 근거 {evidence}건 중 {evidence - unit_fit[unit]}건은 1단위 어긋남: "
                      "매수·매도를 따로 반올림한 값으로 추정되며 kis_rounded 로 저장된다")
-    if compared and totals["foreign_reg_compared"] == totals["foreign_reg_fit"] == compared > totals["foreign_fit"]:
-        notes.append("등록 외국인 금액(frgn_reg_ntby_pbmn)이 pykrx 외국인과 모두 맞았다: 외국인 금액 필드를 바꿀 근거다")
     if checks["sign_mismatch"] or min(cases.values(), default=0) == 0:
         pending.append("부호 근거 부족: 외국인·기관 각각 양수·음수·작은 금액 표본이 있고 부호 불일치가 0이어야 한다")
     if totals["zero_pairs"] and totals["zero_pairs_kis_zero"] < totals["zero_pairs"]:
@@ -145,9 +140,14 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     if totals["zero_volume_conflict"]:
         pending.append(f"거래량 0 인데 pykrx 금액이 0 이 아닌 경우 {totals['zero_volume_conflict']}건: "
                        "거래량 0 으로 실제 0 을 확정하는 규칙을 쓸 수 없다")
-    if totals["real_zero_volume_zero"] < _MIN_ZERO_EVIDENCE or totals["real_zero_volume_zero"] < totals["zero_pairs"]:
-        pending.append(f"실제 0 확인 규칙 근거 부족: pykrx 실제 0 이 {_MIN_ZERO_EVIDENCE}건 이상이고 모두 KIS 거래량 0 이어야 한다 "
+    # 안전 조건은 충돌 0 건이다. 거래가 있었는데 순매수가 정확히 0 인 날은 거래량 규칙으로 확정하지 못하고 결측으로
+    # 남을 뿐이다(2026-12-02 로컬 pykrx 대조: 실제 0 33건 중 30건 거래량 0, 충돌 0)
+    if totals["real_zero_volume_zero"] < _MIN_ZERO_EVIDENCE:
+        pending.append(f"실제 0 확인 규칙 근거 부족: pykrx 실제 0 중 KIS 거래량도 0 인 건이 {_MIN_ZERO_EVIDENCE}건 이상이어야 한다 "
                        f"(거래량 0 {totals['real_zero_volume_zero']}/{totals['zero_pairs']})")
+    elif totals["real_zero_volume_zero"] < totals["zero_pairs"]:
+        notes.append(f"pykrx 실제 0 {totals['zero_pairs']}건 중 {totals['zero_pairs'] - totals['real_zero_volume_zero']}건은 "
+                     "거래량이 있어 거래량 규칙으로 확정하지 않는다: 그런 날은 결측으로 남는다")
     if not past_returned:
         pending.append("과거 결측일 반환 미확인: 과거 날짜가 빠진 후보 중 그 날짜가 응답에 포함된 건이 1건 이상이어야 한다")
     elif past_recovered < len(past):

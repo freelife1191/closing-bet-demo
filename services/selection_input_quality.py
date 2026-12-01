@@ -148,7 +148,8 @@ def supply_candidate_order(
     tickers, days_by_ticker: dict[str, set[str]], dates: frozenset[str], trade_date: str,
     priced: set[str], attempts: dict[str, int], *, target_short: bool, window_short: bool,
 ) -> list[str]:
-    """보강 요청 순서. 줄일 수 있는 부족분이 많은 종목 → 빠진 거래일이 적은 종목 → 시도가 적은 종목.
+    """보강 요청 순서. 줄일 수 있는 부족분이 많은 종목 → 아직 시도하지 않은 종목 → 빠진 거래일이 적은 종목
+    → 오래전에 시도한 종목.
 
     당일 기준만 통과했다면 유효 종가 종목만 남고, 과거 하루만 빠진 종목이 먼저 온다.
     어느 부족분도 줄이지 못하는 종목(당일 충족 뒤 유효 종가 없는 종목 등)은 요청하지 않는다.
@@ -158,8 +159,10 @@ def supply_candidate_order(
                 + int(window_short and ticker in priced))
 
     useful = [t for t in tickers if days_by_ticker.get(t, set()) != dates and gains(t)]
+    # 이미 시도했는데 아직 남은 종목(공급자가 확정 가능한 값을 주지 않은 종목)은 시도하지 않은 종목 뒤로 보낸다.
+    # 그러지 않으면 복구할 수 없는 하루 결측 종목이 매 실행의 요청 한도를 차지한다
     return sorted(useful, key=lambda t: (
-        -gains(t), len(dates - days_by_ticker.get(t, set())), attempts.get(t, 0), t,
+        -gains(t), attempts.get(t, 0) > 0, len(dates - days_by_ticker.get(t, set())), attempts.get(t, 0), t,
     ))
 
 

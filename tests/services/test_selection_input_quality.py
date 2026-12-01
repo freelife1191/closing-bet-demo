@@ -121,9 +121,10 @@ def test_supply_candidate_order_targets_the_shortfall_that_blocks_selection():
     attempts = {"past_one_tried": 10}
     window_only = supply_candidate_order(days, days, dates, day, priced, attempts,
                                          target_short=False, window_short=True)
-    assert window_only == ["past_one", "target_only", "past_one_tried", "past_three"]
+    # 이미 시도했는데 남은 종목은 시도하지 않은 종목 뒤로 간다(복구 불가 종목이 한도를 차지하지 않게)
+    assert window_only == ["past_one", "target_only", "past_three", "past_one_tried"]
     both = supply_candidate_order(days, days, dates, day, priced, attempts, target_short=True, window_short=True)
-    assert both == ["target_only", "past_one", "unpriced_target", "past_one_tried", "past_three"]
+    assert both == ["target_only", "past_one", "unpriced_target", "past_three", "past_one_tried"]
     assert "unpriced_past" not in both
 
 

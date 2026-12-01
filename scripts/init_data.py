@@ -1547,13 +1547,15 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
             lambda: shared_state.STOP_REQUESTED,
         )
+        # 중단되어도 그때까지 받은 검증 행은 저장한다(Toss 백필과 같다). 시도 이력만 남고 행이 버려지면
+        # 다음 실행이 그 종목을 뒤로 미뤄 같은 결측을 늦게 복구한다
+        if kis_rows:
+            existing_df = _merge_save_csv(pd.DataFrame(kis_rows), file_path, repair_supply=True)
+            counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
         if shared_state.STOP_REQUESTED:
             set_supply_failure("supply_stopped")
             log("수급 수집 사용자 중단", "WARNING")
             return False
-        if kis_rows:
-            existing_df = _merge_save_csv(pd.DataFrame(kis_rows), file_path, repair_supply=True)
-            counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
         if supply_coverage_ready(counts):
             return True
         return _backfill_institutional_trend_from_toss(

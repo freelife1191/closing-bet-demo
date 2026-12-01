@@ -48,9 +48,9 @@ def test_kis_normalizes_signed_amounts_and_preserves_shadow_boundary(tmp_path, m
         if method == "POST":
             return response({"access_token": "dummy", "expires_in": 3600})
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "-12", "orgn_ntby_tr_pbmn": "+3"},
-            {"stck_bsop_date": "20261130", "frgn_ntby_tr_pbmn": "", "orgn_ntby_tr_pbmn": "10"},
-            {"stck_bsop_date": "20261202", "frgn_ntby_tr_pbmn": "1", "orgn_ntby_tr_pbmn": "1"},
+            {"stck_bsop_date": "20261201", "frgn_reg_ntby_pbmn": "-12", "orgn_ntby_tr_pbmn": "+3"},
+            {"stck_bsop_date": "20261130", "frgn_reg_ntby_pbmn": "", "orgn_ntby_tr_pbmn": "10"},
+            {"stck_bsop_date": "20261202", "frgn_reg_ntby_pbmn": "1", "orgn_ntby_tr_pbmn": "1"},
         ]})
 
     monkeypatch.setattr(kis_supply.requests.Session, "request", request)
@@ -121,7 +121,7 @@ def test_kis_does_not_publish_unconfirmed_source_before_configured_cutoff(tmp_pa
 def test_kis_rejects_duplicate_and_unverifiable_dates():
     from services.kis_supply import _parse_rows
 
-    template = {"frgn_ntby_tr_pbmn": "-10", "orgn_ntby_tr_pbmn": "0"}
+    template = {"frgn_reg_ntby_pbmn": "-10", "orgn_ntby_tr_pbmn": "0"}
     payload = {"output2": [
         {**template, "stck_bsop_date": "20261201"},
         {**template, "stck_bsop_date": "20261201"},
@@ -234,7 +234,7 @@ def test_backfill_stops_after_recovering_the_minimum_selection_inputs(tmp_path, 
             return response({"access_token": "dummy", "expires_in": 3600})
         queries.append(kwargs["params"]["FID_INPUT_ISCD"])
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": session.replace("-", ""), "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "1"}
+            {"stck_bsop_date": session.replace("-", ""), "frgn_reg_ntby_pbmn": "0", "orgn_ntby_tr_pbmn": "1"}
             for session in dates
         ]})
 
@@ -254,7 +254,7 @@ def test_kis_rejects_values_outside_signed_storage_range_after_scaling(amount, a
     from services.kis_supply import _parse_rows
 
     payload = {"output2": [
-        {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": amount, "orgn_ntby_tr_pbmn": "0"},
+        {"stck_bsop_date": "20261201", "frgn_reg_ntby_pbmn": amount, "orgn_ntby_tr_pbmn": "0"},
     ]}
     rows = _parse_rows(payload, "005930", frozenset({"2026-12-01"}), 1_000_000)
     assert bool(rows) is accepted
@@ -328,7 +328,7 @@ def test_kis_backfill_keeps_rows_from_normal_responses_and_next_run_takes_new_ca
             return response({"access_token": "dummy", "expires_in": 3600})
         queries.append(kwargs["params"]["FID_INPUT_ISCD"])
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": session.replace("-", ""), "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "-3"}
+            {"stck_bsop_date": session.replace("-", ""), "frgn_reg_ntby_pbmn": "0", "orgn_ntby_tr_pbmn": "-3"}
             for session in sessions
         ]})
 
@@ -358,7 +358,7 @@ def test_kis_shadow_reports_missing_ticker_availability_without_publishing(tmp_p
             return response({"access_token": "dummy", "expires_in": 3600})
         ticker = kwargs["params"]["FID_INPUT_ISCD"]
         rows = [] if ticker == "000002" else [
-            {"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "5", "orgn_ntby_tr_pbmn": "0"},
+            {"stck_bsop_date": "20261201", "frgn_reg_ntby_pbmn": "5", "orgn_ntby_tr_pbmn": "0"},
         ]
         return response({"rt_cd": "0", "output2": rows})
 
@@ -407,7 +407,7 @@ _SESSIONS = ["20261125", "20261126", "20261127", "20261130", "20261201"]
     ("test-key", lambda method, _kw: response({}, status=429, headers={"Retry-After": "60"}), "rate_limited", 0),
     ("test-key", _token_then(response({"rt_cd": "0", "output2": []})), "no_valid_rows", 0),
     ("test-key", _token_then(response({"rt_cd": "0", "output2": [
-        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "5"} for day in _SESSIONS]})),
+        {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": "0", "orgn_ntby_tr_pbmn": "5"} for day in _SESSIONS]})),
      "candidates_exhausted", 10),  # 종가 파일이 없어 기준 충족 전 후보가 끝난다. 성공은 valid_rows 로 구분한다
 ])
 def test_kis_outcomes_are_distinguishable_in_diagnostics(tmp_path, monkeypatch, key, handler, reason, valid_rows):
@@ -430,7 +430,7 @@ def test_kis_shadow_compares_unit_sign_and_real_zero_without_writing_rows(tmp_pa
     kis_values = {_SESSIONS[0]: ("0", "0"), _SESSIONS[1]: ("1200", "-300"), _SESSIONS[2]: ("-1200", "-300"),
                   _SESSIONS[3]: ("1200000", "-300000"), _SESSIONS[4]: ("1200", "-300")}
     handler = _token_then(response({"rt_cd": "0", "output2": [
-        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in kis_values.items()]}))
+        {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in kis_values.items()]}))
     rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
     assert rows == []
     sample = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "005930")
@@ -472,11 +472,11 @@ def test_kis_window_only_shortfall_prefers_priced_one_day_gaps_and_second_run_co
         queries.append(kwargs["params"]["FID_INPUT_ISCD"])
         assert kwargs["params"]["FID_INPUT_DATE_1"] == "20261201"
         return response({"rt_cd": "0", "output2": outputs.get(queries[-1], [
-            {"stck_bsop_date": s.replace("-", ""), "frgn_ntby_tr_pbmn": "7", "orgn_ntby_tr_pbmn": "0"}
+            {"stck_bsop_date": s.replace("-", ""), "frgn_reg_ntby_pbmn": "7", "orgn_ntby_tr_pbmn": "0"}
             for s in sessions])})
 
     monkeypatch.setattr(kis_supply.requests.Session, "request", request)
-    # 0회차: 000006 이 자료를 주지 않으면 다음 실행은 같은 조건의 000007 을 먼저 시도한다
+    # 0회차: 000006 이 자료를 주지 않으면 다음 실행은 시도하지 않은 종목을 모두 본 뒤에야 000006 을 다시 부른다
     outputs["000006"] = []
     assert collect_kis_supply(str(tmp_path), "r0", day, tickers, stored, lambda: False) == []
     assert queries == ["000006"]
@@ -484,15 +484,16 @@ def test_kis_window_only_shortfall_prefers_priced_one_day_gaps_and_second_run_co
     queries.clear()
 
     first = collect_kis_supply(str(tmp_path), "r1", day, tickers, stored, lambda: False)
-    assert queries == ["000007", "000006"]
-    assert {(row["ticker"], row["date"]) for row in first} == {("000007", sessions[2]), ("000006", sessions[0])}
+    assert queries == ["000007", "000009"]  # 시도하지 않은 종목을 빠진 날이 적은 순으로
+    assert {(row["ticker"], row["date"]) for row in first} == {
+        ("000007", sessions[2]), ("000009", sessions[0]), ("000009", sessions[1])}
     stored = pd.concat([stored, pd.DataFrame(first)], ignore_index=True)
     middle = supply_coverage(stored, tickers, day, set(priced))
     assert middle["window_complete"] == 7 and not supply_coverage_ready(middle)
 
     queries.clear()
     second = collect_kis_supply(str(tmp_path), "r2", day, tickers, stored, lambda: False)
-    assert queries == ["000009", "000008"]  # 복구된 종목은 다시 부르지 않고, 빠진 날이 적은 종목부터
+    assert queries == ["000008", "000006"]  # 복구된 종목은 다시 부르지 않고, 실패했던 000006 은 마지막
     stored = pd.concat([stored, pd.DataFrame(second)], ignore_index=True)
     after = supply_coverage(stored, tickers, day, set(priced))
     assert after["window_complete"] == 9 and supply_coverage_ready(after)
@@ -516,7 +517,7 @@ def test_kis_shadow_records_whether_response_reaches_missing_past_date(tmp_path,
     existing = pd.DataFrame([{"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "ticker": "000660", "foreign_buy": 1,
                               "inst_buy": 1, "source": "toss"} for d in _SESSIONS[1:]])
     handler = _token_then(response({"rt_cd": "0", "output2": [
-        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "1", "orgn_ntby_tr_pbmn": "1"} for day in _SESSIONS[2:]]}))
+        {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": "1", "orgn_ntby_tr_pbmn": "1"} for day in _SESSIONS[2:]]}))
     rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
     candidate = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "000660")
     # 11/25 하나가 필요한데 응답은 11/27 까지만 닿는다
@@ -553,7 +554,7 @@ def test_kis_shadow_identifies_rounded_million_won_unit_regardless_of_configured
     existing = pd.DataFrame([{"date": day, "ticker": "005930", "foreign_buy": f, "inst_buy": i, "source": "pykrx"}
                              for day, (f, i) in exact.items()])
     handler = _token_then(response({"rt_cd": "0", "output2": [
-        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in raw.items()]}))
+        {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": f, "orgn_ntby_tr_pbmn": i} for day, (f, i) in raw.items()]}))
     rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing, multiplier=multiplier)
     sample = next(details for kind, subject, details in events if kind == "kis_attempt" and subject == "005930")
     # 0·100만 원 미만 행은 어느 배율에도 맞으므로 배율 근거(unit_evidence)에서 뺀다
@@ -572,7 +573,7 @@ def test_kis_shadow_summary_counts_only_candidate_rows(tmp_path, monkeypatch):
     existing = pd.DataFrame([{"date": day, "ticker": "005930", "foreign_buy": 1200, "inst_buy": -300, "source": "pykrx"}
                              for day in days])
     full = response({"rt_cd": "0", "output2": [
-        {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "1200", "orgn_ntby_tr_pbmn": "-300"} for day in _SESSIONS]})
+        {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": "1200", "orgn_ntby_tr_pbmn": "-300"} for day in _SESSIONS]})
     empty = response({"rt_cd": "0", "output2": []})
 
     def handler(method, kwargs):
@@ -610,7 +611,7 @@ def _rounded_case(tmp_path, monkeypatch, mode):
             return response({"access_token": "dummy", "expires_in": 3600})
         ticker = kw["params"]["FID_INPUT_ISCD"]
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": f, "orgn_ntby_tr_pbmn": i}
+            {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": f, "orgn_ntby_tr_pbmn": i}
             for day, (f, i) in zip(_SESSIONS, kis[ticker])]})
 
     return _kis_case(tmp_path, monkeypatch, mode, handler, existing=existing, multiplier="1000000"), existing
@@ -669,7 +670,7 @@ def test_kis_candidate_outcome_separates_recovery_provider_gap_and_unconfirmed(
             return response({"access_token": "dummy", "expires_in": 3600})
         cont, days = next(served)
         return response({"rt_cd": "0", "output2": [
-            {"stck_bsop_date": day, "frgn_ntby_tr_pbmn": "-4", "orgn_ntby_tr_pbmn": "5"} for day in days]},
+            {"stck_bsop_date": day, "frgn_reg_ntby_pbmn": "-4", "orgn_ntby_tr_pbmn": "5"} for day in days]},
             headers={"tr_cont": cont})
 
     rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing)
@@ -745,7 +746,7 @@ def test_kis_zero_amount_is_confirmed_only_when_both_trade_volumes_are_zero(tmp_
             return response({"access_token": "dummy", "expires_in": 3600})
         ticker = kw["params"]["FID_INPUT_ISCD"]
         return response({"rt_cd": "0", "output2": [{
-            "stck_bsop_date": _SESSIONS[2], "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "-3", **volumes[ticker]}]})
+            "stck_bsop_date": _SESSIONS[2], "frgn_reg_ntby_pbmn": "0", "orgn_ntby_tr_pbmn": "-3", **volumes[ticker]}]})
 
     from services import kis_supply
 
@@ -775,11 +776,27 @@ def test_kis_shadow_checks_zero_volume_rule_against_pykrx_real_zero():
         "zero_volume_pairs": 4, "zero_volume_conflict": 1, "real_zero_volume_zero": 3}
 
 
-def test_kis_shadow_compares_registered_foreign_amount_with_pykrx_foreign():
-    """[INFRA-125] 외국인 합계가 어긋날 때 등록 외국인 금액이 pykrx 외국인과 맞는지 같은 표본으로 센다."""
-    from services.kis_supply import _registered_foreign_stats
 
-    compared = [({"date": "d1"}, (3_200_000, 1)), ({"date": "d2"}, (-5_400_000, 1)), ({"date": "d3"}, (9, 1))]
-    records = {"d1": {"frgn_reg_ntby_pbmn": "3"}, "d2": {"frgn_reg_ntby_pbmn": "-4"}, "d3": {}}
-    assert _registered_foreign_stats(compared, records, 1_000_000) == {
-        "foreign_reg_compared": 2, "foreign_reg_fit": 1, "foreign_reg_near": 2}
+def test_kis_foreign_amount_uses_registered_field_matching_pykrx_foreign():
+    """[INFRA-125] pykrx 「외국인」은 기타외국인을 뺀 값이라 KIS 외국인 합계가 아니라 등록 외국인 금액을 쓴다."""
+    from services.kis_supply import _parse_rows
+
+    rows = _parse_rows({"output2": [{"stck_bsop_date": "20261201", "frgn_ntby_tr_pbmn": "9",
+                                     "frgn_reg_ntby_pbmn": "7", "orgn_ntby_tr_pbmn": "-2"}]},
+                       "005930", frozenset({"2026-12-01"}), 1_000_000)
+    assert [(row["foreign_buy"], row["inst_buy"]) for row in rows] == [(7_000_000, -2_000_000)]
+
+
+def test_kis_returned_date_with_unconfirmed_zero_is_unusable_not_page_limit(tmp_path, monkeypatch):
+    """[INFRA-125] 리뷰 재현: 첫 쪽에 필요한 날짜가 있지만 0 을 거래량으로 확정하지 못하면, 다음 쪽이 남아 있어도
+    page_limit(미확인)이 아니라 unusable_amounts 이고 두 번째 쪽을 요청하지 않는다."""
+    (tmp_path / "daily_prices.csv").write_text("date,ticker,close\n2026-12-01,005930,100\n2026-12-01,000660,100\n")
+    existing = pd.DataFrame([{"date": day, "ticker": t, "foreign_buy": 1, "inst_buy": 1, "source": "toss"}
+                             for t in ("005930", "000660") for day in _DAYS if not (t == "000660" and day == _DAYS[1])])
+    handler = _token_then(response({"rt_cd": "0", "output2": [{
+        "stck_bsop_date": _SESSIONS[1], "frgn_reg_ntby_pbmn": "0", "orgn_ntby_tr_pbmn": "4",
+        "frgn_shnu_vol": "10", "frgn_seln_vol": "0"}]}, headers={"tr_cont": "M"}))
+    rows, events = _kis_case(tmp_path, monkeypatch, "shadow", handler, existing=existing, multiplier="1000000")
+    attempt = next(d for kind, subject, d in events if kind == "kis_attempt" and subject == "000660")
+    assert (attempt["outcome"], attempt["requests"], attempt["returned_wanted"]) == ("unusable_amounts", 1, 1)
+

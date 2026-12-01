@@ -2644,6 +2644,21 @@ def test_kis_rows_fill_supply_gaps_through_existing_locked_csv_merge(monkeypatch
     assert rows.loc["2026-09-22", "source"] == "kis_exact"
 
 
+
+def test_kis_rows_received_before_user_stop_are_saved(monkeypatch, tmp_path):
+    """[INFRA-125] 리뷰 지적: 중단 전에 받은 검증 행은 저장한다(시도 이력만 남고 행이 버려지지 않게)."""
+    def kis(*_args):
+        init_data.shared_state.STOP_REQUESTED = True  # KIS 수집 도중 사용자가 중단했다
+        return [{"date": "2026-09-22", "ticker": "000001", "foreign_buy": 0, "inst_buy": -42, "source": "kis_exact"}]
+
+    monkeypatch.setattr(init_data, "collect_kis_supply", kis)
+    monkeypatch.setattr(init_data, "_backfill_institutional_trend_from_toss",
+                        lambda **_: pytest.fail("중단 뒤에는 Toss 를 부르지 않는다"))
+    result, path = _run_trend_with_fake_krx(monkeypatch, tmp_path, lambda: None, toss_rows=[])
+    saved = pd.read_csv(path, dtype={"ticker": str})
+    assert result is False
+    assert saved.loc[saved["ticker"].eq("000001") & saved["date"].eq("2026-09-22"), "inst_buy"].tolist() == [-42]
+
 def _trend_with_real_prices(monkeypatch, tmp_path, *, priced, stocks=("000001", "000002")):
     """create_institutional_trend 의 실제 종가 판정 배선. pykrx 가 다섯 거래일을 모두 준다."""
     from services.update_diagnostics import diagnostic_run, supply_failure_coverage, supply_failure_reason
