@@ -12,7 +12,9 @@ Codex 응답은 생성이 끝난 뒤 기존 대화 스트림으로 전달됩니�
 
 ## systemd 사용자 서비스로 운영하는 경우
 
-`closing-bet-backend.service`와 `closing-bet-frontend.service`가 사용하는 체크아웃에서 최신 소스와 필요한 의존성을 먼저 준비한 뒤 `./restart_prod.sh`를 실행합니다. 이 스크립트는 프런트엔드를 중지하고 Next.js 운영 빌드를 새로 만든 뒤 두 서비스를 재시작합니다. 빌드 동안 프런트엔드는 내려가며, 실패하면 두 서비스의 재시작을 건너뜁니다. 이 경우 프런트엔드는 중지된 상태이므로 `logs/frontend.log`에서 오류를 해결한 뒤 스크립트를 다시 실행합니다.
+두 사용자 유닛이 사용하는 체크아웃에 최신 소스를 반영한 뒤 `./restart_prod.sh`를 실행합니다. 두 서비스를 중지하고 `scripts/sync_dependencies.sh`로 Python 가상환경과 Python·Node 의존성을 준비한 뒤 Next.js 운영 빌드를 생성합니다. 백엔드를 먼저 시작해 `/api/kr/market-gate` 응답을 확인한 뒤 프런트엔드를 시작합니다. 준비 확인에 쓰는 포트는 루트 `.env`의 `FLASK_PORT`, `FRONTEND_PORT`와 유닛 설정을 일치시켜야 합니다.
+
+systemd 유닛의 `ExecStart`는 해당 체크아웃의 `venv/bin/gunicorn flask_app:app`과 `node scripts/run-next.js start`를 사용해야 합니다. 백엔드 실행 옵션은 `restart_all.sh`의 Gunicorn 명령을 참고합니다. 의존성 설치 또는 빌드가 실패하면 두 서비스는 중지된 상태로 남습니다. 빌드 오류는 `logs/frontend.log`, 기동 오류는 `journalctl --user -u <서비스명>`에서 확인한 뒤 다시 실행합니다.
 
 ## 저장소 스크립트로 직접 운영하는 경우
 

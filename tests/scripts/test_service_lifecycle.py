@@ -325,26 +325,43 @@ def test_code_and_scripts_never_name_the_production_domain() -> None:
 @pytest.mark.parametrize(
     ("fail_at", "expected"),
     [
-        ("", ["stop", "build", "restart"]),
+        ("", ["stop", "sync", "build", "start-backend", "probe-backend", "start-frontend", "probe-frontend", "probe-backend"]),
         ("stop", ["stop"]),
-        ("build", ["stop", "build"]),
-        ("restart", ["stop", "build", "restart"]),
+        ("sync", ["stop", "sync"]),
+        ("build", ["stop", "sync", "build"]),
+        ("start-backend", ["stop", "sync", "build", "start-backend"]),
+        ("probe-backend", ["stop", "sync", "build", "start-backend", "probe-backend"]),
+        ("probe-frontend", ["stop", "sync", "build", "start-backend", "probe-backend", "start-frontend", "probe-frontend"]),
     ],
 )
-def test_systemd_restart_builds_production_frontend_before_starting_services(
+def test_systemd_restart_prepares_and_checks_both_services(
     tmp_path: Path, fail_at: str, expected: list[str],
 ) -> None:
     project = _fixture(tmp_path)
     shutil.copy2(ROOT / "restart_prod.sh", project / "restart_prod.sh")
     trace = tmp_path / "trace"
+    (project / ".env").write_text(
+        "FLASK_HOST=127.0.0.1\nFLASK_PORT=15501\nFRONTEND_PORT=13500\n", encoding="utf-8",
+    )
+    (project / "scripts" / "sync_dependencies.sh").write_text(
+        'echo sync >> "$TRACE"\n[ "$FAIL_AT" != sync ] || exit 17\n', encoding="utf-8",
+    )
     _command(project, "systemctl", """
 import os, sys
 assert sys.argv[1] == '--user'
 action = sys.argv[2]
-assert sys.argv[3:] == (
-    ['closing-bet-frontend.service'] if action == 'stop' else
-    ['closing-bet-backend.service', 'closing-bet-frontend.service']
-)
+units = sys.argv[3:]
+assert action in ('stop', 'start', 'is-active')
+if action == 'stop':
+    assert units == ['closing-bet-frontend.service', 'closing-bet-backend.service']
+else:
+    unit = units[-1]
+    assert unit in ('closing-bet-backend.service', 'closing-bet-frontend.service')
+    service = unit.split('-')[-1].split('.')[0]
+    if action == 'is-active':
+        assert units == ['--quiet', unit]
+        sys.exit(os.environ['FAIL_AT'] == f'probe-{service}')
+    action = f'start-{service}'
 with open(os.environ['TRACE'], 'a') as trace:
     trace.write(action + '\\n')
 sys.exit(17 if action == os.environ['FAIL_AT'] else 0)
@@ -358,11 +375,26 @@ with open(os.environ['TRACE'], 'a') as trace:
     trace.write('build\\n')
 sys.exit(17 if os.environ['FAIL_AT'] == 'build' else 0)
 """)
+    _command(project, "probe-python", """
+import os, sys
+_, _, service, url = sys.argv
+assert url == {
+    'backend': 'http://127.0.0.1:15501/api/kr/market-gate',
+    'frontend': 'http://127.0.0.1:13500/',
+}[service]
+action = f'probe-{service}'
+with open(os.environ['TRACE'], 'a') as trace:
+    trace.write(action + '\\n')
+sys.exit(action == os.environ['FAIL_AT'])
+""")
+    venv_bin = project / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    shutil.copy2(project / "bin" / "probe-python", venv_bin / "python")
     result = subprocess.run(
         ["bash", str(project / "restart_prod.sh")], cwd=tmp_path,
         env={**os.environ, "PATH": f"{project / 'bin'}:{os.environ['PATH']}",
              "TRACE": str(trace), "PROJECT": str(project), "FAIL_AT": fail_at},
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=10,
     )
     assert trace.read_text().splitlines() == expected
-    assert result.returncode == (17 if fail_at else 0)
+    assert result.returncode == (1 if fail_at.startswith("probe") else 17 if fail_at else 0)
