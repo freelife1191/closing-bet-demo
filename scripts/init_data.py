@@ -388,6 +388,7 @@ def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetim
         return []
 
     rows = []
+    future_rows = 0
     for item in details:
         if not isinstance(item, dict):
             continue
@@ -404,6 +405,7 @@ def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetim
             continue
 
         if row_dt.date() > expected_latest_dt.date():
+            future_rows += 1
             continue
 
         # [INFRA-095] 빈 종가·순매수 수량을 0 으로 채우지 않고 그 행을 버린다. 실제 0 수량은 저장한다
@@ -429,7 +431,8 @@ def _collect_toss_trend_rows_for_ticker(ticker: str, expected_latest_dt: datetim
             }
         )
 
-    if details and not rows:
+    # 기준일 이후 행뿐이면 기준일까지의 자료가 없는 빈 응답(no_data)이고, 그 밖에 읽은 행이 없으면 파싱 실패다
+    if details and not rows and future_rows < len(details):
         collector.last_request_outcome = "parse_error"
     return rows
 
@@ -1052,7 +1055,8 @@ def _merge_save_csv(new_df: pd.DataFrame, file_path: str, *, repair_supply: bool
             if not existing_df.empty:
                 keys = pd.MultiIndex.from_frame(valid_new[["date", "ticker"]])
                 existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
-                valid_existing = valid_supply_amounts(existing_df)
+                # 같은 키가 중복된 행은 선정 단계가 결측으로 보므로 유효한 대체 행이 있으면 바꾼다
+                valid_existing = valid_supply_amounts(existing_df) & ~existing_df.duplicated(["date", "ticker"], keep=False)
                 existing_df = existing_df.loc[valid_existing | ~existing_keys.isin(keys)]
                 existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
                 valid_new = valid_new.loc[~pd.MultiIndex.from_frame(valid_new[["date", "ticker"]]).isin(existing_keys)]
@@ -1525,6 +1529,12 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         priced = valid_price_tickers(load_csv_file(data_dir, "daily_prices.csv", deep_copy=False), watch_tickers, target_day)
         counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
         record_update_events(data_dir, diagnostic_id, target_day, [("supply_coverage", "pykrx_merged", counts)])
+        if counts["priced"] < counts["required"]:
+            # [INFRA-123] 기준일 종가가 모자라면 어떤 보강으로도 5거래일 기준을 채울 수 없다.
+            # 결과가 정해진 실행에 공급자 요청 한도를 쓰면 종가 복구 뒤 재실행이 요청 제한에 걸릴 수 있다
+            set_supply_failure("supply_prices_missing", counts)
+            log(f"수급 보강 생략: {target_day} 유효 종가 {counts['priced']}/{counts['expected']}, 기준 {counts['required']}", "WARNING")
+            return False
         kis_rows = collect_kis_supply(
             os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
             lambda: shared_state.STOP_REQUESTED,

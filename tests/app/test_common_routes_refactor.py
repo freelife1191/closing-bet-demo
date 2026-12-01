@@ -403,3 +403,23 @@ def test_log_event_preserves_request_parse_error(body, content_type, expected, c
     assert response.status_code == expected
     assert "Internal Server Error" not in response.get_data(as_text=True)
     assert not any(record.levelname == "ERROR" for record in caplog.records)
+
+
+def test_failed_supply_reason_and_coverage_reach_update_status_api(monkeypatch):
+    """[INFRA-123] 파이프라인의 실패 사유·수치가 라우트 배선을 거쳐 상태 파일과 폴링 응답에 남는다."""
+    coverage = {"target_valid": 1706, "window_complete": 1664, "required": 1797, "expected": 1996, "priced": 1990}
+
+    def fake_pipeline(**kwargs):
+        kwargs["update_item_status"]("Institutional Trend", "running")
+        kwargs["update_failed_item"]("Institutional Trend", "supply_provider_errors", coverage)
+        kwargs["update_failed_item"]("VCP Signals", "blocked_supply")
+        kwargs["finish_update"]()
+
+    monkeypatch.setattr(common, "run_background_update_pipeline", fake_pipeline)
+    assert common.start_update(["Institutional Trend", "VCP Signals"]) is not False
+    common.run_background_update(None, ["Institutional Trend", "VCP Signals"])
+
+    items = {item["name"]: item for item in _create_client().get("/api/system/update-status").get_json()["items"]}
+    assert items["Institutional Trend"]["reason"] == "supply_provider_errors"
+    assert items["Institutional Trend"]["coverage"] == coverage
+    assert items["VCP Signals"]["reason"] == "blocked_supply" and "coverage" not in items["VCP Signals"]

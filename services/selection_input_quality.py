@@ -82,7 +82,9 @@ def selection_supply_window(trade_date: str, *, roll_back_closed: bool = False) 
 
 def _normalize_tickers(values: pd.Series) -> pd.Series:
     # 빈 칸이 섞여 float 로 읽힌 코드(5930.0)도 같은 종목으로 본다
-    return values.astype("string").str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+    # 공백뿐인 코드는 결측이다(zfill 이 000000 으로 만들지 않게 한다)
+    tickers = values.astype("string").str.strip().replace("", pd.NA)
+    return tickers.str.replace(r"\.0$", "", regex=True).str.zfill(6)
 
 
 def selection_universe(values) -> set[str]:

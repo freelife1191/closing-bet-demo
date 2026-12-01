@@ -79,12 +79,12 @@ interface SupplyCoverage {
 }
 
 function formatCount(value?: number): string {
-  return typeof value === 'number' ? value.toLocaleString() : '-';
+  return typeof value === 'number' ? value.toLocaleString('ko-KR') : '-';
 }
 
 const UPDATE_REASONS: Record<string, string> = {
   supply_coverage_shortfall: '기준일 수급 또는 유효 종가 종목의 5거래일 수급이 수집 기준에 미달했습니다.',
-  supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 수급이 부족합니다.',
+  supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 또는 5거래일 수급이 부족합니다.',
   supply_provider_errors: '공급자 오류가 연속 발생해 보완 수집을 중단했습니다.',
   supply_universe_empty: '대상 종목 목록이 비어 있어 수급 기준을 판정할 수 없습니다. 종목 목록을 먼저 수집하세요.',
   supply_prices_missing: '기준일 유효 종가 종목이 부족해 5거래일 수급 기준을 충족할 수 없습니다. 일별 주가의 기준일 자료를 확인하세요.',

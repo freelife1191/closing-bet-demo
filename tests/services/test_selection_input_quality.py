@@ -78,3 +78,11 @@ def test_late_reanalysis_cannot_replace_a_new_report(tmp_path):
 
     assert persist_reanalyze_payload(latest, old) is False
     assert latest.read_bytes() == current
+
+
+def test_selection_universe_normalizes_codes_and_drops_blank_and_market_etf():
+    """[INFRA-123] 수집·선정 단계가 같은 종목 집합을 쓴다. 공백뿐인 코드는 000000 이 아니라 결측이다."""
+    from services.selection_input_quality import selection_universe
+
+    values = pd.Series(["5930", " 000660 ", "   ", "", None, 35720.0, "069500", "12345X7", "0001A0"], dtype=object)
+    assert selection_universe(values) == {"005930", "000660", "035720", "0001A0"}

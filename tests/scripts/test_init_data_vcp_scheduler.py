@@ -1428,6 +1428,42 @@ def test_toss_backfill_repairs_invalid_row_but_preserves_valid_zero(monkeypatch,
     assert _saved_rows_on(path, "2026-11-30") == [("000660", 0, 0), ("005930", 50, 60)]
 
 
+def test_toss_backfill_replaces_duplicated_existing_rows_with_one_valid_row(monkeypatch, tmp_path):
+    """[INFRA-123] 중복 키는 선정 단계가 결측으로 본다. 대체 행을 버리면 그 종목을 매 실행 다시 요청한다."""
+    path = tmp_path / "supply.csv"
+    path.write_text(
+        "date,ticker,foreign_buy,inst_buy\n"
+        "2026-11-30,000002,3,4\n"
+        "2026-11-30,000002,5,6\n"
+        "2026-11-30,000001,0,0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    monkeypatch.setattr(init_data, "_collect_toss_trend_rows_for_ticker", lambda ticker, *_: [
+        {"date": "2026-11-30", "ticker": ticker, "foreign_buy": 50, "inst_buy": 60, "source": "toss"}
+    ])
+    init_data._backfill_institutional_trend_from_toss(
+        tickers_set={"000001", "000002"}, file_path=str(path), expected_latest_dt=datetime.datetime(2026, 11, 30),
+    )
+    assert _saved_rows_on(path, "2026-11-30") == [("000001", 0, 0), ("000002", 50, 60)]
+
+
+@pytest.mark.parametrize("details,outcome", [
+    ([{"baseDate": "2026-12-02", "close": 1000, "netForeignerBuyVolume": 1, "netInstitutionBuyVolume": 1}], "ok"),
+    ([{"baseDate": "2026-12-01", "close": None, "netForeignerBuyVolume": 1, "netInstitutionBuyVolume": 1}],
+     "parse_error"),
+    ([{"close": 1000}], "parse_error"),
+    (["not-a-row"], "parse_error"),
+])
+def test_toss_rows_after_target_day_only_are_empty_not_parse_error(monkeypatch, details, outcome):
+    """[INFRA-123] 기준일 이후 행뿐인 응답은 빈 응답이다. 호출부가 ok 를 no_data 로 기록한다."""
+    collector = types.SimpleNamespace(last_request_outcome="ok",
+                                      get_investor_trend=lambda code, days=5: {"details": details})
+    assert init_data._collect_toss_trend_rows_for_ticker("000001", datetime.datetime(2026, 12, 1), collector) == []
+    assert collector.last_request_outcome == outcome
+
+
 def test_toss_backfill_coverage_counts_existing_valid_rows_and_excludes_duplicates(monkeypatch, tmp_path):
     path = tmp_path / "supply.csv"
     path.write_text(
@@ -2629,6 +2665,15 @@ def test_missing_target_day_prices_is_reported_as_price_cause_without_provider_c
     assert result is False
     assert reason == "supply_prices_missing"
     assert coverage == {"target_valid": 2, "window_complete": 0, "required": 2, "expected": 2, "priced": 0}
+
+
+def test_missing_prices_skip_kis_and_toss_even_when_target_day_is_short(monkeypatch, tmp_path):
+    """[INFRA-123] 종가가 기준보다 적으면 성공할 수 없으므로 공급자 요청 한도를 쓰지 않는다."""
+    monkeypatch.setattr(init_data, "collect_kis_supply", lambda *_a, **_k: pytest.fail("KIS 를 부르면 안 된다"))
+    result, reason, coverage = _trend_with_real_prices(
+        monkeypatch, tmp_path, priced=False, stocks=("000001", "000002", "000003"))
+    assert result is False and reason == "supply_prices_missing"
+    assert coverage == {"target_valid": 2, "window_complete": 0, "required": 3, "expected": 3, "priced": 0}
 
 
 def test_leftover_cooldown_without_candidates_is_not_reported_as_provider_cooldown(monkeypatch, tmp_path):

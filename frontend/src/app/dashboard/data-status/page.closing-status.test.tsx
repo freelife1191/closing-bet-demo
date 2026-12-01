@@ -161,3 +161,20 @@ it('최근 수동 실행의 성공, 직접 실패, 보류를 카드에 각각 �
   expect(screen.getByText('실행 보류')).toBeInTheDocument();
   expect(screen.getByText('기관·외국인 수급 수집 실패로 실행하지 않았습니다.')).toBeInTheDocument();
 });
+
+it('수급 수치 일부가 빠진 상태 파일도 화면을 깨뜨리지 않고 빈 값을 표시한다', async () => {
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: [{ name: 'Institutional Trend', path: 'x', exists: true, size: '1 KB', rowCount: 1 }],
+        update_status: { isRunning: false } }
+    : { isRunning: false, items: [
+      { name: 'Institutional Trend', status: 'error', reason: 'supply_universe_empty', coverage: { required: 0 } },
+    ] });
+
+  render(<DataStatusPage />);
+  expect(await screen.findByText('대상 종목 목록이 비어 있어 수급 기준을 판정할 수 없습니다. 종목 목록을 먼저 수집하세요.'))
+    .toBeInTheDocument();
+  expect(screen.getByText('당일 수급 -/-')).toBeInTheDocument();
+  expect(screen.getByText('유효 종가 5거래일 수급 -/-')).toBeInTheDocument();
+  expect(screen.getByText('기준 0')).toBeInTheDocument();
+  expect(screen.queryByText(/유효 종가 종목/)).toBeNull();
+});
