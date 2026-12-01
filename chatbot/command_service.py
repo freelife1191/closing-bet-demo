@@ -18,25 +18,7 @@ _RESERVED_MEMORY_KEYS = {"user_profile"}
 
 def clear_current_session_messages(bot: Any, session_id: Optional[str]) -> bool:
     """현재 세션 메시지를 비운다."""
-    if not session_id:
-        return False
-
-    session = bot.history.get_session(session_id)
-    if not session:
-        return False
-
-    session["messages"] = []
-    session["updated_at"] = datetime.now().isoformat()
-
-    if hasattr(bot.history, "_mark_session_changed"):
-        bot.history._mark_session_changed(session_id)
-    if hasattr(bot.history, "_invalidate_message_cache"):
-        bot.history._invalidate_message_cache(session_id)
-    if hasattr(bot.history, "_invalidate_session_list_cache"):
-        bot.history._invalidate_session_list_cache()
-    if hasattr(bot.history, "_save"):
-        bot.history._save()
-    return True
+    return bool(session_id and bot.history.clear_session_messages(session_id))
 
 
 def handle_clear_command(
@@ -95,16 +77,17 @@ def handle_model_command(bot: Any, parts: list[str], session_id: Optional[str]) 
         return f"⚠️ 지원하지 않는 모델입니다: `{target}`\n사용 가능: {models}"
 
     if session_id:
-        session = bot.history.get_session(session_id)
-        if session is not None:
-            session["model"] = target
-            session["updated_at"] = datetime.now().isoformat()
-            if hasattr(bot.history, "_mark_session_changed"):
-                bot.history._mark_session_changed(session_id)
-            if hasattr(bot.history, "_invalidate_session_list_cache"):
-                bot.history._invalidate_session_list_cache()
-            if hasattr(bot.history, "_save"):
-                bot.history._save()
+        with bot.history.write_guard():
+            session = bot.history.get_session(session_id)
+            if session is not None:
+                session["model"] = target
+                session["updated_at"] = datetime.now().isoformat()
+                if hasattr(bot.history, "_mark_session_changed"):
+                    bot.history._mark_session_changed(session_id)
+                if hasattr(bot.history, "_invalidate_session_list_cache"):
+                    bot.history._invalidate_session_list_cache()
+                if hasattr(bot.history, "_save"):
+                    bot.history._save()
 
     return f"✅ 모델이 `{target}`로 변경되었습니다."
 

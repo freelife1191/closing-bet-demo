@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -19,6 +20,12 @@ from .storage_history_helpers import atomic_write_json
 
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HistorySnapshot:
+    generation: str
+    messages: list[dict[str, Any]]
 
 
 def _path_signature(path: Path) -> tuple[int, int, int] | None:

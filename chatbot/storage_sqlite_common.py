@@ -67,20 +67,15 @@ def _ensure_chatbot_sessions_columns(
     logger: logging.Logger,
 ) -> None:
     columns = _load_table_columns(cursor, "chatbot_sessions")
-    if "messages_hash" in columns:
-        return
-
-    try:
-        cursor.execute(
-            """
-            ALTER TABLE chatbot_sessions
-            ADD COLUMN messages_hash TEXT NOT NULL DEFAULT ''
-            """
-        )
-    except sqlite3.OperationalError as error:
-        if not _is_duplicate_column_error(error):
-            logger.error(f"Failed to migrate chatbot_sessions.messages_hash: {error}")
-            raise
+    for column in ("messages_hash", "history_generation"):
+        if column in columns:
+            continue
+        try:
+            cursor.execute(f"ALTER TABLE chatbot_sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as error:
+            if not _is_duplicate_column_error(error):
+                logger.error("Failed to migrate chatbot_sessions.%s: %s", column, error)
+                raise
 
 
 def _drop_redundant_chatbot_messages_index(
@@ -174,7 +169,8 @@ def ensure_chatbot_storage_schema(
                     updated_at TEXT NOT NULL,
                     model_name TEXT NOT NULL,
                     owner_id TEXT,
-                    messages_hash TEXT NOT NULL DEFAULT ''
+                    messages_hash TEXT NOT NULL DEFAULT '',
+                    history_generation TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS chatbot_messages (
                     session_id TEXT NOT NULL,

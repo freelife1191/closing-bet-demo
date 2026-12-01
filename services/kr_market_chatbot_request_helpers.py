@@ -60,30 +60,28 @@ def handle_chatbot_history_request(
     if method == "GET":
         if not session_id:
             return 200, {"history": []}
-        if not bot.history.is_session_accessible(session_id, owner_id):
+        snapshot = bot.history.get_owned_history(session_id, owner_id)
+        if snapshot is None:
             return 404, {"error": "Session not found"}
-        return 200, {"history": bot.history.get_messages(session_id)}
+        return 200, {"history": snapshot.messages}
 
     if not session_id:
         return 400, {"error": "Missing session_id"}
 
-    # 없는 세션과 남의 세션을 같은 404 로 응답해 세션 ID 의 존재 여부를 감춘다.
-    # 인덱스 형식 검사보다 먼저 두어야 남의 세션에 대해 400 과 404 가 갈리지 않는다.
-    if not bot.history.is_session_accessible(session_id, owner_id):
-        return 404, {"error": "Session not found"}
-
-    if msg_index_str is None:
-        bot.history.delete_session(session_id)
-        return 200, {"status": "deleted session"}
-
-    try:
-        msg_index = int(msg_index_str)
-    except ValueError:
-        return 400, {"error": "Invalid index format"}
-
-    success = bot.history.delete_message(session_id, msg_index)
-    if success:
-        return 200, {"status": "deleted message"}
+    with bot.history.write_guard():
+        # 소유권 판정부터 삭제 저장까지 다른 워커가 세션을 변경하지 못하게 한다.
+        if not bot.history.is_session_accessible(session_id, owner_id):
+            return 404, {"error": "Session not found"}
+        if msg_index_str is None:
+            if bot.history.delete_session(session_id):
+                return 200, {"status": "deleted session"}
+            return 409, {"error": "세션 삭제를 저장하지 못했습니다."}
+        try:
+            msg_index = int(msg_index_str)
+        except ValueError:
+            return 400, {"error": "Invalid index format"}
+        if bot.history.delete_message(session_id, msg_index):
+            return 200, {"status": "deleted message"}
     return 404, {"error": "Message not found"}
 
 

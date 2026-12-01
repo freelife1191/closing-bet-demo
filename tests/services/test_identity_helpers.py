@@ -29,12 +29,22 @@ def _sign(
     *,
     method: str = "GET",
     path: str = "/api/protected",
+    version: str = "v2",
 ) -> str:
     encoded = base64.urlsafe_b64encode(email.encode("utf-8")).decode("ascii").rstrip("=")
     encoded_path = base64.urlsafe_b64encode(path.encode("utf-8")).decode("ascii").rstrip("=")
-    payload = f"v2.{encoded}.{exp}.{method.upper()}.{encoded_path}"
+    payload = f"{version}.{encoded}.{exp}.{method.upper()}.{encoded_path}"
     mac = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"v2.{encoded}.{exp}.{mac}"
+    return f"{version}.{encoded}.{exp}.{mac}"
+
+
+def test_plan_subject_does_not_cross_the_existing_email_identity_boundary(monkeypatch):
+    monkeypatch.setenv('INTERNAL_IDENTITY_SECRET', SECRET)
+    args = dict(now=1_900, method='GET', path='/api/protected')
+    subject = _sign('google:verified-id', 2_000, version='v3')
+    assert verify_identity_header(subject, subject=True, **args) == 'google:verified-id'
+    assert verify_identity_header(subject, **args) is None
+    assert verify_identity_header(_sign('reader@example.com', 2_000), subject=True, **args) is None
 
 
 def test_valid_signature_returns_email(monkeypatch):

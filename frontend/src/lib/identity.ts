@@ -14,12 +14,13 @@ export function signIdentity(
   secret: string,
   expiresAt: number,
   method: string,
-  path: string
+  path: string,
+  version: 'v2' | 'v3' = 'v2',
 ): string {
   // Buffer 의 base64url 은 패딩을 붙이지 않는다. 파이썬 쪽은 디코딩 전에 패딩을 채운다.
   const encoded = Buffer.from(email, 'utf8').toString('base64url');
   const encodedPath = Buffer.from(path, 'utf8').toString('base64url');
-  const payload = `v2.${encoded}.${expiresAt}.${method.toUpperCase()}.${encodedPath}`;
+  const payload = `${version}.${encoded}.${expiresAt}.${method.toUpperCase()}.${encodedPath}`;
   const mac = createHmac('sha256', secret).update(payload).digest('hex');
-  return `v2.${encoded}.${expiresAt}.${mac}`;
+  return `${version}.${encoded}.${expiresAt}.${mac}`;
 }

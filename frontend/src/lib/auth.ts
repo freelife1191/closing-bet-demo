@@ -46,6 +46,10 @@ export const authOptions: NextAuthOptions = {
       : []),
   ],
   callbacks: {
+    async jwt({ token, account }) {
+      if (account) token.appProvider = account.provider;
+      return token;
+    },
     async session({ session, token }) {
       // 세선에 사용자 ID 등 추가 정보 포함 가능
       return session

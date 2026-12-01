@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Optional, Tuple
 
+from .runtime_setup_service import close_request_resource
 from .storage_history_helpers import is_session_accessible_by_owner
 
 
+logger = logging.getLogger(__name__)
 _EPHEMERAL_COMMANDS = {"/status", "/help"}
 
 
@@ -72,31 +75,27 @@ def ensure_session_access(
         )
 
     session = history.get_session(session_id)
-    if session is None:
-        return history.create_session(
-            model_name=target_model_name,
-            save_immediate=save_immediate,
-            owner_id=owner_id,
-            session_id=session_id,
-        )
+    if session is not None and is_session_accessible_by_owner(session, owner_id) and (
+        not owner_id or session.get("owner_id") is not None
+    ):
+        return session_id
 
-    if not is_session_accessible_by_owner(session, owner_id):
-        new_session_id = history.create_session(
-            model_name=target_model_name,
-            save_immediate=save_immediate,
-            owner_id=owner_id,
-        )
-        logger.warning(
-            "Session owner mismatch detected; created new session (old=%s, new=%s, old_owner=%s, new_owner=%s)",
-            session_id,
-            new_session_id,
-            session.get("owner_id"),
-            owner_id,
-        )
-        return new_session_id
+    with history.write_guard():
+        session = history.get_session(session_id)
+        if session is None:
+            return history.create_session(
+                model_name=target_model_name, save_immediate=save_immediate,
+                owner_id=owner_id, session_id=session_id,
+            )
+        if is_session_accessible_by_owner(session, owner_id):
+            _assign_owner_if_empty(history, session, session_id, owner_id)
+            return session_id
 
-    _assign_owner_if_empty(history, session, session_id, owner_id)
-    return session_id
+    new_session_id = history.create_session(
+        model_name=target_model_name, save_immediate=save_immediate, owner_id=owner_id,
+    )
+    logger.warning("Session owner mismatch detected; created new session (old=%s, new=%s)", session_id, new_session_id)
+    return new_session_id
 
 
 def prepare_chat_request(
@@ -112,6 +111,8 @@ def prepare_chat_request(
     files: Optional[list],
     api_key: Optional[str],
     owner_id: Optional[str],
+    *,
+    owns_client: bool = False,
 ) -> Tuple[Optional[Any], str, Optional[str], Optional[str], Optional[str]]:
     """
     채팅 요청의 공통 사전 처리.
@@ -121,25 +122,31 @@ def prepare_chat_request(
     """
     active_client, client_error = resolve_active_client(api_key)
     if client_error:
+        if owns_client:
+            close_request_resource(active_client, logger)
         return None, "", client_error, None, None
 
-    ephemeral = is_ephemeral_command(user_message, files)
-    resolved_session_id = ensure_session_access_fn(
-        session_id,
-        target_model_name,
-        ephemeral,
-        owner_id,
-    )
+    try:
+        ephemeral = is_ephemeral_command(user_message, files)
+        resolved_session_id = ensure_session_access_fn(
+            session_id,
+            target_model_name,
+            ephemeral,
+            owner_id,
+        )
 
-    # 명령 실행에도 소유자를 넘긴다. `/clear all` 이 요청자 자신의 대화만 지우려면
-    # 여기가 유일한 전달 경로다.
-    handled, command_response, command_error = execute_command(
-        user_message,
-        resolved_session_id,
-        files,
-        ephemeral,
-        owner_id,
-    )
+        handled, command_response, command_error = execute_command(
+            user_message,
+            resolved_session_id,
+            files,
+            ephemeral,
+            owner_id,
+        )
+    except Exception:
+        # 준비 실패 시 호출자의 정리 구간까지 클라이언트가 전달되지 않는다.
+        if owns_client:
+            close_request_resource(active_client, logger)
+        raise
     if handled:
         return active_client, resolved_session_id, None, command_response, command_error
 

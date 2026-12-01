@@ -20,6 +20,12 @@ from chatbot.session_access import (
 
 
 class _FakeHistory:
+    @staticmethod
+    def write_guard():
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     def __init__(self):
         self.sessions = {}
         self._counter = 0

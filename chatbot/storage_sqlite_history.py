@@ -59,19 +59,21 @@ def _upsert_session_metadata_cursor(
     model_name: str,
     owner_id: Any,
     messages_hash: str,
+    history_generation: str,
 ) -> None:
     cursor.execute(
         """
         INSERT INTO chatbot_sessions (
-            session_id, title, created_at, updated_at, model_name, owner_id, messages_hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            session_id, title, created_at, updated_at, model_name, owner_id, messages_hash, history_generation
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
             title=excluded.title,
             created_at=excluded.created_at,
             updated_at=excluded.updated_at,
             model_name=excluded.model_name,
             owner_id=excluded.owner_id,
-            messages_hash=excluded.messages_hash
+            messages_hash=excluded.messages_hash,
+            history_generation=excluded.history_generation
         WHERE
             chatbot_sessions.title IS NOT excluded.title
             OR chatbot_sessions.created_at IS NOT excluded.created_at
@@ -79,8 +81,9 @@ def _upsert_session_metadata_cursor(
             OR chatbot_sessions.model_name IS NOT excluded.model_name
             OR chatbot_sessions.owner_id IS NOT excluded.owner_id
             OR chatbot_sessions.messages_hash IS NOT excluded.messages_hash
+            OR chatbot_sessions.history_generation IS NOT excluded.history_generation
         """,
-        (session_id, title, created_at, updated_at, model_name, owner_id, messages_hash),
+        (session_id, title, created_at, updated_at, model_name, owner_id, messages_hash, history_generation),
     )
 
 
@@ -299,10 +302,10 @@ def _load_existing_session_metadata_cursor(
     *,
     cursor: sqlite3.Cursor,
     session_id: str,
-) -> tuple[str, str, str, str, str | None, str] | None:
+) -> tuple[str, str, str, str, str | None, str, str] | None:
     row = cursor.execute(
         """
-        SELECT title, created_at, updated_at, model_name, owner_id, messages_hash
+        SELECT title, created_at, updated_at, model_name, owner_id, messages_hash, history_generation
         FROM chatbot_sessions
         WHERE session_id = ?
         """,
@@ -317,6 +320,7 @@ def _load_existing_session_metadata_cursor(
         str(row[3]),
         _normalize_owner_id(row[4]),
         str(row[5] or ""),
+        str(row[6] or ""),
     )
 
 
@@ -339,10 +343,12 @@ def load_history_sessions_from_sqlite(
                 read_only=True,
             ) as conn:
                 conn.row_factory = sqlite3.Row
+                # 세션 목록과 메시지가 같은 커밋을 읽도록 한다.
+                conn.execute("BEGIN")
 
                 session_rows = conn.execute(
                     """
-                    SELECT session_id, title, created_at, updated_at, model_name, owner_id
+                    SELECT session_id, title, created_at, updated_at, model_name, owner_id, history_generation
                     FROM chatbot_sessions
                     ORDER BY updated_at DESC, session_id ASC
                     """
@@ -360,6 +366,8 @@ def load_history_sessions_from_sqlite(
                         "model": row["model_name"],
                         "owner_id": row["owner_id"],
                     }
+                    if row["history_generation"]:
+                        sessions[session_id]["history_generation"] = row["history_generation"]
 
                 if not sessions:
                     return {}
@@ -408,6 +416,7 @@ def _upsert_history_session_with_messages_delta_cursor(
     updated_at = str(raw_session.get("updated_at") or created_at)
     model_name = str(raw_session.get("model") or "gemini-3.7-flash")
     owner_id = raw_session.get("owner_id")
+    history_generation = str(raw_session.get("history_generation") or "")
     message_rows = _build_message_rows(raw_session.get("messages", []), updated_at)
     messages_hash = _message_rows_hash(message_rows)
     normalized_owner_id = _normalize_owner_id(owner_id)
@@ -425,6 +434,7 @@ def _upsert_history_session_with_messages_delta_cursor(
             existing_model_name,
             existing_owner_id,
             existing_messages_hash,
+            existing_generation,
         ) = existing_metadata
         has_same_messages = (
             existing_messages_hash == messages_hash
@@ -440,6 +450,7 @@ def _upsert_history_session_with_messages_delta_cursor(
             and existing_updated_at == updated_at
             and existing_model_name == model_name
             and existing_owner_id == normalized_owner_id
+            and existing_generation == history_generation
             and has_same_messages
         ):
             return
@@ -453,6 +464,7 @@ def _upsert_history_session_with_messages_delta_cursor(
         model_name=model_name,
         owner_id=owner_id,
         messages_hash=messages_hash,
+        history_generation=history_generation,
     )
     if has_same_messages:
         return

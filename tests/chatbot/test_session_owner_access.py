@@ -121,3 +121,7 @@ def test_clear_for_owner_refuses_empty_owner(monkeypatch, tmp_path):
     assert manager.clear_for_owner(None) == 0
     assert manager.clear_for_owner("") == 0
     assert manager.get_session(legacy) is not None
+def test_personal_plan_owner_requires_an_exact_match():
+    assert not is_session_accessible_by_owner({'owner_id': None}, 'google:account-a')
+    assert not is_session_accessible_by_owner({'owner_id': 'a@example.test'}, 'google:account-a')
+    assert is_session_accessible_by_owner({'owner_id': 'google:account-a'}, 'google:account-a')

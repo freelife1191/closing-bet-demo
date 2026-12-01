@@ -27,6 +27,7 @@ export async function proxy(request: NextRequest) {
   // 세션이 없는 요청에서 위조한 값이 그대로 Flask 에 닿는다.
   requestHeaders.delete('x-user-email');
   requestHeaders.delete('x-auth-identity');
+  requestHeaders.delete('x-chat-plan-identity');
 
   let path: string;
   try {
@@ -85,6 +86,15 @@ export async function proxy(request: NextRequest) {
       'X-Auth-Identity',
       signIdentity(email, secret, expiresAt, request.method, path)
     );
+    const method = request.method.toUpperCase();
+    const isChatTurn = path === '/api/kr/chatbot' && method === 'POST';
+    const isPersonalHistory = (path === '/api/kr/chatbot/history' || path === '/api/kr/chatbot/sessions')
+      && request.nextUrl.searchParams.get('ai_source') === 'personal_plan';
+    const isAccountDeletion = path === '/api/kr/user/data' && method === 'DELETE';
+    if ((isChatTurn || isPersonalHistory || isAccountDeletion) && token?.appProvider === 'google' && token.sub) {
+      requestHeaders.set('X-Chat-Plan-Identity',
+        signIdentity(`google:${token.sub}`, secret, expiresAt, request.method, path, 'v3'));
+    }
   }
 
   // request 안에 넣어야 rewrite 목적지로 간다. NextResponse.next({ headers }) 로 쓰면

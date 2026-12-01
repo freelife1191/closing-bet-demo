@@ -10,9 +10,12 @@ import functools
 import json
 import os
 import uuid
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict
+
+from services.identity_helpers import is_personal_plan_owner
 
 from .markdown_utils import _normalize_markdown_text
 
@@ -26,6 +29,15 @@ def locked(method: Callable) -> Callable:
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def history_write_locked(method: Callable) -> Callable:
+    """이력 변경을 해당 SQLite 파일을 공유하는 워커 사이에서 직렬화한다."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.write_guard():
             return method(self, *args, **kwargs)
     return wrapper
 
@@ -164,6 +176,8 @@ def is_session_accessible_by_owner(session: dict[str, Any], owner_id: str | None
     session_access._assign_owner_if_empty 가 소유자를 채워 준다.
     """
     session_owner = session.get("owner_id")
+    if is_personal_plan_owner(owner_id):
+        return session_owner == owner_id
     if not session_owner:
         return True
     return session_owner == owner_id
@@ -206,6 +220,24 @@ def sanitize_session_messages(session: dict[str, Any]) -> list[dict[str, Any]]:
         sanitized.append(sanitized_msg)
 
     return sanitized
+
+
+def _iter_text_parts(parts: object) -> Iterator[str]:
+    if isinstance(parts, str):
+        yield parts
+    elif isinstance(parts, (list, tuple)):
+        for part in parts:
+            value = part.get("text") if isinstance(part, dict) else part
+            if isinstance(value, str):
+                yield value
+
+
+def iter_model_history_text(history: list[dict]) -> Iterator[tuple[str, Iterator[str]]]:
+    """텍스트 모델에 허용된 역할과 이력 조각을 같은 규칙으로 읽는다."""
+    for message in history:
+        role = message.get("role")
+        if role in ("user", "model", "assistant"):
+            yield ("user" if role == "user" else "assistant"), _iter_text_parts(message.get("parts"))
 
 
 __all__ = [

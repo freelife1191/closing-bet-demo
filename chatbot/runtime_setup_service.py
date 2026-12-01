@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -104,6 +105,16 @@ def close_client(client: Optional[Any], logger: Any) -> None:
         logger.info("Gemini client resources released.")
     except Exception as e:
         logger.debug("Error during Gemini client close: %s", e)
+
+
+def close_request_resource(resource: Any, logger: logging.Logger) -> None:
+    """요청 전용 리소스를 정리하고 이미 결정된 결과는 보존한다."""
+    close = getattr(resource, 'close', None)
+    if close is not None:
+        try:
+            close()
+        except Exception as error:
+            logger.warning('채팅 요청 리소스 정리 실패: %s', type(error).__name__)
 
 
 def clear_stock_map_cache() -> None:

@@ -58,7 +58,7 @@ class _FakeBot:
         self.user_id = "u1"
         self.saved = []
         self.prepare_result = None
-        self.payload = ([], ["msg"])
+        self.payload = ([], ["msg"], 'fixture-generation')
         self.normalize = lambda text: text
 
     def _prepare_chat_request(self, **kwargs):
@@ -69,10 +69,13 @@ class _FakeBot:
         _ = kwargs
         return self.payload
 
+    def _verify_chat_history(self, *args):
+        pass
+
     def _normalize_markdown_response(self, text):
         return self.normalize(text)
 
-    def _persist_chat_history(self, session_id, user_message, files, bot_response):
+    def _persist_chat_history(self, session_id, user_message, files, bot_response, *, generation=None):
         self.saved.append((session_id, user_message, files, bot_response))
 
 

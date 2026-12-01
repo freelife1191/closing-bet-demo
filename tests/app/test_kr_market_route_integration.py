@@ -98,6 +98,291 @@ def _create_client_with_user(user_api_key=None, user_email=None):
     return app.test_client()
 
 
+def test_unavailable_personal_plan_never_uses_server_fallback(monkeypatch, tmp_path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    bot = _DummyChatbot([{'chunk': 'unexpected'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    response = client.post('/api/kr/chatbot', json={'message': '질문', 'ai_source': 'personal_plan'})
+    assert response.status_code == 503
+    assert response.get_json()['code'] == 'PERSONAL_PLAN_UNAVAILABLE'
+    assert not bot.calls
+
+
+def test_personal_plan_does_not_accept_anonymous_session(monkeypatch, tmp_path):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    bot = _DummyChatbot([{'chunk': 'unexpected'}])
+    _install_chatbot_module(monkeypatch, bot)
+    response = _create_client().post('/api/kr/chatbot', json={'message': '질문', 'ai_source': 'personal_plan'},
+                                     headers={'X-Session-Id': 'anon_personal-plan'})
+    assert response.status_code == 401
+    assert response.get_json()['code'] == 'LOGIN_REQUIRED'
+    assert not bot.calls
+
+
+def test_oversized_personal_message_is_rejected_before_admission(monkeypatch, tmp_path):
+    from flask import g
+
+    _prepare_quota_store(monkeypatch, tmp_path)
+    client = _create_client_with_user(user_email='reader@example.test')
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('허용 크기를 넘긴 메시지는 개인 플랜 승인을 시도하면 안 됩니다.')
+
+    client.application.extensions['personal_chatgpt_plan'] = types.SimpleNamespace(admit=forbidden)
+
+    @client.application.before_request
+    def supply_verified_subject():
+        g.personal_plan_owner = 'google:fixture-subject'
+
+    response = client.post('/api/kr/chatbot', json={
+        'message': '한' * 11_000, 'ai_source': 'personal_plan',
+        'request_id': '4702d1b7-0d30-4b99-8d36-f0a83ecf1599',
+    })
+    assert response.status_code == 413
+    assert response.get_json()['code'] == 'PERSONAL_PLAN_MESSAGE_TOO_LARGE'
+
+
+def test_personal_plan_command_uses_personal_owner_without_project_settings(monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+    from flask import g
+
+    from services.personal_plan_store import PersonalPlanStore
+
+    _prepare_quota_store(monkeypatch, tmp_path)
+    bot = _DummyChatbot([{'chunk': '명령 처리'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('개인 명령에는 모델 승인과 프로젝트 설정이 필요하지 않습니다.')
+
+    client.application.extensions['personal_chatgpt_plan'] = types.SimpleNamespace(admit=forbidden)
+    client.application.extensions['personal_chatgpt_plan_store'] = PersonalPlanStore(
+        tmp_path / 'plans.sqlite3', Fernet.generate_key(),
+    )
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', forbidden)
+
+    @client.application.before_request
+    def supply_verified_subject():
+        g.personal_plan_owner = 'google:fixture-subject'
+
+    response = client.post('/api/kr/chatbot', json={'message': '/clear', 'ai_source': 'personal_plan'})
+    assert response.status_code == 200
+    response.get_data()
+    response.close()
+    assert bot.calls[0]['owner_id'] == 'google:fixture-subject'
+    rejected = client.post('/api/kr/chatbot', json={'message': '/model unsafe-switch', 'ai_source': 'personal_plan'})
+    assert rejected.status_code == 400
+    assert rejected.get_json()['code'] == 'PERSONAL_PLAN_MODEL_MANAGED'
+    assert len(bot.calls) == 1
+
+
+@pytest.mark.parametrize(('method', 'endpoint'), [('GET', 'sessions'), ('POST', 'sessions'),
+                                                  ('GET', 'history'), ('DELETE', 'history')])
+def test_personal_history_routes_use_the_same_subject_as_personal_turns(monkeypatch, tmp_path, method, endpoint):
+    from cryptography.fernet import Fernet
+    from flask import g
+
+    from services.personal_plan_store import PersonalPlanStore
+
+    client = _create_client_with_user(user_email='reader@example.test')
+    client.application.extensions['personal_chatgpt_plan_store'] = PersonalPlanStore(
+        tmp_path / 'plans.sqlite3', Fernet.generate_key(),
+    )
+    _install_chatbot_module(monkeypatch, object())
+    calls = []
+
+    def handle(**kwargs):
+        calls.append(kwargs['owner_id'])
+        return 200, {'ok': True}
+
+    suffix = 'sessions' if endpoint == 'sessions' else 'history'
+    module = 'app.routes.kr_market_chatbot_http_routes'
+    monkeypatch.setattr(f'{module}.handle_chatbot_{suffix}_request', handle)
+    @client.application.before_request
+    def supply_verified_subject():
+        g.personal_plan_owner = 'google:fixture-subject'
+
+    assert client.open(f'/api/kr/chatbot/{endpoint}?session_id=fixture', method=method).status_code == 200
+    result = client.open(f'/api/kr/chatbot/{endpoint}?session_id=fixture&ai_source=personal_plan', method=method)
+    assert calls == ['reader@example.test', 'google:fixture-subject']
+    assert result.headers['Cache-Control'] == 'no-store'
+
+
+@pytest.mark.parametrize(('method', 'endpoint', 'payload'), [
+    ('POST', '/api/kr/chatbot/sessions?ai_source=personal_plan', {}),
+    ('DELETE', '/api/kr/chatbot/history?session_id=fixture&ai_source=personal_plan', None),
+    ('POST', '/api/kr/chatbot', {'message': '/clear', 'ai_source': 'personal_plan'}),
+])
+def test_personal_history_mutations_respect_account_deletion_lock(monkeypatch, tmp_path, method, endpoint, payload):
+    from cryptography.fernet import Fernet
+    from flask import g
+    from contextlib import nullcontext
+
+    from services.personal_plan_store import PersonalPlanStore
+
+    owner = 'google:fixture-subject'
+    store = PersonalPlanStore(tmp_path / 'plans.sqlite3', Fernet.generate_key())
+    bot = _DummyChatbot([{'chunk': 'fixture'}])
+    mutations = []
+    bot.history = types.SimpleNamespace(
+        write_guard=nullcontext,
+        create_session=lambda **kwargs: mutations.append(kwargs['owner_id']) or 'fixture',
+        is_session_accessible=lambda session_id, owner_id: owner_id == owner,
+        delete_session=lambda _: mutations.append(owner) or True,
+    )
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    client.application.extensions['personal_chatgpt_plan_store'] = store
+    client.application.extensions['personal_chatgpt_plan'] = types.SimpleNamespace()
+
+    @client.application.before_request
+    def supply_verified_subject():
+        g.personal_plan_owner = owner
+
+    with store.try_lock_owner(owner) as acquired:
+        assert acquired is True
+        rejected = client.open(endpoint, method=method, json=payload, buffered=True)
+        assert rejected.status_code == 409
+        assert rejected.headers['Cache-Control'] == 'no-store'
+        assert mutations == []
+        assert bot.calls == []
+
+    accepted = client.open(endpoint, method=method, json=payload, buffered=True)
+    assert accepted.status_code == 200
+    assert mutations == [owner] or bot.calls[0]['owner_id'] == owner
+    with store.try_lock_owner(owner) as acquired:
+        assert acquired is True
+
+
+@pytest.mark.parametrize('ai_source', ['server', 'personal_plan'])
+def test_chatbot_json_cap_applies_before_settings_or_model(tmp_path, monkeypatch, ai_source):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    bot = _DummyChatbot([{'chunk': 'fixture'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    def unexpected_settings_read():
+        pytest.fail('크기를 넘긴 요청은 서버 AI 설정을 읽지 않아야 합니다.')
+
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', unexpected_settings_read)
+    response = client.post('/api/kr/chatbot', json={
+        'message': '질문', 'ai_source': ai_source, 'padding': 'x' * (1024 * 1024),
+    }, buffered=True)
+    assert response.status_code == 413
+    assert response.get_json()['code'] == 'CHATBOT_BODY_TOO_LARGE'
+    assert bot.calls == []
+
+
+def test_chatbot_json_cap_preserves_server_multipart_attachments(tmp_path, monkeypatch):
+    _prepare_quota_store(monkeypatch, tmp_path)
+    bot = _DummyChatbot([{'chunk': 'fixture'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    file_data = b'x' * (1024 * 1024 + 1)
+    response = client.post('/api/kr/chatbot', data={'message': '질문', 'file': (io.BytesIO(file_data), 'fixture.txt')},
+                           content_type='multipart/form-data', buffered=True)
+    assert response.status_code == 200
+    assert bot.calls[0]['files'][0]['data'] == file_data
+
+
+@pytest.mark.parametrize('persona', ['default', 'vcp'])
+def test_connected_personal_plan_works_after_server_free_quota_exhaustion(monkeypatch, tmp_path, persona):
+    from flask import g
+    from uuid import uuid4
+    from services.personal_plan_chat import PersonalPlanTurn
+
+    _prepare_quota_store(monkeypatch, tmp_path)
+    (tmp_path / 'user_quota.json').write_text(json.dumps({'reader@example.test': 10}), encoding='utf-8')
+    bot = _DummyChatbot([{'chunk': '모의 개인 답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    releases = []
+
+    def admit(owner_id, request_id, *, vcp):
+        assert owner_id == 'verified-owner'
+        assert vcp == (persona == 'vcp')
+        assert len(request_id) == 32
+        return PersonalPlanTurn('fixture-bearer', 'connected-model', lambda: releases.append(True), lambda: None, lambda _: None)
+
+    client.application.extensions['personal_chatgpt_plan'] = types.SimpleNamespace(admit=admit)
+
+    @client.application.before_request
+    def supply_verified_owner():
+        g.personal_plan_owner = 'verified-owner'
+
+    project_response = client.post('/api/kr/chatbot', json={'message': '서버 AI 질문'})
+    assert project_response.status_code == 402
+    def unavailable_project_settings():
+        raise AssertionError('개인 플랜은 프로젝트 자격 증명을 읽지 않습니다.')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', unavailable_project_settings)
+    for _ in range(11):
+        response = client.post('/api/kr/chatbot', json={
+            'message': '개인 질문', 'ai_source': 'personal_plan', 'request_id': str(uuid4()), 'persona': persona,
+        })
+        body = response.get_data(as_text=True)
+        response.close()
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'no-store, no-transform'
+        assert 'fixture-bearer' not in body
+    assert len(bot.calls) == len(releases) == 11
+    assert bot.calls[0]['ai_settings'].personal_model == 'connected-model'
+    assert bot.calls[0]['owner_id'] == 'verified-owner'
+    assert kr_market.get_user_usage('reader@example.test') == 10
+
+
+@pytest.mark.parametrize('store_available', [True, False])
+def test_personal_plan_429_and_storage_unavailable_are_distinct(monkeypatch, tmp_path, store_available):
+    from cryptography.fernet import Fernet
+    from flask import g
+
+    from services import personal_plan_chat
+    from services.personal_plan_store import PersonalPlanStore
+
+    owner = 'google:fixture-subject'
+    path = tmp_path / 'plans with spaces.sqlite3'
+    store = PersonalPlanStore(path, Fernet.generate_key())
+    link = store.connect(owner, 'registration', 'access', 'refresh', 400)
+    store.select(link, owner, True)
+    store.pause_dispatch(store.get(owner), until=118.25)
+    backup = path.with_suffix('.backup')
+    if not store_available:
+        path.rename(backup)
+    monkeypatch.setattr(personal_plan_chat, 'time', types.SimpleNamespace(time=lambda: 103.5))
+    bot = _DummyChatbot([{'chunk': 'fixture'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='reader@example.test')
+    client.application.extensions['personal_chatgpt_plan'] = personal_plan_chat.StoredPersonalPlanBackend(
+        store, lambda _: 'fixture-model',
+    )
+
+    @client.application.before_request
+    def supply_verified_subject():
+        g.personal_plan_owner = owner
+
+    payload = {
+        'message': '질문', 'ai_source': 'personal_plan', 'request_id': '4702d1b7-0d30-4b99-8d36-f0a83ecf1599',
+    }
+    response = client.post('/api/kr/chatbot', json=payload, buffered=True)
+    assert not bot.calls
+    assert response.headers['Cache-Control'] == 'no-store'
+    if store_available:
+        assert response.status_code == 429
+        assert response.headers['Retry-After'] == '15'
+        assert response.get_json()['code'] == 'PERSONAL_PLAN_RATE_LIMITED'
+        assert response.get_json()['retry_after'] == 15
+    else:
+        assert response.status_code == 503
+        assert response.get_json()['code'] == 'PERSONAL_PLAN_STORAGE_UNAVAILABLE'
+        assert 'Retry-After' not in response.headers
+        assert not path.exists()
+        backup.rename(path)
+        restored = client.post('/api/kr/chatbot', json=payload, buffered=True)
+        assert restored.status_code == 429
+        assert restored.headers['Retry-After'] == '15'
+        assert not bot.calls
+
+
 def _install_chatbot_module(monkeypatch, bot):
     # 실제 Vertex 호출 없이, 주입한 fake bot의 구성 완료 전제만 설정한다.
     monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")

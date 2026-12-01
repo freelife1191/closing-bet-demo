@@ -7,6 +7,9 @@ KR Market Chatbot Service 단위 테스트
 import json
 import logging
 
+import pytest
+
+from chatbot.openai_chat import AISettingsSnapshot
 from services.kr_market_chatbot_service import (
     check_chatbot_quota_guard,
     detect_chatbot_device_type,
@@ -27,6 +30,12 @@ from services.kr_market_chatbot_service import (
 
 
 class _DummyHistory:
+    @staticmethod
+    def write_guard():
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     """세션별 소유자를 갖는 최소 저장소. 키가 세션 ID, 값이 owner_id 다."""
 
     def __init__(self):
@@ -59,11 +68,19 @@ class _DummyHistory:
     def get_messages(self, session_id):
         return [{"role": "user", "content": f"hello:{session_id}"}]
 
+    def get_owned_history(self, session_id, owner_id):
+        from types import SimpleNamespace
+
+        if not self.is_session_accessible(session_id, owner_id):
+            return None
+        return SimpleNamespace(messages=self.get_messages(session_id))
+
     def clear_all(self):
         self.cleared_all = True
 
     def delete_session(self, session_id):
         self.deleted_session = session_id
+        return True
 
     def delete_message(self, session_id, msg_index):
         self.deleted_message = (session_id, msg_index)
@@ -566,7 +583,8 @@ def test_stream_chatbot_response_chunks_success_calls_finalize():
     assert finalized["stream_has_error"] is False
 
 
-def test_stream_chatbot_response_chunks_yields_error_event_when_exception():
+@pytest.mark.parametrize('personal', [False, True])
+def test_stream_chatbot_response_chunks_yields_error_event_when_exception(personal, caplog):
     bot = _StreamBot([RuntimeError("boom")])
     finalized = {}
 
@@ -590,16 +608,46 @@ def test_stream_chatbot_response_chunks_yields_error_event_when_exception():
             usage_key="owner-2",
             logger=logging.getLogger("test"),
             on_finalize=_finalize,
+            ai_settings=AISettingsSnapshot({}, personal_token='fixture-token') if personal else None,
         )
     )
 
     assert len(chunks) == 1
     raw_json = chunks[0].replace("data: ", "").strip()
     error_payload = json.loads(raw_json)
-    assert error_payload["error"] == "boom"
+    if personal:
+        assert error_payload['error'] == '개인 ChatGPT 플랜의 응답을 완료하지 못했습니다.'
+        assert 'boom' not in caplog.text
+    else:
+        assert error_payload['error'] == 'boom'
     assert finalized["full_response"] == ""
     assert finalized["usage_metadata"] == {}
     assert finalized["stream_has_error"] is True
+
+
+def test_client_close_finishes_upstream_before_releasing_the_turn():
+    events = []
+
+    def upstream():
+        try:
+            yield {'chunk': '일부 응답'}
+        finally:
+            events.append('upstream_closed')
+
+    retained_iterator = upstream()
+
+    class Bot:
+        def chat_stream(self, *args, **kwargs):
+            return retained_iterator
+
+    stream = stream_chatbot_response_chunks(
+        bot=Bot(), payload={'message': 'hi', 'session_id': 's', 'model_name': 'm', 'files': [],
+                            'watchlist': None, 'persona': None}, user_api_key=None, usage_key='owner',
+        logger=logging.getLogger('test'), on_finalize=lambda *_: events.append('turn_finalized'),
+    )
+    assert next(stream)
+    stream.close()
+    assert events == ['upstream_closed', 'turn_finalized']
 
 
 def test_stream_chatbot_response_runs_finalize_hooks():
@@ -642,6 +690,27 @@ def test_stream_chatbot_response_runs_finalize_hooks():
     assert increments["calls"] == 1
 
 
+def test_personal_stream_forwards_chunks_without_copying_reply_to_accounting(monkeypatch):
+    import services.kr_market_chatbot_stream_helpers as stream_helpers
+
+    recorded = []
+
+    def fail_if_server_quota_runs(**_):
+        pytest.fail('개인 플랜 응답은 서버 쿼터 후처리를 실행하면 안 됩니다.')
+
+    monkeypatch.setattr(stream_helpers, 'maybe_increment_chatbot_usage', fail_if_server_quota_runs)
+    events = list(stream_chatbot_response(
+        bot=_StreamBot([{'chunk': '개인 응답'}, {'usage_metadata': {'total_token_count': 3}}, {'done': True}]),
+        payload={'message': '질문', 'session_id': 'fixture', 'model_name': 'model', 'files': [],
+                 'watchlist': None, 'persona': None},
+        user_api_key=None, usage_key='google:fixture', use_free_tier=False, logger=logging.getLogger('test'),
+        increment_user_usage_fn=lambda _: 0, log_activity_fn=lambda *args: recorded.append(args),
+        ai_settings=AISettingsSnapshot({}, personal_token='fixture-token'),
+    ))
+    assert json.loads(events[0].removeprefix('data: '))['chunk'] == '개인 응답'
+    assert recorded == [('', {'total_token_count': 3}, False)]
+
+
 def test_incomplete_chat_stream_does_not_charge():
     bot = _StreamBot([{"chunk": "부분 응답"}])
     increments = []
@@ -652,6 +721,27 @@ def test_incomplete_chat_stream_does_not_charge():
         log_activity_fn=lambda *_args: None,
     ))
     assert increments == []
+
+
+def test_chat_history_uses_one_owner_checked_snapshot():
+    from types import SimpleNamespace
+
+    reads = []
+    messages = [{'role': 'user', 'parts': [{'text': '이전 질문'}]}]
+
+    def owned_history(session_id, owner_id):
+        reads.append((session_id, owner_id))
+        return SimpleNamespace(messages=messages)
+
+    def redundant_read(*_):
+        pytest.fail('권한 확인 뒤에 같은 이력을 별도로 다시 읽으면 안 됩니다.')
+
+    bot = SimpleNamespace(history=SimpleNamespace(get_owned_history=owned_history,
+                                                   is_session_accessible=redundant_read, get_messages=redundant_read))
+    status, body = handle_chatbot_history_request(bot, 'GET', 'fixture', None, owner_id='owner-fixture')
+    assert status == 200
+    assert body == {'history': messages}
+    assert reads == [('fixture', 'owner-fixture')]
 
 
 def test_chatbot_sessions_ignores_forged_email_header(monkeypatch):

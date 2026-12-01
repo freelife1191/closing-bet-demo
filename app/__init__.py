@@ -188,6 +188,10 @@ def _register_request_context(app: Flask) -> None:
             method=request.method,
             path=request.path,
         )
+        if g.user_email and request.headers.get('X-Chat-Plan-Identity'):
+            g.personal_plan_owner = verify_identity_header(
+                request.headers.get('X-Chat-Plan-Identity'), method=request.method, path=request.path, subject=True,
+            )
         # 익명 ID 도 그대로 믿지 않는다. 이 값과 g.user_email 이 같은 문자열 공간에서
         # 챗봇 owner_id 와 쿼터 키가 되므로, 걸러 내지 않으면 헤더 이름만 바꿔 서명
         # 게이트를 우회할 수 있다.

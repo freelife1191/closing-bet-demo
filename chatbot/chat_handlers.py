@@ -7,21 +7,26 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Generator, Optional
+from functools import partial
+from typing import Any, Callable, Dict, Generator, Optional
 
 from engine.claude_messages import ClaudeError
 from engine.openai_profiles import resolve_claude_profile, resolve_openai_profile
+from services.personal_plan_chat import PersonalPlanUnavailable
 
 from .claude_chat import stream_claude_response
 from .chat_execution import run_non_stream_response, run_stream_response
 from .response_flow import friendly_error_message
 from .openai_chat import AISettingsSnapshot, OpenAIChatError, stream_openai_response
+from .runtime_setup_service import close_request_resource
 
 
 logger = logging.getLogger(__name__)
 
 
 def _resolve_target_model_name(bot: Any, model: Optional[str], persona: Optional[str] = None, settings: Optional[dict] = None) -> str:
+    if isinstance(settings, AISettingsSnapshot) and settings.personal_model:
+        return settings.personal_model
     settings = settings or {}
     provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
     role = 'vcp_consult' if persona == 'vcp' else 'chat'
@@ -32,13 +37,29 @@ def _resolve_target_model_name(bot: Any, model: Optional[str], persona: Optional
     return model or getattr(bot, "current_model_name", "gemini-3.7-flash")
 
 
-def _project_stream(provider, client, settings, persona, model, history, parts, session_id):
+def _project_stream(
+    provider, client, settings, persona, model, history, parts, session_id,
+    *, before_request: Callable[[], None] | None = None,
+):
     role = 'vcp_consult' if persona == 'vcp' else 'chat'
+    if settings.personal_token is not None:
+        validate_turn = settings.personal_validate
+        if validate_turn is None:
+            raise OpenAIChatError('개인 ChatGPT 플랜 연결 상태를 확인하지 못했습니다.')
+
+        def validate_dispatch() -> None:
+            if before_request is not None:
+                before_request()
+            validate_turn()
+
+        return stream_openai_response(client, model, None, history, parts, session_id,
+                                      before_request=validate_dispatch, on_rate_limit=settings.personal_pause)
     if provider == 'claude':
         profile = resolve_claude_profile(role, settings)
-        return stream_claude_response(client, settings['ANTHROPIC_API_KEY'].strip(), model, profile.effort, history, parts, session_id)
+        return stream_claude_response(client, settings['ANTHROPIC_API_KEY'].strip(), model, profile.effort,
+                                      history, parts, session_id, before_request=before_request)
     profile = resolve_openai_profile(role, settings)
-    return stream_openai_response(client, model, profile.effort, history, parts, session_id)
+    return stream_openai_response(client, model, profile.effort, history, parts, session_id, before_request=before_request)
 
 
 def _prepare_request(
@@ -93,17 +114,13 @@ def handle_chat(
 
     if client_error:
         return {"response": client_error, "session_id": resolved_session_id}
-    if command_response is not None:
-        if provider in {'openai', 'claude'}:
-            active_client.close()
-        return {"response": command_response, "session_id": resolved_session_id}
-    if command_error:
-        if provider in {'openai', 'claude'}:
-            active_client.close()
-        return {"response": command_error, "session_id": resolved_session_id}
+    if command_response is not None or command_error:
+        if settings.owns_request_client:
+            close_request_resource(active_client, logger)
+        return {"response": command_response if command_response is not None else command_error, "session_id": resolved_session_id}
 
     try:
-        api_history, content_parts = bot._build_chat_payload(
+        api_history, content_parts, generation = bot._build_chat_payload(
             user_message=user_message,
             session_id=resolved_session_id,
             target_model_name=target_model_name,
@@ -111,9 +128,14 @@ def handle_chat(
             watchlist=watchlist,
             persona=persona,
             owner_id=owner_id,
+            personal=settings.personal_token is not None,
         )
+        verify_history = partial(bot._verify_chat_history, resolved_session_id, owner_id, generation)
         if provider in {'openai', 'claude'}:
-            stream = _project_stream(provider, active_client, settings, persona, target_model_name, api_history, content_parts, resolved_session_id)
+            stream = _project_stream(
+                provider, active_client, settings, persona, target_model_name, api_history, content_parts,
+                resolved_session_id, before_request=verify_history,
+            )
             while True:
                 try:
                     next(stream)
@@ -127,17 +149,18 @@ def handle_chat(
                 api_history=api_history,
                 content_parts=content_parts,
                 normalize_response=bot._normalize_markdown_response,
+                before_request=verify_history,
             )
-        bot._persist_chat_history(resolved_session_id, user_message, files, bot_response)
+        bot._persist_chat_history(resolved_session_id, user_message, files, bot_response, generation=generation)
         return {
             "response": bot_response,
             "session_id": resolved_session_id,
             "usage_metadata": usage_metadata,
         }
     except Exception as error:
-        logger.error("Chat handler error: %s", error)
+        logger.error("Chat handler error: %s", type(error).__name__ if settings.personal_token is not None else error)
         if provider in {'openai', 'claude'}:
-            return {'response': f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'session_id': resolved_session_id}
+            return {'response': f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError, PersonalPlanUnavailable)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'session_id': resolved_session_id}
         return {
             "response": friendly_error_message(
                 str(error),
@@ -146,10 +169,8 @@ def handle_chat(
             "session_id": resolved_session_id,
         }
     finally:
-        if provider in {'openai', 'claude'}:
-            close = getattr(active_client, 'close', None)
-            if close:
-                close()
+        if settings.owns_request_client:
+            close_request_resource(active_client, logger)
 
 
 def _command_stream_terminal_event(
@@ -203,8 +224,8 @@ def handle_chat_stream(
         yield {"error": client_error, "session_id": resolved_session_id, "done": True}
         return
     if command_response is not None or command_error:
-        if provider in {'openai', 'claude'}:
-            active_client.close()
+        if settings.owns_request_client:
+            close_request_resource(active_client, logger)
         for event in _command_stream_terminal_event(
             session_id=resolved_session_id,
             command_response=command_response,
@@ -214,7 +235,7 @@ def handle_chat_stream(
         return
 
     try:
-        api_history, content_parts = bot._build_chat_payload(
+        api_history, content_parts, generation = bot._build_chat_payload(
             user_message=user_message,
             session_id=resolved_session_id,
             target_model_name=target_model_name,
@@ -222,10 +243,15 @@ def handle_chat_stream(
             watchlist=watchlist,
             persona=persona,
             owner_id=owner_id,
+            personal=settings.personal_token is not None,
         )
+        verify_history = partial(bot._verify_chat_history, resolved_session_id, owner_id, generation)
 
         if provider in {'openai', 'claude'}:
-            bot_response, usage_metadata = yield from _project_stream(provider, active_client, settings, persona, target_model_name, api_history, content_parts, resolved_session_id)
+            bot_response, usage_metadata = yield from _project_stream(
+                provider, active_client, settings, persona, target_model_name, api_history, content_parts,
+                resolved_session_id, before_request=verify_history,
+            )
             stream_error = None
         else:
             bot_response, usage_metadata, stream_error = yield from run_stream_response(
@@ -237,21 +263,25 @@ def handle_chat_stream(
                 user_id=bot.user_id,
                 logger=logger,
                 normalize_response=bot._normalize_markdown_response,
+                before_request=verify_history,
             )
 
         if stream_error:
             yield {"error": stream_error, "session_id": resolved_session_id, "done": True}
             return
 
-        bot._persist_chat_history(resolved_session_id, user_message, files, bot_response or "")
+        bot._persist_chat_history(resolved_session_id, user_message, files, bot_response or "", generation=generation)
         if usage_metadata:
             yield {"usage_metadata": usage_metadata, "session_id": resolved_session_id}
         yield {"done": True, "session_id": resolved_session_id}
     except Exception as error:
-        logger.error("Chat stream handler error: %s", error)
+        logger.error("Chat stream handler error: %s", type(error).__name__ if settings.personal_token is not None else error)
         if provider in {'openai', 'claude'}:
-            message = f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.'
-            yield {'error': message, 'session_id': resolved_session_id, 'done': True}
+            message = f'⚠️ {error}' if isinstance(error, (ValueError, ClaudeError, OpenAIChatError, PersonalPlanUnavailable)) else '⚠️ AI 응답을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.'
+            terminal = {'error': message, 'session_id': resolved_session_id, 'done': True}
+            if isinstance(error, PersonalPlanUnavailable):
+                terminal.update(error.response_details())
+            yield terminal
             return
         yield {
             "error": friendly_error_message(
@@ -262,10 +292,8 @@ def handle_chat_stream(
             "done": True,
         }
     finally:
-        if provider in {'openai', 'claude'}:
-            close = getattr(active_client, 'close', None)
-            if close:
-                close()
+        if settings.owns_request_client:
+            close_request_resource(active_client, logger)
 
 
 __all__ = [

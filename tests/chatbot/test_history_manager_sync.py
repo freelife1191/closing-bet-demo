@@ -500,13 +500,17 @@ def test_restore_write_skips_a_session_another_worker_already_changed(monkeypatc
 
 def test_restoring_manager_serves_the_db_state_when_another_worker_won(monkeypatch, tmp_path):
     """[CHAT-039] 되살리기 직전에 다른 워커가 세션을 바꿨으면 낡은 사본이 아니라 DB 의 판을 보여 준다."""
+    from chatbot.storage_sqlite_history import load_history_sessions_from_sqlite, upsert_history_session_with_messages
+
     session_id = _drop_messages_table_after_write(monkeypatch, tmp_path)
     original = chatbot_storage.restore_lost_history_messages_in_sqlite
 
-    def _other_worker_first(*args, **kwargs):
-        monkeypatch.setattr(chatbot_storage, "restore_lost_history_messages_in_sqlite", original)
-        chatbot_core.HistoryManager(user_id="other").add_message(session_id, "user", "다른 워커의 새 질문")
-        return original(*args, **kwargs)
+    def _other_worker_first(db_path, sessions, logger):
+        assert original(db_path, sessions, logger)
+        current = load_history_sessions_from_sqlite(db_path, logger)[session_id]
+        current["messages"].append({"role": "user", "parts": [{"text": "다른 워커의 새 질문"}]})
+        assert upsert_history_session_with_messages(db_path, current, logger)
+        return original(db_path, sessions, logger)
 
     monkeypatch.setattr(chatbot_storage, "restore_lost_history_messages_in_sqlite", _other_worker_first)
     manager = chatbot_core.HistoryManager(user_id="reader")

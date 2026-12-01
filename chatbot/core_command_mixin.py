@@ -20,7 +20,7 @@ from .command_service import (
     render_model_command_help as _render_model_command_help_impl,
 )
 from .runtime_setup_service import resolve_active_client as _resolve_active_client_impl
-from .openai_chat import AISettingsSnapshot
+from .openai_chat import AISettingsSnapshot, PersonalOpenAITransport
 from .session_access import (
     ensure_session_access as _ensure_session_access_impl,
     is_ephemeral_command as _is_ephemeral_command_impl,
@@ -38,6 +38,16 @@ class CoreCommandMixin:
         from engine.openai_profiles import read_ai_settings
 
         settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
+        if settings.personal_command:
+            return None, None
+        if settings.personal_token is not None:
+            from openai import DefaultHttpxClient, OpenAI, omit
+
+            transport = PersonalOpenAITransport(trust_env=False)
+            return OpenAI(api_key=settings.personal_token, base_url='https://api.openai.com/v1',
+                          max_retries=0, timeout=45.0,
+                          default_headers={'OpenAI-Organization': omit, 'OpenAI-Project': omit},
+                          http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False, transport=transport)), None
         provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
         if provider == 'claude':
             key = settings.get('ANTHROPIC_API_KEY', '').strip()
@@ -95,9 +105,9 @@ class CoreCommandMixin:
 
         try:
             cmd_resp = self._handle_command(user_message, session_id, owner_id)
-            if not is_ephemeral:
-                self.history.add_message(session_id, "user", user_message, save=True)
-                self.history.add_message(session_id, "model", cmd_resp, save=True)
+            clears_owner_history = user_message.lower().split(maxsplit=2)[:2] == ['/clear', 'all']
+            if not is_ephemeral and not clears_owner_history:
+                self._persist_chat_history(session_id, user_message, files, cmd_resp)
             return True, cmd_resp, None
         except Exception as error:
             logger.error(f"Command error: {error}")
@@ -114,11 +124,16 @@ class CoreCommandMixin:
         user_message: str,
         files: Optional[list],
         bot_response: str,
+        *,
+        generation: str | None = None,
     ) -> None:
         """대화 히스토리(유저/모델)를 저장한다."""
         user_history_msg = self._format_user_history_message(user_message, files)
-        self.history.add_message(session_id, "user", user_history_msg)
-        self.history.add_message(session_id, "model", bot_response)
+        if not self.history.add_messages(
+            session_id, [("user", user_history_msg), ("model", bot_response)], require_existing=True, generation=generation,
+        ):
+            logger.error('채팅 응답 기록을 저장하지 못했습니다.')
+            raise RuntimeError('채팅 응답 기록을 저장하지 못했습니다.')
 
     def _prepare_chat_request(
         self,
@@ -131,8 +146,11 @@ class CoreCommandMixin:
         ai_settings: Optional[AISettingsSnapshot] = None,
     ) -> Tuple[Optional[Any], str, Optional[str], Optional[str], Optional[str]]:
         """채팅 공통 사전 처리 래퍼."""
+        from engine.openai_profiles import read_ai_settings
+
+        settings = ai_settings if ai_settings is not None else AISettingsSnapshot(read_ai_settings())
         return _prepare_chat_request_impl(
-            resolve_active_client=(lambda key: self._resolve_active_client(key, ai_settings)) if ai_settings is not None else self._resolve_active_client,
+            resolve_active_client=lambda key: self._resolve_active_client(key, settings),
             ensure_session_access_fn=self._ensure_session_access,
             execute_command=self._execute_command,
             user_message=user_message,
@@ -141,6 +159,7 @@ class CoreCommandMixin:
             files=files,
             api_key=api_key,
             owner_id=owner_id,
+            owns_client=settings.owns_request_client,
         )
 
     def _clear_current_session_messages(self, session_id: Optional[str]) -> bool:

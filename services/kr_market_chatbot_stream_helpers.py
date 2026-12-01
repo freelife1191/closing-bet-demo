@@ -14,6 +14,7 @@ from typing import Any, Callable, Generator
 
 from services.kr_market_chatbot_quota_helpers import maybe_increment_chatbot_usage
 from chatbot.openai_chat import AISettingsSnapshot
+from chatbot.runtime_setup_service import close_request_resource
 
 
 def stream_chatbot_response(
@@ -36,6 +37,8 @@ def stream_chatbot_response(
         stream_has_error: bool,
     ) -> None:
         log_activity_fn(full_response, usage_metadata, stream_has_error)
+        if ai_settings is not None and ai_settings.is_personal:
+            return
         maybe_increment_chatbot_usage(
             use_free_tier=use_free_tier,
             usage_key=usage_key,
@@ -70,10 +73,13 @@ def stream_chatbot_response_chunks(
     usage_metadata: dict[str, Any] = {}
     stream_has_error = False
     stream_completed = False
+    chunks = None
+    personal = ai_settings is not None and ai_settings.is_personal
+    collect_response = on_finalize is not None and not personal
 
     try:
         extra = {'ai_settings': ai_settings} if ai_settings is not None else {}
-        for chunk in bot.chat_stream(
+        chunks = bot.chat_stream(
             payload["message"],
             session_id=payload["session_id"],
             model=payload["model_name"],
@@ -83,8 +89,9 @@ def stream_chatbot_response_chunks(
             api_key=user_api_key,
             owner_id=usage_key,
             **extra,
-        ):
-            if "chunk" in chunk:
+        )
+        for chunk in chunks:
+            if collect_response and "chunk" in chunk:
                 full_response += str(chunk["chunk"])
             if "usage_metadata" in chunk:
                 usage_metadata = chunk["usage_metadata"]
@@ -105,9 +112,15 @@ def stream_chatbot_response_chunks(
         raise
     except Exception as e:
         stream_has_error = True
-        logger.error(f"[{usage_key}] Chat stream error: {e}")
-        yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+        if personal:
+            logger.error('개인 플랜 스트림 처리 실패: %s', type(e).__name__)
+            message = '개인 ChatGPT 플랜의 응답을 완료하지 못했습니다.'
+        else:
+            logger.error(f"[{usage_key}] Chat stream error: {e}")
+            message = str(e)
+        yield f"data: {json.dumps({'error': message}, ensure_ascii=False)}\n\n"
     finally:
+        close_request_resource(chunks, logger)
         if on_finalize is not None:
             on_finalize(full_response, usage_metadata, stream_has_error)
 

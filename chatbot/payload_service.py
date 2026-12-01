@@ -6,9 +6,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any, Dict, List, Optional, Tuple
 
+from engine.constants import PERSONAL_CHAT_CONTEXT_MAX_BYTES
+from services.personal_plan_chat import PersonalPlanUnavailable
+
 from .prompts import build_system_prompt
+from .storage_history_helpers import iter_model_history_text
 
 
 def collect_market_context(
@@ -74,10 +79,10 @@ def compose_system_prompt(
     return system_prompt
 
 
-def build_api_history(bot: Any, session_id: str) -> List[dict]:
+def build_api_history(messages: List[dict]) -> List[dict]:
     """Gemini SDK 전달용 최소 히스토리(role/parts)로 변환."""
     api_history: list[dict] = []
-    for message in bot.history.get_messages(session_id):
+    for message in messages:
         role = message.get("role")
         parts = message.get("parts")
         if role is None:
@@ -105,6 +110,20 @@ def build_content_parts(
     return content_parts
 
 
+def _remaining_context_bytes(parts: Iterable[Any], remaining: int) -> int:
+    for part in parts:
+        if not isinstance(part, str):
+            continue
+        # 인코딩하기 전 문자 수만으로 초과를 판정할 수 있다.
+        if len(part) <= remaining:
+            remaining -= len(part.encode("utf-8")) + 1
+            if remaining >= 0:
+                continue
+        raise PersonalPlanUnavailable("PERSONAL_PLAN_CONTEXT_TOO_LARGE", 413,
+                                      "대화 문맥이 너무 깁니다. 새 대화에서 다시 시도해 주세요.")
+    return remaining
+
+
 def build_chat_payload(
     bot: Any,
     user_message: str,
@@ -114,8 +133,19 @@ def build_chat_payload(
     watchlist: Optional[list],
     persona: Optional[str],
     owner_id: Optional[str] = None,
-) -> Tuple[List[dict], List[Any]]:
-    """단일/스트림 공통 요청 payload(history + parts)를 빌드한다."""
+    *,
+    personal: bool = False,
+) -> Tuple[List[dict], List[Any], str]:
+    """권한이 확인된 한 이력 스냅샷과 모델 요청을 조립한다."""
+    snapshot = bot.history.get_owned_history(session_id, owner_id)
+    if snapshot is None:
+        raise ValueError("대화를 다시 선택해 주세요.")
+    api_history = build_api_history(snapshot.messages)
+    remaining = PERSONAL_CHAT_CONTEXT_MAX_BYTES
+    if personal:
+        history_parts = (part for _, parts in iter_model_history_text(api_history) for part in parts)
+        remaining = _remaining_context_bytes(history_parts, remaining)
+        _remaining_context_bytes((user_message,), remaining)
     market_gate_data, sector_scores, market_data = bot._collect_market_context()
     additional_context, intent_instruction = bot._build_additional_context(
         user_message=user_message,
@@ -133,14 +163,16 @@ def build_chat_payload(
         additional_context=additional_context,
         owner_id=owner_id,
     )
-    api_history = bot._build_api_history(session_id)
     content_parts = bot._build_content_parts(
         files=files,
         system_prompt=system_prompt,
         intent_instruction=intent_instruction,
         user_message=user_message,
     )
-    return api_history, content_parts
+    if personal:
+        # 완성된 프롬프트에 질문이 포함되므로 이력만 차감한 예산을 넘긴다.
+        _remaining_context_bytes(content_parts, remaining)
+    return api_history, content_parts, snapshot.generation
 
 
 __all__ = [

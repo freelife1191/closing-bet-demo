@@ -4,15 +4,20 @@
 챗봇 메모리/히스토리 저장소 매니저
 """
 
+import fcntl
 import logging
+import os
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .storage_history_helpers import (
     has_meaningful_user_message,
+    history_write_locked,
     is_session_accessible_by_owner,
     load_history_sessions,
     locked,
@@ -21,6 +26,7 @@ from .storage_history_helpers import (
 )
 from .storage_history_parts import (
     HistoryReadCache,
+    HistorySnapshot,
     LegacySnapshot,
     SessionDeltaLedger,
     storage_signature,
@@ -48,6 +54,9 @@ class HistoryManager:
         self.data_dir = data_dir or (Path(__file__).parent.parent / "data")
         self.file_path = self.data_dir / "chatbot_history.json"
         self.db_path = resolve_chatbot_storage_db_path(self.data_dir)
+        self._write_lock_path = self.db_path.with_name(f"{self.db_path.name}.history-write.lock")
+        self._write_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock_active = False
         self._snapshot = LegacySnapshot.from_env(self.file_path)
         self._cache = HistoryReadCache(
             messages_max_entries=_SANITIZED_MESSAGES_CACHE_MAX_ENTRIES,
@@ -61,11 +70,28 @@ class HistoryManager:
         self._lock = threading.RLock()
 
         # Structure: { session_id: { id, title, messages, created_at, updated_at, model } }
-        loaded = self._load()
+        with self.write_guard():
+            loaded = self._load()
+            self._last_reload_signature = None if loaded is None else storage_signature(self.db_path, self.file_path)
         # 기동 시점의 읽기 실패도 재적재 실패와 같이 다룬다. 빈 사본으로 두고 쓰기를 막은 채 다음 접근에서 다시 읽는다.
         self._reload_failed = loaded is None
         self.sessions = loaded or {}
-        self._last_reload_signature = None if loaded is None else storage_signature(self.db_path, self.file_path)
+
+    @contextmanager
+    def write_guard(self) -> Iterator[None]:
+        """한 호스트에서 이력 재조회와 저장을 묶는다. 공급자 대기 중에는 사용하지 않는다."""
+        with self._lock:
+            if self._write_lock_active:
+                yield
+                return
+            fd = os.open(self._write_lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._write_lock_active = True
+                yield
+            finally:
+                self._write_lock_active = False
+                os.close(fd)
 
     def _load(self) -> Optional[Dict[str, Any]]:
         sqlite_sessions = load_history_sessions_from_sqlite(self.db_path, logger)
@@ -89,9 +115,10 @@ class HistoryManager:
 
         legacy_sessions = load_history_sessions(self.file_path, logger)
         if legacy_sessions:
-            # 여기까지 오면 DB 가 없거나 표가 비어 있다. 이관 함수의 삭제 절이 지울 행이 없다([CHAT-033]).
-            save_history_sessions_to_sqlite(self.db_path, legacy_sessions, logger)
-            return legacy_sessions
+            # 워커 잠금 안에서 빈 SQLite에 한 번만 이관한다.
+            if save_history_sessions_to_sqlite(self.db_path, legacy_sessions, logger):
+                return load_history_sessions_from_sqlite(self.db_path, logger)
+            return None
 
         return sqlite_sessions or {}
 
@@ -133,7 +160,7 @@ class HistoryManager:
         logger.warning(f"Restored messages of {len(restorable)} chat sessions from the legacy snapshot")
         return load_history_sessions_from_sqlite(self.db_path, logger)
 
-    @locked
+    @history_write_locked
     def _save(self, force_snapshot: bool = False) -> bool:
         """SQLite 저장의 성패를 돌려준다. 실패해도 예외를 올리지 않는다.
 
@@ -198,19 +225,21 @@ class HistoryManager:
         if not force and current_signature == self._last_reload_signature:
             return
 
-        self._sync_snapshot_on_load = False
-        try:
-            loaded = self._load()
-        finally:
-            self._sync_snapshot_on_load = True
-        self._reload_failed = loaded is None
-        if loaded is None:
-            self._last_reload_signature = None
-            return
-        self.sessions = loaded
-        self._last_reload_signature = storage_signature(self.db_path, self.file_path)
-        self._cache.invalidate_messages()
-        self._cache.invalidate_session_list()
+        # 캐시가 적중하면 워커 잠금도 SQLite 읽기도 생략한다.
+        with self.write_guard():
+            self._sync_snapshot_on_load = False
+            try:
+                loaded = self._load()
+            finally:
+                self._sync_snapshot_on_load = True
+            self._reload_failed = loaded is None
+            if loaded is None:
+                self._last_reload_signature = None
+                return
+            self.sessions = loaded
+            self._last_reload_signature = storage_signature(self.db_path, self.file_path)
+            self._cache.invalidate_messages()
+            self._cache.invalidate_session_list()
 
     @locked
     def _invalidate_message_cache(self, session_id: str | None = None) -> None:
@@ -267,7 +296,7 @@ class HistoryManager:
             return
         session["title"] = self._derive_auto_title(message)
 
-    @locked
+    @history_write_locked
     def create_session(
         self,
         model_name: str = "gemini-3.7-flash",
@@ -291,7 +320,7 @@ class HistoryManager:
             self._save()
         return session_id
 
-    @locked
+    @history_write_locked
     def delete_session(self, session_id: str) -> bool:
         self._reload_sessions()  # [Fix] Multi-worker Sync
         if session_id in self.sessions:
@@ -299,26 +328,39 @@ class HistoryManager:
             self._delta.mark_deleted(session_id)
             self._invalidate_message_cache(session_id)
             self._invalidate_session_list_cache()
-            self._save()
-            return True
+            return self._save()
         return False
 
-    @locked
+    @history_write_locked
     def delete_message(self, session_id: str, msg_index: int) -> bool:
         self._reload_sessions()  # [Fix] Multi-worker Sync
         if session_id in self.sessions:
             session = self.sessions[session_id]
             if 0 <= msg_index < len(session["messages"]):
                 del session["messages"][msg_index]
-                session["updated_at"] = datetime.now().isoformat()
-                self._mark_session_changed(session_id)
-                self._invalidate_message_cache(session_id)
-                self._invalidate_session_list_cache()
-                self._save()
+                if not self._save_message_removal(session_id, session):
+                    raise RuntimeError("chat message delete was not persisted")
                 return True
         return False
 
-    @locked
+    @history_write_locked
+    def clear_session_messages(self, session_id: str) -> bool:
+        self._reload_sessions()
+        session = self.sessions.get(session_id)
+        if session is None:
+            return False
+        session["messages"] = []
+        return self._save_message_removal(session_id, session)
+
+    def _save_message_removal(self, session_id: str, session: dict[str, Any]) -> bool:
+        session["updated_at"] = self._now_iso()
+        session["history_generation"] = uuid.uuid4().hex
+        self._mark_session_changed(session_id)
+        self._invalidate_message_cache(session_id)
+        self._invalidate_session_list_cache()
+        return self._save()
+
+    @history_write_locked
     def clear_all(self) -> None:
         """모든 사용자의 세션을 지운다. HTTP 로 도달하는 경로는 없다.
 
@@ -331,14 +373,14 @@ class HistoryManager:
         self._invalidate_session_list_cache()
         self._save()
 
-    @locked
     def clear_for_owner(self, owner_id: str) -> int:
-        """해당 소유자의 세션만 지우고 지운 건수를 돌려준다.
+        return self.clear_for_owners(owner_id)
 
-        owner_id 가 비어 있으면 아무것도 지우지 않는다. 소유자가 기록되지 않은
-        레거시 세션이 통째로 지워지는 것을 막기 위해서다.
-        """
-        if not owner_id:
+    @history_write_locked
+    def clear_for_owners(self, *owner_ids: str) -> int:
+        """검증된 소유자들의 세션을 한 번에 지우고 지운 건수를 돌려준다."""
+        owners = {owner_id for owner_id in owner_ids if owner_id}
+        if not owners:
             return 0
 
         # 파일 서명이 같아도 다시 읽는다. 직전 저장이 실패해 메모리에서만 사라진 세션을
@@ -347,7 +389,7 @@ class HistoryManager:
         targets = [
             session_id
             for session_id, session in self.sessions.items()
-            if session.get("owner_id") == owner_id
+            if session.get("owner_id") in owners
         ]
         for session_id in targets:
             del self.sessions[session_id]
@@ -373,6 +415,31 @@ class HistoryManager:
         # 의미라 두며, 유실이 보이면 수정·저장을 한 번에 하는 메서드를 이 클래스에 둔다.
         self._reload_sessions()  # [Fix] Multi-worker Sync
         return self.sessions.get(session_id)
+
+    @staticmethod
+    def _session_generation(session: dict[str, Any]) -> str:
+        return session.get("history_generation") or session["created_at"]
+
+    @locked
+    def get_owned_history(self, session_id: str, owner_id: str | None) -> HistorySnapshot | None:
+        session = self._get_owned_session(session_id, owner_id)
+        if session is None:
+            return None
+        return HistorySnapshot(self._session_generation(session), self._get_cached_messages(session_id, session))
+
+    @locked
+    def matches_owned_generation(self, session_id: str, owner_id: str | None, generation: str) -> bool:
+        session = self._get_owned_session(session_id, owner_id)
+        return session is not None and self._session_generation(session) == generation
+
+    def _get_owned_session(self, session_id: str, owner_id: str | None) -> dict[str, Any] | None:
+        self._reload_sessions()
+        if self._reload_failed:
+            return None
+        session = self.sessions.get(session_id)
+        if session is None or not is_session_accessible_by_owner(session, owner_id):
+            return None
+        return session
 
     def is_session_accessible(self, session_id: str, owner_id: Optional[str]) -> bool:
         """요청자가 이 세션을 조회하거나 삭제할 수 있는지 판정한다.
@@ -403,7 +470,9 @@ class HistoryManager:
                 continue
 
             if has_meaningful_user_message(msgs):
-                valid_sessions.append({**session, "title": session.get("title") or "새로운 대화"})
+                item = {**session, "title": session.get("title") or "새로운 대화"}
+                item.pop("history_generation", None)
+                valid_sessions.append(item)
 
         # Sort by updated_at desc
         sorted_sessions = sorted(
@@ -413,62 +482,67 @@ class HistoryManager:
         )
         return self._cache.put_session_list(owner_id, sorted_sessions)
 
-    @locked
     def add_message(self, session_id: str, role: str, message: str, save: bool = True) -> None:
+        self.add_messages(session_id, [(role, message)], save=save)
+
+    @history_write_locked
+    def add_messages(
+        self, session_id: str, messages: list[tuple[str, str]], *, save: bool = True,
+        require_existing: bool = False, generation: str | None = None,
+    ) -> bool:
+        """같은 세션의 메시지를 순서대로 추가하고 한 번만 저장한다."""
+        if not messages:
+            return True
         # Always reload latest snapshot before mutating.
         # Without this, stale in-memory state from another worker can resurrect deleted sessions.
         self._reload_sessions()
+        if require_existing and session_id not in self.sessions:
+            return False
+        if generation is not None:
+            session = self.sessions.get(session_id)
+            if session is None or generation != self._session_generation(session):
+                return False
+        now_iso = self._now_iso()
+        records = [self._build_message_record(role, message, now_iso) for role, message in messages]
         if session_id not in self.sessions:
-            # Fallback (Ephemeral check handled in chat, but here strictly requires existence or auto-create)
-            # add_message 호출 내에서는 즉시 저장을 생략해 중복 write를 방지한다.
-            now_iso = self._now_iso()
             self.sessions[session_id] = self._build_session_record(
                 session_id=session_id,
                 model_name="gemini-3.7-flash",
                 owner_id=None,
                 now_iso=now_iso,
             )
-            self._mark_session_changed(session_id)
-            self._invalidate_message_cache(session_id)
-            self._invalidate_session_list_cache()
 
         session = self.sessions[session_id]
-        now_iso = self._now_iso()
-
-        # FIX: Store parts as objects for Gemini SDK compatibility
-        # parts=[{"text": "message"}] instead of parts=["message"]
-        # Add timestamp
-        session["messages"].append(self._build_message_record(role, message, now_iso))
+        session["messages"].extend(records)
         session["updated_at"] = now_iso
 
-        # Auto-title (first user message)
-        self._maybe_set_auto_title(session, role, message)
+        for role, message in messages:
+            self._maybe_set_auto_title(session, role, message)
 
-        # Limit per session (optional, kept 50 for now)
         if len(session["messages"]) > 50:
             session["messages"] = session["messages"][-50:]
 
         self._mark_session_changed(session_id)
         self._invalidate_message_cache(session_id)
         self._invalidate_session_list_cache()
-        if save:
-            self._save()
+        return not save or self._save()
 
     @locked
     def get_messages(self, session_id: str) -> list:
         # Sync from disk for multi-worker consistency.
         self._reload_sessions()
         session = self.sessions.get(session_id)
-        if session:
-            fingerprint = (
-                str(session.get("updated_at", "")),
-                len(session.get("messages", [])),
-            )
-            cached = self._cache.get_messages(session_id, fingerprint)
-            if cached is not None:
-                return cached
-            return self._cache.put_messages(session_id, fingerprint, sanitize_session_messages(session))
-        return []
+        return self._get_cached_messages(session_id, session) if session else []
+
+    def _get_cached_messages(self, session_id: str, session: dict[str, Any]) -> list[dict[str, Any]]:
+        fingerprint = (
+            str(session.get("updated_at", "")),
+            len(session.get("messages", [])),
+        )
+        cached = self._cache.get_messages(session_id, fingerprint)
+        if cached is not None:
+            return cached
+        return self._cache.put_messages(session_id, fingerprint, sanitize_session_messages(session))
 
     @locked
     def to_dict(self) -> Dict[str, Any]:

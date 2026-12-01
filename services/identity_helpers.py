@@ -46,6 +46,11 @@ DEFAULT_PROFILE_EMAIL = "user@example.com"
 #   - 길이 상한이 있으므로 헤더 한도(약 8KB)만큼 큰 키가 `data/user_quota.json` 에
 #     무제한으로 쌓이지 못한다. 이 파일은 요청마다 전역 락 안에서 통째로 읽고 쓴다.
 ANONYMOUS_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_PERSONAL_PLAN_SUBJECT = re.compile(r'google:[A-Za-z0-9_-]{1,128}')
+
+
+def is_personal_plan_owner(value: str | None) -> bool:
+    return bool(value and _PERSONAL_PLAN_SUBJECT.fullmatch(value))
 
 
 def _decode_email(encoded: str) -> str | None:
@@ -62,8 +67,9 @@ def verify_identity_header(
     *,
     method: str,
     path: str,
+    subject: bool = False,
 ) -> str | None:
-    """서명된 신원 헤더를 검증해 이메일을 돌려준다. 실패하면 None 이다.
+    """서명된 이메일 또는 개인 플랜의 앱 주체를 검증한다. 실패하면 None 이다.
 
     메서드와 경로는 헤더가 아닌 Flask가 실제로 관측한 요청에서 받는다. ``path`` 는 이미
     한 번 decode된 ``request.path`` 이므로 여기서 다시 해석하지 않는다.
@@ -73,11 +79,12 @@ def verify_identity_header(
         return None
 
     parts = header.split(".")
-    if len(parts) != 4 or parts[0] != "v2":
+    version = 'v3' if subject else 'v2'
+    if len(parts) != 4 or parts[0] != version:
         return None
     _, encoded_email, raw_exp, provided_mac = parts
     encoded_path = base64.urlsafe_b64encode(path.encode("utf-8")).decode("ascii").rstrip("=")
-    payload = f"v2.{encoded_email}.{raw_exp}.{method.upper()}.{encoded_path}"
+    payload = f"{version}.{encoded_email}.{raw_exp}.{method.upper()}.{encoded_path}"
 
     expected_mac = hmac.new(
         secret.encode("utf-8"),
@@ -104,6 +111,8 @@ def verify_identity_header(
         return None
 
     email = _decode_email(encoded_email)
+    if subject:
+        return email if is_personal_plan_owner(email) else None
     if not email or email.strip().lower() == DEFAULT_PROFILE_EMAIL:
         return None
     # 검증된 신원에도 "@" 를 요구한다. 아래 resolve_anonymous_id 가 "@" 있는 값을 익명에서

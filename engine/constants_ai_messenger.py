@@ -9,6 +9,11 @@ AI 분석/뉴스 수집/메신저 포맷팅 관련 상수 모음.
 from dataclasses import dataclass
 from typing import Final
 
+PERSONAL_CHAT_MESSAGE_MAX_BYTES: Final = 32 * 1024
+PERSONAL_CHAT_CONTEXT_MAX_BYTES: Final = 128 * 1024
+PERSONAL_CHAT_STREAM_MAX_SECONDS: Final = 120.0
+CHATBOT_JSON_MAX_BYTES: Final = 1024 * 1024
+
 @dataclass(frozen=True)
 class NewsCollectionThresholds:
     """

@@ -49,6 +49,29 @@ beforeEach(() => {
 });
 
 describe('proxy', () => {
+  it('채팅과 계정 데이터 삭제에 로그인한 Google 앱 사용자의 주체를 서명한다', async () => {
+    mockGetToken.mockImplementation(async () => ({ email: 'reader@example.com', appProvider: 'google', sub: 'verified-id' }));
+    const forged = { 'X-Chat-Plan-Identity': 'forged' };
+    const chat = forwardedHeaders(await proxy(requestWith(forged, 'GET', '/api/kr/chatbot/history?ai_source=personal_plan')));
+    const subject = chat.get('x-chat-plan-identity')?.split('.') ?? [];
+    expect(subject[0]).toBe('v3');
+    expect(Buffer.from(subject[1], 'base64url').toString('utf8')).toBe('google:verified-id');
+    const deletion = forwardedHeaders(await proxy(requestWith(
+      { ...forged, 'sec-fetch-site': 'same-origin' }, 'DELETE', '/api/kr/user/data',
+    )));
+    const signed = deletion.get('x-chat-plan-identity')?.split('.') ?? [];
+    expect(signed).toHaveLength(4);
+    expect(signed.join('.')).toBe(signIdentity('google:verified-id', 'test-identity-secret',
+      Number(signed[2]), 'DELETE', '/api/kr/user/data', 'v3'));
+    expect(forwardedHeaders(await proxy(requestWith(forged))).get('x-chat-plan-identity')).toBeNull();
+    for (const path of ['/api/kr/chatbot/models', '/api/kr/chatbot/history', '/api/kr/user/data']) {
+      expect(forwardedHeaders(await proxy(requestWith(forged, 'GET', path))).get('x-chat-plan-identity')).toBeNull();
+    }
+    mockGetToken.mockImplementation(async () => ({ email: 'reader@example.com', appProvider: 'local-admin', sub: 'local' }));
+    const local = forwardedHeaders(await proxy(requestWith(forged, 'GET', '/api/kr/chatbot/history?ai_source=personal_plan')));
+    expect(local.get('x-chat-plan-identity')).toBeNull();
+  });
+
   it('세션이 없어도 클라이언트가 보낸 X-User-Email 을 지운다', async () => {
     mockGetToken.mockImplementation(async () => null);
 

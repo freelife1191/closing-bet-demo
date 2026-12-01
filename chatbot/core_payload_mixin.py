@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .data_service import fetch_jongga_data as _fetch_jongga_data_impl
 from .payload_service import (
-    build_api_history as _build_api_history_impl,
     build_chat_payload as _build_chat_payload_impl,
     build_content_parts as _build_content_parts_impl,
     compose_system_prompt as _compose_system_prompt_impl,
@@ -48,10 +47,6 @@ class CorePayloadMixin:
             owner_id=owner_id,
         )
 
-    def _build_api_history(self, session_id: str) -> List[dict]:
-        """Gemini SDK 전달용 히스토리(role/parts만 유지)."""
-        return _build_api_history_impl(self, session_id)
-
     def _build_content_parts(
         self,
         files: Optional[list],
@@ -76,8 +71,10 @@ class CorePayloadMixin:
         watchlist: Optional[list],
         persona: Optional[str],
         owner_id: Optional[str] = None,
-    ) -> Tuple[List[dict], List[Any]]:
-        """챗/스트림 공통 요청 payload(history + parts)를 구성한다."""
+        *,
+        personal: bool = False,
+    ) -> Tuple[List[dict], List[Any], str]:
+        """챗/스트림 공통 모델 입력과 이력 세대를 구성한다."""
         return _build_chat_payload_impl(
             bot=self,
             user_message=user_message,
@@ -87,7 +84,12 @@ class CorePayloadMixin:
             watchlist=watchlist,
             persona=persona,
             owner_id=owner_id,
+            personal=personal,
         )
+
+    def _verify_chat_history(self, session_id: str, owner_id: str | None, generation: str) -> None:
+        if not self.history.matches_owned_generation(session_id, owner_id, generation):
+            raise ValueError("대화 이력이 변경되었습니다. 다시 시도해 주세요.")
 
     def _fetch_jongga_data(self) -> str:
         """jongga_v2_latest.json에서 최신 S/A급 종목 조회"""

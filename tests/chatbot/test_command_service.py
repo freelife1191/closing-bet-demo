@@ -22,6 +22,12 @@ from chatbot.command_service import (
 
 
 class _FakeHistory:
+    @staticmethod
+    def write_guard():
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     def __init__(self):
         self.sessions = {}
         self.saved = 0
@@ -32,6 +38,14 @@ class _FakeHistory:
 
     def _save(self):
         self.saved += 1
+
+    def clear_session_messages(self, session_id):
+        session = self.sessions.get(session_id)
+        if session is None:
+            return False
+        session["messages"] = []
+        self._save()
+        return True
 
     def clear_all(self):
         self.cleared = True
