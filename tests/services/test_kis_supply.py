@@ -723,3 +723,53 @@ def test_kis_compare_separates_one_unit_rounding_gap_from_definition_gap_and_cou
     assert stats["unit_evidence"] == 3
     assert stats["unit_fit"]["1000000"] == 1 and stats["unit_near_fit"]["1000000"] == 2
     assert (stats["zero_pairs"], stats["zero_pairs_kis_zero"]) == (3, 2)
+
+
+def test_kis_zero_amount_is_confirmed_only_when_both_trade_volumes_are_zero(tmp_path, monkeypatch):
+    """[INFRA-125] 백만 원 단위의 0 은 그 투자자의 매수·매도 거래량이 모두 0 일 때만 실제 0 으로 저장한다.
+    거래량이 있거나 형식이 다르거나 빠지면 저장하지 않고 커버리지에도 세지 않는다."""
+    (tmp_path / "daily_prices.csv").write_text(
+        "date,ticker,close\n" + "".join(f"2026-12-01,{t},100\n" for t in ("000001", "000002", "000003", "000004")))
+    tickers = {"000001", "000002", "000003", "000004"}
+    existing = pd.DataFrame([{"date": day, "ticker": t, "foreign_buy": 1, "inst_buy": 1, "source": "toss"}
+                             for t in tickers for day in _DAYS if day != _DAYS[2]])
+    volumes = {
+        "000001": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0"},          # 외국인 거래 없음: 실제 0
+        "000002": {"frgn_shnu_vol": "0", "frgn_seln_vol": "120"},        # 매도 거래 있음: 단위 미만 금액
+        "000003": {"frgn_shnu_vol": "0"},                                 # 매도 거래량 없음: 확인 불가
+        "000004": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0.0"},        # 형식 다름: 확인 불가
+    }
+
+    def handler(method, kw):
+        if method == "POST":
+            return response({"access_token": "dummy", "expires_in": 3600})
+        ticker = kw["params"]["FID_INPUT_ISCD"]
+        return response({"rt_cd": "0", "output2": [{
+            "stck_bsop_date": _SESSIONS[2], "frgn_ntby_tr_pbmn": "0", "orgn_ntby_tr_pbmn": "-3", **volumes[ticker]}]})
+
+    from services import kis_supply
+
+    for name, value in {"KIS_SUPPLY_MODE": "backfill", "KIS_APP_KEY": "k", "KIS_APP_SECRET": "s",
+                        "KIS_SUPPLY_KRW_MULTIPLIER": "1000000", "KIS_SUPPLY_FINAL_AFTER_KST": "17:00"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(kis_supply, "_TOKEN", None)
+    monkeypatch.setattr(kis_supply, "_MIN_INTERVAL", 0)
+    monkeypatch.setattr(kis_supply, "_kst_now", lambda: pd.Timestamp("2026-12-01T18:00:00+09:00"))
+    monkeypatch.setattr(kis_supply.requests.Session, "request", lambda _s, method, url, **kw: handler(method, kw))
+    rows = collect_kis_supply(str(tmp_path), "run", "2026-12-01", tickers, existing, lambda: False)
+    assert rows == [{"date": _DAYS[2], "ticker": "000001", "foreign_buy": 0, "inst_buy": -3_000_000,
+                     "source": "kis_rounded"}]
+
+
+def test_kis_shadow_checks_zero_volume_rule_against_pykrx_real_zero():
+    """[INFRA-125] 거래량 0 인데 pykrx 가 0 이 아니면 충돌로, pykrx 실제 0 에서 거래량도 0 이면 규칙 근거로 센다."""
+    from services.kis_supply import _zero_volume_stats
+
+    compared = [({"date": "d1"}, (0, 5_000_000)), ({"date": "d2"}, (2_000_000, 0)), ({"date": "d3"}, (0, 0))]
+    records = {
+        "d1": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0", "orgn_shnu_vol": "10", "orgn_seln_vol": "0"},
+        "d2": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0", "orgn_shnu_vol": "0", "orgn_seln_vol": "0"},
+        "d3": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0", "orgn_shnu_vol": "3", "orgn_seln_vol": "3"},
+    }
+    assert _zero_volume_stats(compared, records) == {
+        "zero_volume_pairs": 4, "zero_volume_conflict": 1, "real_zero_volume_zero": 3}

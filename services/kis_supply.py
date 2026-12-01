@@ -120,11 +120,45 @@ def _near_unit(raw: int, exact: int, unit: int) -> bool:
 
 
 def _amount_cases(amounts: tuple) -> set[str]:
-    """대조 표본의 금액 유형. 배율 근거가 되는 큰 양수·음수와 단위 미만(0 포함)을 투자자별로 나눈다."""
-    return {
-        f"{investor}_{'small' if abs(int(value)) < _UNIT_EVIDENCE_MIN else 'pos' if int(value) > 0 else 'neg'}"
-        for investor, value in zip(("foreign", "inst"), amounts)
-    }
+    """대조 표본의 금액 유형. 배율 근거가 되는 큰 양수·음수와 단위 미만(0 포함)을 투자자별로 나눈다.
+    실제 0 은 거래량 규칙을 검증할 근거라 따로 표시한다."""
+    cases = set()
+    for investor, value in zip(("foreign", "inst"), amounts):
+        value = int(value)
+        cases.add(f"{investor}_{'small' if abs(value) < _UNIT_EVIDENCE_MIN else 'pos' if value > 0 else 'neg'}")
+        if value == 0:
+            cases.add(f"{investor}_zero")
+    return cases
+
+
+def _no_trades(record: dict, prefix: str) -> bool:
+    """[INFRA-125] 그 투자자의 매수·매도 거래량(주 단위 정수)이 모두 0 인지. 형식이 다르거나 없으면 거짓이다.
+
+    금액 필드는 백만 원 단위 반올림이라 0 이 단위 미만 금액일 수 있지만, 거래량은 반올림되지 않으므로
+    둘 다 0 이면 순매수 금액도 실제 0 이다(공식 필드: frgn/orgn_shnu_vol, frgn/orgn_seln_vol).
+    """
+    values = [str(record.get(f"{prefix}_{side}_vol", "")).strip() for side in ("shnu", "seln")]
+    return all(re.fullmatch(r"[+-]?[0-9]{1,16}", value) and int(value) == 0 for value in values)
+
+
+def _zero_confirmed(row: dict, record: dict) -> bool:
+    """금액이 0 인 투자자는 거래량이 모두 0 이어야 실제 0 으로 확정한다."""
+    return all(row[column] != 0 or _no_trades(record, prefix)
+               for column, prefix in (("foreign_buy", "frgn"), ("inst_buy", "orgn")))
+
+
+def _zero_volume_stats(compared: list[tuple[dict, tuple]], records_by_day: dict[str, dict]) -> dict[str, int]:
+    """대조 표본에서 거래량 0 규칙을 검증한다. zero_volume_conflict 는 거래량이 0 인데 pykrx 금액이 0 이 아닌
+    경우로, 0 이어야 규칙을 쓸 수 있다. real_zero_volume_zero 는 pykrx 실제 0 중 KIS 거래량도 0 인 수다."""
+    stats = {"zero_volume_pairs": 0, "zero_volume_conflict": 0, "real_zero_volume_zero": 0}
+    for item, expected in compared:
+        record = records_by_day.get(item["date"], {})
+        for prefix, exact in zip(("frgn", "orgn"), expected):
+            if _no_trades(record, prefix):
+                stats["zero_volume_pairs"] += 1
+                stats["zero_volume_conflict"] += int(exact) != 0
+                stats["real_zero_volume_zero"] += int(exact) == 0
+    return stats
 
 
 def _diverse_sample(exact: dict[tuple[str, str], tuple], attempts: dict[str, int], limit: int = 3) -> list[str]:
@@ -163,7 +197,7 @@ def _compare_amounts(compared: list[tuple[dict, tuple]], unit: int = 1) -> dict[
                                 "scale_mismatch": 0, "rounded_zero": 0, "unit_evidence": 0,
                                 "zero_pairs": 0, "zero_pairs_kis_zero": 0}
     for investor in ("foreign", "inst"):
-        stats.update({f"{investor}_{case}": 0 for case in ("pos", "neg", "small", "fit", "sign_mismatch")})
+        stats.update({f"{investor}_{case}": 0 for case in ("pos", "neg", "small", "zero", "fit", "sign_mismatch")})
     unit_fit = dict.fromkeys(map(str, _UNITS), 0)
     unit_near_fit = dict.fromkeys(map(str, _UNITS), 0)
     for item, expected in compared:
@@ -376,9 +410,12 @@ def _collect_locked(
             compared = [(item, exact[(ticker, item["date"])]) for item in parsed if (ticker, item["date"]) in exact]
             returned = {f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in (row.get("stck_bsop_date") for row in records
                         if isinstance(row, dict)) if isinstance(d, str) and re.fullmatch(r"[0-9]{8}", d)}
-            # [INFRA-125] 배율이 1이 아니면 KIS 0 은 단위 미만 금액일 수 있다. 실제 0 으로 확정할 수 없으므로
-            # 저장하지 않고 5거래일 커버리지에도 세지 않는다. 그 날짜는 결측으로 남는다
-            usable = [row for row in parsed if settings.unit == 1 or (row["foreign_buy"] and row["inst_buy"])]
+            records_by_day = {f"{d[:4]}-{d[4:6]}-{d[6:]}": row for row in records if isinstance(row, dict)
+                              and isinstance(d := row.get("stck_bsop_date"), str) and re.fullmatch(r"[0-9]{8}", d)}
+            # [INFRA-125] 배율이 1이 아니면 KIS 0 은 단위 미만 금액일 수 있다. 그 투자자의 매수·매도 거래량이 모두 0 일
+            # 때만 실제 0 으로 확정한다. 확정하지 못한 행은 저장하지 않고 5거래일 커버리지에도 세지 않는다
+            usable = [row for row in parsed
+                      if settings.unit == 1 or _zero_confirmed(row, records_by_day.get(row["date"], {}))]
             recovered = {row["date"] for row in usable}
             # 다른 날짜만 돌아온 경우는 복구가 아니다. 연속조회가 남았는데 멈췄으면 미확인, 끝까지 없으면 공급자 미반환이다
             outcome = ("recovered" if recovered >= wanted else "page_limit" if has_more
@@ -392,9 +429,13 @@ def _collect_locked(
                 "returned_wanted": len(wanted & returned), "unverified_zero": len(parsed) - len(usable),
                 # 설정 배율과 무관하게 금액 하나라도 0 인 행 수. 배율 1 로 돌린 shadow 에서도 1 이 아닐 때의 손실을 본다
                 "zero_amount_rows": sum(not (row["foreign_buy"] and row["inst_buy"]) for row in parsed),
+                "zero_volume_confirmed": sum(not (row["foreign_buy"] and row["inst_buy"])
+                                             and _zero_confirmed(row, records_by_day.get(row["date"], {}))
+                                             for row in parsed),
                 "valid_rows": len(usable), "remaining_pages": int(has_more),
                 "requests": requests_used - active_attempt[1],
                 "compared": len(compared), **_compare_amounts(compared, settings.unit),
+                **_zero_volume_stats(compared, records_by_day),
             }))
             active_attempt = None
             if ticker not in sample:

@@ -37,6 +37,8 @@ from services.selection_input_quality import (  # noqa: E402
 _INPUTS = ("korean_stocks_list.csv", "daily_prices.csv", "all_institutional_trend_data.csv")
 # 배율을 확정하려면 100만 원 이상 금액이 있는 대조 행이 이만큼 있어야 한다
 _MIN_UNIT_EVIDENCE = 10
+# 거래량 0 규칙을 쓰려면 pykrx 실제 0 표본에서 KIS 거래량도 0 인 투자자 금액이 이만큼 있어야 한다
+_MIN_ZERO_EVIDENCE = 3
 
 
 def _digest(path: str) -> str:
@@ -81,8 +83,9 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     fitting = [unit for unit, count in unit_near_fit.items() if evidence and count == evidence]
     unit = fitting[0] if len(fitting) == 1 and evidence >= _MIN_UNIT_EVIDENCE else None
     candidates = [(subject, d) for subject, d in attempts if d.get("role") != "sample"]
-    past_recovered = sum(d.get("outcome") == "recovered" and any(day < trade_date for day in d.get("wanted_dates", ()))
-                         for _, d in candidates)
+    past = [d for _, d in candidates if any(day < trade_date for day in d.get("wanted_dates", ()))]
+    past_recovered = sum(d.get("outcome") == "recovered" for d in past)
+    past_returned = sum(d.get("returned_wanted") == d.get("wanted") for d in past)
     cases = {case: totals[case] for case in ("foreign_pos", "foreign_neg", "inst_pos", "inst_neg",
                                              "foreign_small", "inst_small")}
     recovered = [d for _, d in candidates if d.get("outcome") == "recovered"]
@@ -99,11 +102,16 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
         "sample_cases": cases,
         "rounded_zero": totals["rounded_zero"],
         "real_zero_kis_zero": f"{totals['zero_pairs_kis_zero']}/{totals['zero_pairs']}",
+        # 거래량 0 규칙 검증: pykrx 실제 0 중 KIS 거래량 0, 거래량 0 인데 pykrx 가 0 이 아닌 충돌
+        "real_zero_volume_zero": f"{totals['real_zero_volume_zero']}/{totals['zero_pairs']}",
+        "zero_volume_conflict": totals["zero_volume_conflict"],
         "candidate_outcomes": dict(Counter(d.get("outcome", "unknown") for _, d in candidates)),
         "candidate_unverified_zero": sum(d.get("unverified_zero", 0) for _, d in candidates),
         "candidate_zero_amount_rows": sum(d.get("zero_amount_rows", 0) for _, d in candidates),
         # 배율이 1이 아니면 0 이 섞인 행은 저장하지 않으므로 그때도 복구로 남는 후보 수
         "recovered_without_zero": sum(not d.get("zero_amount_rows") for d in recovered),
+        "candidate_zero_volume_confirmed": sum(d.get("zero_volume_confirmed", 0) for _, d in candidates),
+        "past_date_returned": past_returned,
         "past_date_recovered": past_recovered,
     }
     pending, notes = [], []
@@ -121,8 +129,17 @@ def summarize(db_path: str, run_id: str, trade_date: str) -> Dict[str, object]:
     if checks["rounded_zero"]:
         notes.append(f"반올림 0 {checks['rounded_zero']}건: 배율이 1이 아니면 KIS 0 은 실제 0 으로 확정할 수 없어 "
                      "저장하지 않고 그 날짜는 결측으로 남는다")
-    if not past_recovered:
-        pending.append("과거 결측일 복구 미확인: 과거 날짜가 빠진 후보 중 recovered 가 1건 이상이어야 한다")
+    if totals["zero_volume_conflict"]:
+        pending.append(f"거래량 0 인데 pykrx 금액이 0 이 아닌 경우 {totals['zero_volume_conflict']}건: "
+                       "거래량 0 으로 실제 0 을 확정하는 규칙을 쓸 수 없다")
+    if totals["real_zero_volume_zero"] < _MIN_ZERO_EVIDENCE or totals["real_zero_volume_zero"] < totals["zero_pairs"]:
+        pending.append(f"실제 0 확인 규칙 근거 부족: pykrx 실제 0 이 {_MIN_ZERO_EVIDENCE}건 이상이고 모두 KIS 거래량 0 이어야 한다 "
+                       f"(거래량 0 {totals['real_zero_volume_zero']}/{totals['zero_pairs']})")
+    if not past_returned:
+        pending.append("과거 결측일 반환 미확인: 과거 날짜가 빠진 후보 중 그 날짜가 응답에 포함된 건이 1건 이상이어야 한다")
+    elif past_recovered < len(past):
+        notes.append(f"과거 결측일은 {past_returned}/{len(past)}건 반환됐지만 복구는 {past_recovered}건: "
+                     "나머지는 금액을 확정하지 못해 결측으로 남는다")
     pending.append("당일 자료 확정 시각 미확인: 같은 거래일을 다른 시각에 다시 shadow 해 kst_time 별 결과를 비교해야 한다")
     return {
         "kis_supply": {k: summary.get(k) for k in ("reason", "requests", "valid_rows", "kst_time", "missing")

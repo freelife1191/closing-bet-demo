@@ -162,3 +162,27 @@ def test_shadow_judges_million_won_with_one_unit_gap_and_reports_zero_rows_lost_
     assert (checks["candidate_zero_amount_rows"], checks["recovered_without_zero"]) == (1, 0)
     assert result["backfill_ready"] is False
     assert [item for item in result["pending"] if "배율" in item] == []
+
+
+def test_summary_separates_returned_past_dates_from_recovery_and_requires_zero_volume_evidence(tmp_path):
+    """[INFRA-125] 두 번째 운영 shadow 처럼 과거 결측일은 돌아왔지만 금액 0 을 확정하지 못하면
+    「반환 미확인」이 아니라 반환·복구를 나눠 보고하고, 거래량 0 규칙 근거가 부족하면 보류한다."""
+    from services.update_diagnostics import record_update_events
+
+    unit = {"1": 0, "1000": 0, "10000": 0, "1000000": 12}
+    sample = {"role": "sample", "compared": 15, "unit_evidence": 12, "unit_fit": unit, "unit_near_fit": unit,
+              "foreign_pos": 3, "foreign_neg": 3, "inst_pos": 3, "inst_neg": 3, "foreign_small": 2, "inst_small": 2,
+              "zero_pairs": 4, "zero_pairs_kis_zero": 4, "real_zero_volume_zero": 2, "zero_volume_conflict": 0}
+    candidate = {"role": "candidate", "outcome": "unusable_amounts", "wanted_dates": [DAYS[1]], "wanted": 1,
+                 "returned_wanted": 1, "unverified_zero": 1, "zero_amount_rows": 1, "zero_volume_confirmed": 0}
+    record_update_events(str(tmp_path), "r", DAYS[-1], [
+        ("kis_attempt", "000001", sample), ("kis_attempt", "000002", candidate),
+        ("kis_supply", "shadow", {"reason": "candidates_exhausted"})])
+    result = shadow.summarize(str(tmp_path / "update_diagnostics.db"), "r", DAYS[-1])
+    checks = result["checks"]
+    assert checks["unit"] == "1000000"
+    assert (checks["past_date_returned"], checks["past_date_recovered"]) == (1, 0)
+    assert checks["real_zero_volume_zero"] == "2/4"
+    assert not any("반환 미확인" in item for item in result["pending"])
+    assert any("실제 0 확인 규칙 근거 부족" in item for item in result["pending"])
+    assert any("반환됐지만 복구는 0건" in note for note in result["notes"])
