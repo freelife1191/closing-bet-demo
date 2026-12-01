@@ -21,8 +21,10 @@ const CODEX_ROLES = [
   ['ADMIN_CODEX_VCP_ENABLED', 'VCP 상세 분석'],
 ] as const;
 
-// Codex subscription models from the vibe-trading Codex catalog.
-const CODEX_MODELS = ['gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5'];
+const CODEX_MODELS = [
+  'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
+  'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5',
+];
 
 const CODEX_STATUS_LABELS = {
   connected: 'ChatGPT 로그인 확인됨',
@@ -87,6 +89,7 @@ export default function AiProviderConnections({ values, onChange }: AiProviderCo
           <label className="grid gap-1 text-sm text-gray-200">
             Codex 추론 강도
             <select className={CONTROL} value={values.ADMIN_CODEX_EFFORT || 'medium'}
+              aria-describedby="codex-effort-help"
               onChange={event => onChange('ADMIN_CODEX_EFFORT', event.target.value)}>
               <option value="low">낮음 (low)</option>
               <option value="medium">보통 (medium)</option>
@@ -104,6 +107,9 @@ export default function AiProviderConnections({ values, onChange }: AiProviderCo
             </select>
           </label>
         </div>
+        <p id="codex-effort-help" className="text-sm text-gray-300">
+          Codex가 배정된 관리자 채팅, VCP 상담, AI 리포트, VCP 상세 분석에 공통 적용됩니다.
+        </p>
         {needsVcpModel && (
           <p id="vcp-codex-model-help" className="text-sm text-amber-300">
             VCP 상세 분석을 켜려면 모델을 선택한 뒤 저장하세요.

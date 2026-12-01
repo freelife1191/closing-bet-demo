@@ -34,18 +34,26 @@ def test_report_uses_codex_only_when_selected(monkeypatch):
 
 @pytest.mark.parametrize('confidence', [75, 150])
 def test_vcp_codex_uses_existing_result_slot_and_validates_output(monkeypatch, confidence):
-    monkeypatch.setattr(codex_subscription, 'run_codex', lambda prompt, *, model, effort: json.dumps({
-        'action': 'HOLD', 'confidence': confidence, 'reason': '검증용 근거',
-    }))
-    analyzer = VCPMultiAIAnalyzer({'ADMIN_CODEX_VCP_ENABLED': 'true', 'ADMIN_CODEX_VCP_MODEL': 'fixture-model'})
+    requests = []
+
+    def run(prompt, *, model, effort):
+        requests.append((model, effort))
+        return json.dumps({'action': 'HOLD', 'confidence': confidence, 'reason': '검증용 근거'})
+
+    monkeypatch.setattr(codex_subscription, 'run_codex', run)
+    analyzer = VCPMultiAIAnalyzer({
+        'ADMIN_CODEX_VCP_ENABLED': 'true', 'ADMIN_CODEX_VCP_MODEL': 'gpt-6.2-sol', 'ADMIN_CODEX_EFFORT': 'high',
+    })
     assert analyzer.get_available_providers() == ['codex']
     result = asyncio.run(analyzer.analyze_stock('검증 종목', {'ticker': '000001'}))
+    assert requests == [('gpt-6.2-sol', 'high')]
     recommendation = result['gpt_recommendation']
     if confidence > 100:
         assert recommendation is None
     else:
         assert recommendation['provider'] == 'codex'
-        assert recommendation['model'] == 'fixture-model'
+        assert recommendation['model'] == 'gpt-6.2-sol'
+        assert recommendation['reasoning_effort'] == 'high'
         assert recommendation['input_key']
 
 
