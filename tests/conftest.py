@@ -204,6 +204,8 @@ _FILE_ROOTED_MODULES = (
     "engine.market_schedule",
     "services.paper_trading",
     "services.kr_market_realtime_price_cache",
+    # 루트 .env 를 읽는 AI 설정 스냅샷(read_ai_settings)이 개발자 PC 의 실제 설정을 보지 않게 한다
+    "services.common_env_service",
 )
 
 
