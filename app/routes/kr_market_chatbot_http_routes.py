@@ -21,7 +21,7 @@ from app.routes.route_execution import execute_json_route as _execute_json_route
 from app.routes.route_guards import require_admin
 from engine.codex_subscription import CODEX_CHAT_MODELS
 from engine.constants import CHATBOT_JSON_MAX_BYTES, PERSONAL_CHAT_MESSAGE_MAX_BYTES
-from engine.openai_profiles import OPENAI_EFFORTS
+from engine.openai_profiles import OPENAI_EFFORTS, resolve_codex_vcp_consult_model
 from services.admin_helpers import is_admin_email
 from services.kr_market_chatbot_quota_helpers import requires_chatbot_model_response
 from services.personal_plan_chat import PersonalPlanBackend, PersonalPlanTurn, PersonalPlanUnavailable, personal_plan_store
@@ -308,6 +308,8 @@ def _register_chatbot_stream_route(
                 default_session_id=context["header_session_id"],
                 logger=logger,
             )
+            if chatbot_provider == 'codex' and payload['persona'] == 'vcp' and payload['model_name'] in (None, '', 'codex'):
+                payload['model_name'] = resolve_codex_vcp_consult_model(ai_settings)
             from chatbot import get_chatbot
 
             bot = get_chatbot()
@@ -429,7 +431,8 @@ def _register_chatbot_meta_routes(kr_bp: Any, *, logger: Any) -> None:
             provider = settings.get('CHATBOT_AI_PROVIDER', 'gemini').lower()
             if _admin_codex_enabled(settings):
                 default_effort = settings.get('ADMIN_CODEX_EFFORT') or 'medium'
-                data = {'models': CODEX_CHAT_MODELS, 'current': 'codex', 'supports_attachments': False,
+                current = resolve_codex_vcp_consult_model(settings) if role == 'vcp_consult' else 'codex'
+                data = {'models': CODEX_CHAT_MODELS, 'current': current, 'supports_attachments': False,
                         'provider': 'codex', 'effort': default_effort, 'efforts': ['low', 'medium', 'high']}
             elif provider in {'claude', 'openai'}:
                 profile = (resolve_claude_profile if provider == 'claude' else resolve_openai_profile)(role, settings)

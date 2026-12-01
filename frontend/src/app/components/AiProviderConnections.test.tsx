@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import AiProviderConnections from './AiProviderConnections';
@@ -9,12 +9,22 @@ vi.mock('@/lib/api', () => ({ fetchAPI }));
 describe('AI 공급자 연결', () => {
   it('추가 GPT 모델을 제공하고 공통 추론 강도의 적용 범위를 안내한다', () => {
     render(<AiProviderConnections values={{}} onChange={vi.fn()} />);
+    const picker = within(screen.getByRole('combobox', { name: 'VCP Codex 모델' }));
     for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol']) {
-      expect(screen.getByRole('option', { name: model })).toBeTruthy();
+      expect(picker.getByRole('option', { name: model })).toBeTruthy();
     }
     expect(screen.getByLabelText('Codex 추론 강도')).toHaveAccessibleDescription(
       'Codex가 배정된 관리자 채팅, VCP 상담, AI 리포트, VCP 상세 분석에 공통 적용됩니다.',
     );
+  });
+
+  it('VCP 상담 Codex 모델을 상세 분석 모델과 별도로 편집한다', () => {
+    const change = vi.fn();
+    render(<AiProviderConnections values={{ ADMIN_CODEX_VCP_MODEL: 'gpt-6.2-astra' }} onChange={change} />);
+    const picker = screen.getByRole('combobox', { name: 'VCP 상담 Codex 모델' });
+    expect(picker).toHaveValue('gpt-6.2-sol');
+    fireEvent.change(picker, { target: { value: 'gpt-6.1-terra' } });
+    expect(change).toHaveBeenCalledExactlyOnceWith('ADMIN_CODEX_VCP_CONSULT_MODEL', 'gpt-6.1-terra');
   });
 
   it('VCP Codex 모델을 선택하고 목록에 없는 기존 설정도 표시한다', () => {

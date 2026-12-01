@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 from dotenv import dotenv_values
 
+from engine.codex_subscription import CODEX_CHAT_MODELS
+
 
 @dataclass(frozen=True)
 class OpenAIProfile:
@@ -39,6 +41,7 @@ OPENAI_EFFORTS = frozenset({"low", "medium", "high"})
 AI_SETTING_CHOICES = {
     **{f"ADMIN_CODEX_{role}_ENABLED": frozenset({"true", "false"}) for role in ("CHAT", "REPORT", "VCP")},
     "ADMIN_CODEX_EFFORT": OPENAI_EFFORTS,
+    "ADMIN_CODEX_VCP_CONSULT_MODEL": frozenset(CODEX_CHAT_MODELS[1:]),
     "AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
     "CHATBOT_AI_PROVIDER": frozenset({"gemini", "openai", "claude"}),
     "VCP_AI_PROVIDERS": frozenset({"gpt", "gemini", "gemini,gpt", "gemini,gpt,zai", "gpt,zai", "claude", "gemini,claude"}),
@@ -47,7 +50,7 @@ AI_SETTING_CHOICES = {
     **{profile[0]: OPENAI_MODELS for profile in PROFILE_SETTINGS.values()},
     **{profile[1]: OPENAI_EFFORTS for profile in PROFILE_SETTINGS.values()},
 }
-_ADMIN_CODEX_KEYS = {"ADMIN_CODEX_CHAT_ENABLED", "ADMIN_CODEX_REPORT_ENABLED", "ADMIN_CODEX_VCP_ENABLED", "ADMIN_CODEX_VCP_MODEL"}
+_ADMIN_CODEX_KEYS = {"ADMIN_CODEX_VCP_CONSULT_MODEL", "ADMIN_CODEX_CHAT_ENABLED", "ADMIN_CODEX_REPORT_ENABLED", "ADMIN_CODEX_VCP_ENABLED", "ADMIN_CODEX_VCP_MODEL"}
 _AI_RUNTIME_KEYS = {
     *AI_SETTING_CHOICES, "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY", "ZAI_MODEL", "LLM_PROVIDER",
     "ANALYSIS_GEMINI_MODEL", "GEMINI_MODEL", "VCP_SECOND_PROVIDER", *_ADMIN_CODEX_KEYS,
@@ -100,3 +103,8 @@ def resolve_claude_profile(role: str, values: Mapping[str, str]) -> OpenAIProfil
     if model not in CLAUDE_MODELS or effort not in OPENAI_EFFORTS:
         raise ValueError("Claude 모델 또는 추론 강도가 지원되지 않습니다.")
     return OpenAIProfile(model, effort)
+
+
+def resolve_codex_vcp_consult_model(settings: Mapping[str, str]) -> str:
+    model = settings.get("ADMIN_CODEX_VCP_CONSULT_MODEL", "").strip()
+    return model if model in AI_SETTING_CHOICES["ADMIN_CODEX_VCP_CONSULT_MODEL"] else "gpt-6.2-sol"

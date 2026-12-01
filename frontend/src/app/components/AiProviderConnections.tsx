@@ -106,6 +106,13 @@ export default function AiProviderConnections({ values, onChange }: AiProviderCo
               {CODEX_MODELS.map(model => <option key={model} value={model}>{model}</option>)}
             </select>
           </label>
+          <label className="grid gap-1 text-sm text-gray-200">
+            VCP 상담 Codex 모델
+            <select className={CONTROL} value={values.ADMIN_CODEX_VCP_CONSULT_MODEL || 'gpt-6.2-sol'}
+              onChange={event => onChange('ADMIN_CODEX_VCP_CONSULT_MODEL', event.target.value)}>
+              {CODEX_MODELS.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </label>
         </div>
         <p id="codex-effort-help" className="text-sm text-gray-300">
           Codex가 배정된 관리자 채팅, VCP 상담, AI 리포트, VCP 상세 분석에 공통 적용됩니다.

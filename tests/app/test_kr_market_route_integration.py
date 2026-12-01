@@ -1278,3 +1278,25 @@ def test_stale_codex_selection_does_not_dispatch_to_another_provider(monkeypatch
     })
     assert response.status_code == 409
     assert not bot.calls
+
+
+@pytest.mark.parametrize('configured,expected', [('', 'gpt-6.2-sol'), ('gpt-6.1-terra', 'gpt-6.1-terra')])
+def test_vcp_codex_catalog_matches_dispatched_model(monkeypatch, configured, expected):
+    from engine.openai_profiles import AISettings
+
+    monkeypatch.setenv('ADMIN_EMAILS', 'admin@example.test')
+    monkeypatch.setattr('engine.openai_profiles.read_ai_settings', lambda: AISettings({
+        'ADMIN_CODEX_CHAT_ENABLED': 'true',
+        'ADMIN_CODEX_VCP_CONSULT_MODEL': configured,
+        'ADMIN_CODEX_VCP_MODEL': 'gpt-6.2-astra',
+        'ADMIN_CODEX_EFFORT': 'low',
+    }))
+    bot = _DummyChatbot([{'chunk': '검증 답변'}])
+    _install_chatbot_module(monkeypatch, bot)
+    client = _create_client_with_user(user_email='admin@example.test')
+    catalog = client.get('/api/kr/chatbot/models?persona=vcp').json
+    assert (catalog['current'], catalog['effort']) == (expected, 'low')
+    response = client.post('/api/kr/chatbot', json={'message': '질문', 'persona': 'vcp'}, buffered=True)
+    assert response.status_code == 200
+    assert bot.calls[0]['model'] == expected
+    assert client.get('/api/kr/chatbot/models').json['current'] == 'codex'

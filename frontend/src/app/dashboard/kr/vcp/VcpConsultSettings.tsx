@@ -15,7 +15,7 @@ export default function VcpConsultSettings() {
       setSettings(undefined);
       try {
         const data = await fetchAPI<ChatbotModelsResponse>('/api/kr/chatbot/models?persona=vcp', { cache: 'no-store' });
-        if (request === revision) setSettings(data.current ? data : null);
+        if (request === revision) setSettings(data.current && data.current !== 'codex' ? data : null);
       } catch {
         if (request === revision) setSettings(null);
       }
@@ -31,7 +31,7 @@ export default function VcpConsultSettings() {
   return (
     <span role="status" className="break-all text-xs text-gray-400">
       {settings === undefined ? '상담 모델 확인 중…' : settings === null ? '상담 모델 확인 불가' :
-        `${settings.current === 'codex' ? 'Codex 기본 모델' : settings.current} · ${settings.effort ? `추론 ${settings.effort}` : '추론 강도 미지정'}`}
+        `${settings.current} · ${settings.effort ? `추론 ${settings.effort}` : '추론 강도 미지정'}`}
     </span>
   );
 }
