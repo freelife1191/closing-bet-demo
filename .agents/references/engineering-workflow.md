@@ -49,4 +49,4 @@
 - 완료 보고에는 실행한 검증과 결과, 실행하지 못한 검증과 이유를 적는다.
 - 후속 개선은 재현 근거, 사용자 영향, 우선순위, 다음 확인 방법을 정리한다.
 
-출처 [Agent Skills](https://github.com/addyosmani/agent-skills) · [Ponytail](https://github.com/dietrichgebert/ponytail) · [pstack for Codex](https://github.com/Aqua-123/pstack-for-codex)
+출처 [Agent Skills](https://github.com/addyosmani/agent-skills) · [Ponytail](https://github.com/dietrichgebert/ponytail) · [pstack for Codex](https://github.com/Aqua-123/pstack-for-codex) · [pstack (Claude Code 플러그인)](https://github.com/cursor/plugins/tree/main/pstack)
