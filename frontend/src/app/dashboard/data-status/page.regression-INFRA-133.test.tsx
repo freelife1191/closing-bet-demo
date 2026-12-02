@@ -37,7 +37,7 @@ vi.mock('@/hooks/useAdmin', () => ({ useAdmin: () => ({ isAdmin: false, isLoadin
 it('자동 분석이 다시 만든 항목은 완료로 보이고 실패 안내에는 남은 항목만 나온다', async () => {
   render(<DataStatusPage />);
 
-  expect(await screen.findByText('장 마감 자동 분석이 갱신했습니다.')).toBeInTheDocument();
+  expect(await screen.findByText('수동 업데이트 실패 뒤 장 마감 자동 분석 이후로 갱신됐습니다.')).toBeInTheDocument();
   expect(screen.getAllByText('업데이트 완료')).toHaveLength(1);
   expect(screen.getAllByText('업데이트 실패')).toHaveLength(1);
   const notice = screen.getByText(/최근 수동 업데이트 실패 항목/);

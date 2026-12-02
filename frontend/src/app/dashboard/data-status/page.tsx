@@ -178,7 +178,7 @@ function UpdateOutcome({ item }: { item?: UpdateItem }) {
   return (
     <div className={`mb-4 text-sm ${tone}`}>
       <span><i aria-hidden="true" className={`fas ${icon} mr-1.5`} />{label}</span>
-      {item.superseded_by === 'closing_run' && <p className="mt-1 text-xs">장 마감 자동 분석이 갱신했습니다.</p>}
+      {item.superseded_by === 'closing_run' && <p className="mt-1 text-xs">수동 업데이트 실패 뒤 장 마감 자동 분석 이후로 갱신됐습니다.</p>}
       {reason && <p className="mt-1 text-xs">{reason}</p>}
       {item.coverage && item.name === 'Daily Prices' && (
         <ul className="mt-1 text-xs">
