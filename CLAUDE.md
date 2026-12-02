@@ -317,13 +317,18 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
    그래서 수급 CSV 의 Toss 행(`source=toss`)은 근사값으로 표시되고 다음 실행이 KRX 값으로 다시 받습니다.
    종목 상세 화면과 단건 재분석은 Toss 의 거래량·추정 거래대금 대신 같은 날 `daily_prices.csv` 의 KRX 값을 쓰고
    (`local_krx_volume_and_value`), 그 값이 없으면 화면은 거래대금을 비우고 재분석은 추정값임을 로그에 남깁니다.
-   기관·외국인 수급(`create_institutional_trend`)은 별도 체인입니다. `[INFRA-128]`부터 KRX 일괄 조회 →
-   당일 확정 판정 → KRX 종목별 조회(`services/krx_ticker_supply.py`, 원 단위 정확값) → KIS(설정 시) →
-   Toss 순입니다. 당일 일괄 조회가 비었거나 실패했거나 기관 행 수가 외국인 행 수의 87% 미만이면 확정되지 않은 것으로 보고
-   `supply_source_pending` 으로 멈추며 어떤 보강도 하지 않습니다. 일괄 조회는 그 투자자가 거래한 종목만
-   주므로 빠진 종목은 종목별 조회로 채웁니다. 0 은 KRX 종목별 응답에 그 날짜 행이 없고 KRX 일별 시세도
-   무거래 행일 때만 확정합니다(`source=krx_no_trade`). 설계와 남은 단계는
-   `tasks/market-data-reliability-spec-2026-12-02.md` 에 있습니다.
+   기관·외국인 수급(`create_institutional_trend`)은 별도 체인입니다. `[INFRA-131]`부터 KRX 일괄 조회 →
+   KIS(`KIS_SUPPLY_MODE=backfill`) → Toss 순입니다.
+   - KRX 순매수 목록은 그 투자자가 거래한 종목만 싣습니다. 한쪽 목록에만 있는 종목은 다른 쪽 순매수를 0 으로
+     저장합니다. 두 목록 모두에 없는 종목(우선주처럼 목록에 실리지 않는 종목)은 0 으로 보지 않고 결측으로 둡니다.
+   - 장 마감 직후의 당일 KRX 자료는 정규장 기준의 잠정치입니다(기관 행 수가 외국인 행 수의 87% 미만).
+     기다리지 않고 쓰되 `source` 에 `_live` 를 붙이고, 다음 실행이 그 날짜를 다시 받아 확정값으로 바꿉니다.
+   - 당일 KRX 조회가 비었거나 실패하면(미게시·장애·접속 제한) KIS 로 채웁니다. KIS 값은 백만 원 반올림이라
+     `kis_rounded` 로 표시됩니다. KIS 로도 기준을 못 채우면 `supply_source_pending` 으로 실패합니다.
+   - **KRX Data Marketplace(pykrx 가 쓰는 곳)는 자동화 수단의 대량 조회를 약관으로 금지하고 IP 를 1일 제한합니다.**
+     2026-12-02 에 종목별 조회 139건을 56초에 보낸 뒤 실제로 제한됐습니다. 종목마다 KRX 를 조회하는 코드를
+     만들지 않습니다. 종목별 자료가 필요하면 KIS 같은 공식 API 를 씁니다.
+   설계와 남은 단계는 `tasks/market-data-reliability-spec-2026-12-02.md` 에 있습니다.
 4. **Market Gate GET은 저장 자료만 조회합니다.** `[INFRA-047]`부터 최신·과거 조회 모두
    외부 분석이나 백그라운드 갱신을 시작하지 않습니다. 날짜는 유효한 YYYY-MM-DD/
    YYYYMMDD만 허용하며 잘못된 값은 파일 조회 전에400으로 거부합니다. 유효 저장값·스냅샷 또는 데이터 없음
@@ -334,7 +339,7 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
    `SCHEDULER_ENABLED=false`이면 자동 가격 동기화도 시작하지 않습니다. 비리더 워커의
    포트폴리오 조회는 공유 SQLite 가격을 읽으며 외부 조회를 시작하지 않습니다.
    GET의 기존 계정 초기화·자산이력 기록은 유지하므로 완전한 DB 무쓰기 계약은 아닙니다.
-5. **Scheduler**: `services/scheduler.py`가 업무 잡 두 개와 분당 가격 동기화 복구 잡 하나를 등록합니다. Market Gate 동기화는 `MARKET_GATE_UPDATE_INTERVAL_MINUTES`(코드 기본값 30분) 간격으로 돌고, 장 마감 분석은 `CLOSING_SCHEDULE_TIME`(기본 17:00 KST) 에 하루 한 번 돌며 종가베팅은 그 체인 안에서 이어집니다. 수집 단계 실패는 10~60분 뒤 한 번 다시 시도하고, KRX 당일 수급 미확정(`supply_source_pending`)으로만 실패했으면 확정될 때까지 그날 안에서 30분 간격으로 다시 시도합니다(`[INFRA-128]`). 그래서 분석과 알림이 저녁으로 늦어질 수 있습니다. 관련 모듈: `scheduler_jobs.py`, `scheduler_loop.py`, `scheduler_runtime_status_service.py`
+5. **Scheduler**: `services/scheduler.py`가 업무 잡 두 개와 분당 가격 동기화 복구 잡 하나를 등록합니다. Market Gate 동기화는 `MARKET_GATE_UPDATE_INTERVAL_MINUTES`(코드 기본값 30분) 간격으로 돌고, 장 마감 분석은 `CLOSING_SCHEDULE_TIME`(기본 17:00 KST) 에 하루 한 번 돌며 종가베팅은 그 체인 안에서 이어집니다. 수집 단계 실패는 10~60분 뒤 한 번 다시 시도하고, 당일 KRX 조회가 비었는데 보조 공급자로도 못 채워(`supply_source_pending`) 실패했으면 그날 안에서 30분 간격으로 다시 시도합니다(`[INFRA-128]`). 관련 모듈: `scheduler_jobs.py`, `scheduler_loop.py`, `scheduler_runtime_status_service.py`
 6. **Tests**: pytest (Python), vitest (TypeScript)
 7. **루트 `AGENTS.md`**: codex 처럼 `AGENTS.md` 만 자동으로 읽는 도구의 진입점입니다.
    그 도구들은 이 파일을 읽지 않으므로 `AGENTS.md` 가 첫 절에서 이 파일을 먼저 읽도록

@@ -79,10 +79,11 @@ class ScreeningConfig:
     SUPPLY_FALLBACK_MAX_TICKERS: int = 120
     SUPPLY_FALLBACK_MIN_INTERVAL_SECONDS: float = 0.25
     SUPPLY_FALLBACK_PROVIDER_ERROR_LIMIT: int = 3
-    # [INFRA-128] 당일 일괄 수급에서 기관 행 수가 외국인 행 수의 이 비율보다 적으면 KRX 게시가 끝나지 않은 것으로 본다.
-    # 2026-11-25~12-01 확정 자료는 0.914~0.943, 12-01 19:28·12-02 16:04 미확정 자료는 0.804·0.764 였다
+    # [INFRA-131] 당일 일괄 수급에서 기관 행 수가 외국인 행 수의 이 비율보다 적으면 정규장 기준의 잠정치로 본다.
+    # 저녁의 확정 반영 전이며 값은 쓰되 source 에 _live 를 붙여 다음 실행이 확정값으로 바꾸게 한다.
+    # 2026-11-25~12-01 확정 자료는 0.914~0.943, 12-01 19:28·12-02 16:04~18:14 잠정 자료는 0.804·0.765 였다
     SUPPLY_PROVISIONAL_INSTITUTION_RATIO: float = 0.87
-    # 당일 수급 미확정으로 실패한 장 마감 실행을 다시 시도하는 간격(분). 그날 자정까지만 반복한다
+    # 당일 수급이 아직 게시되지 않았거나 조회에 실패해 멈춘 장 마감 실행을 다시 시도하는 간격(분). 그날 자정까지만 반복한다
     SUPPLY_PENDING_RETRY_MINUTES: int = 30
     MARKETS: tuple = ("KOSPI", "KOSDAQ")
 

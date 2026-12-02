@@ -730,7 +730,7 @@ _PUBLIC_STATUS_KEYS = ("isRunning", "stopRequested", "startTime", "currentItem")
 _PUBLIC_ITEM_KEYS = ("name", "status", "reason")
 _PUBLIC_COVERAGE_KEYS = (
     "target_valid", "window_complete", "required", "expected", "priced", "kis_mode", "kis_reason", "kis_valid_rows",
-    "krx_reason", "krx_valid_rows", "foreign_rows", "institution_rows",
+    "foreign_rows", "institution_rows",
 )
 _PUBLIC_CLOSING_KEYS = ("trade_date", "status", "attempt", "stage", "started_at", "finished_at", "failed_steps", "supply_reason")
 _PUBLIC_QUALITY_KEYS = ("trade_date", "expected_count", "price_count", "supply_count", "supply_sources", "approximate")

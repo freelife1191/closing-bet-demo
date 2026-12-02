@@ -58,8 +58,18 @@ class SelectionInputShortfall(ValueError):
         self.quality = quality
 
 
-# 원 단위 정확값인 출처. krx_ticker·krx_no_trade 는 KRX 종목별 조회와 무거래 확정이다([INFRA-128])
-_EXACT_SUPPLY_SOURCES = frozenset({"pykrx", "krx_ticker", "krx_no_trade", "kis_exact", "unknown"})
+# 원 단위 확정값인 출처. 잠정(_live)·반올림(kis_rounded)·근사(toss) 행은 들어가지 않는다
+_EXACT_SUPPLY_SOURCES = frozenset({"pykrx", "kis_exact", "unknown"})
+# [INFRA-131] 잠정 행의 source 접미사. 당일 정규장 기준의 KRX 값이며 저녁의 확정 반영 전이다.
+# 값은 쓰되 다음 실행이 그 날짜를 다시 받아 확정값으로 바꾼다
+LIVE_SUFFIX = "_live"
+
+
+def live_supply_rows(frame: pd.DataFrame) -> pd.Series:
+    """잠정 행 표시. source 열이 없으면 모두 False 다."""
+    if "source" not in frame.columns:
+        return pd.Series(False, index=frame.index)
+    return frame["source"].astype("string").str.endswith(LIVE_SUFFIX).fillna(False).astype(bool)
 
 
 def _session_offset() -> pd.offsets.CustomBusinessDay:

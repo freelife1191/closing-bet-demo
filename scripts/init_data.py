@@ -75,11 +75,10 @@ from engine.market_schedule import MarketSchedule
 from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 from services.kis_supply import collect_kis_supply, last_kis_outcome
-from services.krx_ticker_supply import collect_krx_ticker_supply, last_krx_outcome
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
-    KST, SelectionInputQuality, complete_supply_rows, require_selection_inputs, selection_supply_window, selection_universe,
+    KST, LIVE_SUFFIX, SelectionInputQuality, complete_supply_rows, live_supply_rows, require_selection_inputs, selection_supply_window, selection_universe,
     supply_candidate_order, supply_coverage, supply_coverage_ready, supply_shortfall_text, valid_price_tickers,
     valid_supply_amounts, valid_unique_supply_rows,
 )
@@ -1081,7 +1080,9 @@ def _merge_save_csv(new_df: pd.DataFrame, file_path: str, *, repair_supply: bool
                 keys = pd.MultiIndex.from_frame(valid_new[["date", "ticker"]])
                 existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
                 # 같은 키가 중복된 행은 선정 단계가 결측으로 보므로 유효한 대체 행이 있으면 바꾼다
-                valid_existing = valid_supply_amounts(existing_df) & ~existing_df.duplicated(["date", "ticker"], keep=False)
+                # [INFRA-131] 잠정(_live) 행도 같은 키의 대체 행이 오면 바꾼다. 확정된 뒤의 실행이 그 값을 교체한다
+                valid_existing = (valid_supply_amounts(existing_df) & ~existing_df.duplicated(["date", "ticker"], keep=False)
+                                  & ~live_supply_rows(existing_df))
                 existing_df = existing_df.loc[valid_existing | ~existing_keys.isin(keys)]
                 existing_keys = pd.MultiIndex.from_frame(existing_df[["date", "ticker"]])
                 valid_new = valid_new.loc[~pd.MultiIndex.from_frame(valid_new[["date", "ticker"]]).isin(existing_keys)]
@@ -1496,6 +1497,8 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 # [INFRA-126] 근사 출처(Toss 수량×종가, KIS 백만 원 반올림)가 든 날짜는 pykrx 정확값으로 다시 받는다.
                 # pykrx 가 그 종목을 주지 않으면 repair 병합이 아닌 일반 병합이라도 근사 행은 그대로 남는다
                 refetch_dates |= set(in_window.loc[in_window['source'].isin(['toss', 'kis_rounded']), 'date'])
+                # [INFRA-131] 잠정(_live) 행이 든 날짜도 다시 받아 확정값으로 바꾼다
+                refetch_dates |= set(in_window.loc[live_supply_rows(in_window), 'date'])
         if refetch_dates:
             log(f"수급 데이터: 근사·부분 날짜 {len(refetch_dates)}개를 다시 수집합니다: {sorted(refetch_dates)}", "WARNING")
             start_date_obj = min(start_date_obj, datetime.strptime(min(refetch_dates)[:10], '%Y-%m-%d'))
@@ -1545,20 +1548,30 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 # 인덱스: 티커
                 combined_rows = []
                 
-                # [INFRA-095] 한쪽 프레임에만 있거나 값이 비면 결측이다. 0 으로 채우지 않고 저장하지 않는다.
-                # 다시 받는 날짜([INFRA-094])도 같은 교집합이라 한쪽 누락이 기존 값을 지우지 않는다.
+                # [INFRA-131] KRX 순매수 목록은 그 투자자가 거래한 종목만 싣는다. 한쪽 목록에만 있는 종목은 다른 쪽
+                # 투자자가 거래하지 않은 것이므로 그쪽 순매수는 0 이다. 2026-12-02 대조에서 외국인 목록에만 있던
+                # 136종목의 KRX 종목별 기관 값이 모두 0 이었고, KIS 로 본 13종목도 같았다.
+                # 두 목록 모두에 없는 종목(우선주 등 목록 자체에 실리지 않는 종목)은 0 으로 보지 않고 결측으로 둔다.
+                # 두 프레임 중 하나라도 비면 그 날짜는 저장하지 않는다([INFRA-095]). 값이 빈 칸이면 그 종목만 결측이다.
                 # 순매수거래대금 열이 없으면 KeyError 로 아래 except 가 그 날짜를 저장 없이 건너뛴다
-                target_intersect = set(df_foreign.index) & set(df_inst.index) & tickers_set
-                metrics["universe_overlap"] = len(target_intersect & watch_tickers)
+                # 당일이고 기관 행이 외국인 행보다 뚜렷이 적으면 정규장 기준의 잠정치다. 값은 쓰고 표시를 남긴다
+                row_source = 'pykrx' + (LIVE_SUFFIX if (
+                    cur_date_fmt == datetime.now(KST).strftime('%Y-%m-%d')
+                    and len(df_inst) < len(df_foreign) * SCREENING.SUPPLY_PROVISIONAL_INSTITUTION_RATIO
+                ) else '')
+                if row_source != 'pykrx':
+                    metrics["provisional"] = 1
+                metrics["universe_overlap"] = len(set(df_foreign.index) & set(df_inst.index) & watch_tickers)
+                listed = set() if df_foreign.empty or df_inst.empty else (set(df_foreign.index) | set(df_inst.index)) & tickers_set
                 # 중복 티커와 비유한 수치는 결측이며 다른 종목의 유효 행은 유지한다.
-                target_intersect -= set(df_foreign.index[df_foreign.index.duplicated()])
-                target_intersect -= set(df_inst.index[df_inst.index.duplicated()])
+                listed -= set(df_foreign.index[df_foreign.index.duplicated()])
+                listed -= set(df_inst.index[df_inst.index.duplicated()])
                 if df_foreign.empty != df_inst.empty:
                     log(f"[Supply Trend] {cur_date_fmt} 한쪽 투자자 프레임만 비어 저장 생략", "WARNING")
 
-                for ticker in target_intersect:
-                    f_val = df_foreign.loc[ticker, '순매수거래대금']
-                    i_val = df_inst.loc[ticker, '순매수거래대금']
+                for ticker in listed:
+                    f_val = df_foreign.loc[ticker, '순매수거래대금'] if ticker in df_foreign.index else 0
+                    i_val = df_inst.loc[ticker, '순매수거래대금'] if ticker in df_inst.index else 0
                     try:
                         if not (math.isfinite(float(f_val)) and math.isfinite(float(i_val))):
                             continue
@@ -1570,7 +1583,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                         'ticker': ticker,
                         'foreign_buy': foreign_amount,
                         'inst_buy': institution_amount,
-                        'source': 'pykrx',
+                        'source': row_source,
                     })
                 
                 metrics["valid_rows"] = sum(row["ticker"] in watch_tickers for row in combined_rows)
@@ -1607,25 +1620,18 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             set_supply_failure("supply_prices_missing", counts)
             log(f"수급 보강 생략: {target_day} 유효 종가 {counts['priced']}/{counts['expected']}, 기준 {counts['required']}", "WARNING")
             return False
-        foreign_rows, institution_rows = target_metrics.get("foreign_rows", 0), target_metrics.get("institution_rows", 0)
-        if target_day == datetime.now(KST).strftime("%Y-%m-%d") and (
-            foreign_rows == 0 or institution_rows < foreign_rows * SCREENING.SUPPLY_PROVISIONAL_INSTITUTION_RATIO
-        ):
-            # [INFRA-128] KRX 가 당일 기관 수급을 아직 다 게시하지 않았거나(일괄 조회가 비었거나 실패한 경우 포함)
-            # 확정을 확인하지 못했다. 이때 종목별 조회의 0 은 실제 0 인지 미게시인지 구분되지 않으므로
-            # 보강하지 않고, 공급자 요청 한도도 쓰지 않는다
-            pending = {**counts, "foreign_rows": foreign_rows, "institution_rows": institution_rows}
-            set_supply_failure("supply_source_pending", pending)
-            record_update_events(data_dir, diagnostic_id, target_day, [("supply_pending", "pykrx", pending)])
-            log(f"수급 보강 보류: {target_day} KRX 당일 수급 미확정(기관 {institution_rows}행 / 외국인 {foreign_rows}행)", "WARNING")
-            return False
-        krx_rows = collect_krx_ticker_supply(
-            data_dir, diagnostic_id, target_day, watch_tickers, existing_df, lambda: shared_state.STOP_REQUESTED,
-            lambda ticker, start, end: stock.get_market_trading_value_by_date(start, end, ticker, detail=True),
-        )
-        if krx_rows:
-            existing_df = _merge_save_csv(pd.DataFrame(krx_rows), file_path, repair_supply=True)
-            counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
+        # [INFRA-131] 이번 실행이 당일 일괄 조회를 했는데 비었거나 실패했다(미게시, 장애, 접속 제한).
+        # 기다리지 않고 공식 보조 공급자(KIS)로 채우고, 그래도 모자라면 이 사유로 실패를 남겨 다시 시도하게 한다
+        bulk_missing = (target_day == datetime.now(KST).strftime("%Y-%m-%d") and bool(target_metrics)
+                        and not target_metrics.get("foreign_rows"))
+        if bulk_missing:
+            record_update_events(data_dir, diagnostic_id, target_day, [("supply_pending", "pykrx", {
+                **counts, "foreign_rows": 0, "institution_rows": target_metrics.get("institution_rows", 0),
+            })])
+            log(f"KRX 당일 수급 일괄 조회가 비었거나 실패했습니다({target_day}). 보조 공급자로 채웁니다", "WARNING")
+        elif target_metrics.get("provisional"):
+            log(f"수급 잠정치로 진행: {target_day} 정규장 기준(기관 {target_metrics.get('institution_rows')}행 / "
+                f"외국인 {target_metrics.get('foreign_rows')}행). 확정값은 다음 실행이 다시 받습니다", "WARNING")
         kis_rows = collect_kis_supply(
             os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
             lambda: shared_state.STOP_REQUESTED,
@@ -1646,9 +1652,9 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         ):
             return True
         # [INFRA-127] Toss 중단 사유 옆에 KIS 상태(비활성·설정 부족·요청 한도 등)를 함께 남긴다
-        set_supply_failure(supply_failure_reason(), {
-            **(supply_failure_coverage() or counts), **last_kis_outcome(), **last_krx_outcome(),
-        })
+        # [INFRA-131] KRX 당일 조회가 비어 보조 공급자로도 못 채웠으면 그 사유를 남겨 정기 실행이 다시 시도하게 한다
+        set_supply_failure("supply_source_pending" if bulk_missing else supply_failure_reason(),
+                           {**(supply_failure_coverage() or counts), **last_kis_outcome()})
         return False
 
     except Exception as e:

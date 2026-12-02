@@ -81,30 +81,13 @@ interface SupplyCoverage {
   kis_mode?: string;
   kis_reason?: string;
   kis_valid_rows?: number;
-  krx_reason?: string;
-  krx_valid_rows?: number;
   foreign_rows?: number;
   institution_rows?: number;
 }
 
-// KRX 종목별 조회 보강의 종료 사유(services/krx_ticker_supply.py)
-const KRX_REASONS: Record<string, string> = {
-  coverage_met: '기준 충족',
-  candidate_exhausted: '후보 소진',
-  request_limit: '실행당 요청 한도 도달',
-  provider_errors: 'KRX 응답 없음 연속 발생',
-  user_stop: '사용자 중단',
-  not_trading_day: '거래일 아님',
-};
-
 function krxStatusText(coverage: SupplyCoverage): string | null {
-  if (typeof coverage.institution_rows === 'number' && typeof coverage.foreign_rows === 'number') {
-    return `KRX 당일 게시: 기관 ${formatCount(coverage.institution_rows)}행 / 외국인 ${formatCount(coverage.foreign_rows)}행`;
-  }
-  if (!coverage.krx_reason) return null;
-  const rows = typeof coverage.krx_valid_rows === 'number' && coverage.krx_valid_rows > 0
-    ? `, 보강 행 ${formatCount(coverage.krx_valid_rows)}` : '';
-  return `KRX 종목별 보강: ${KRX_REASONS[coverage.krx_reason] ?? coverage.krx_reason}${rows}`;
+  if (typeof coverage.institution_rows !== 'number' || typeof coverage.foreign_rows !== 'number') return null;
+  return `KRX 당일 게시: 기관 ${formatCount(coverage.institution_rows)}행 / 외국인 ${formatCount(coverage.foreign_rows)}행`;
 }
 
 const KIS_REASONS: Record<string, string> = {
@@ -161,7 +144,7 @@ const UPDATE_REASONS: Record<string, string> = {
   prices_stopped: '사용자 요청으로 가격 갱신이 중단되었습니다.',
   prices_collection_failed: '가격 수집 중 오류가 발생했거나 기준일 가격이 없습니다.',
   supply_coverage_shortfall: '기준일 수급 또는 유효 종가 종목의 5거래일 수급이 수집 기준에 미달했습니다.',
-  supply_source_pending: 'KRX 당일 수급이 아직 확정되지 않았거나 확정 여부를 확인하지 못했습니다. 확정된 뒤 다시 실행하세요. 장 마감 자동 분석은 30분 간격으로 다시 시도합니다.',
+  supply_source_pending: 'KRX 당일 수급이 아직 게시되지 않았거나 조회에 실패했습니다. 잠시 뒤 다시 실행하세요. 장 마감 자동 분석은 30분 간격으로 다시 시도합니다.',
   supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 또는 5거래일 수급이 부족합니다.',
   supply_provider_client_state: '공급자가 요청 클라이언트 상태를 거부해 보완 수집을 중단했습니다. 종목 자료 없음과 다른 공급자 측 거부입니다.',
   supply_provider_errors: '공급자 오류가 연속 발생해 보완 수집을 중단했습니다.',
@@ -846,7 +829,7 @@ export default function DataStatusPage() {
           {(data.closing_run?.attempt ?? 1) > 1 && <p>수집 실패 후 재시도 ({data.closing_run?.attempt}회차)</p>}
           {data.closing_run?.status === 'failed' && data.closing_run.supply_reason === 'supply_source_pending'
             && data.closing_run.trade_date === new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Seoul' }) && (
-            <p>KRX 당일 수급 확정 대기 중 · 30분 간격으로 자동 재시도</p>
+            <p>KRX 당일 수급 게시 대기 중 · 30분 간격으로 자동 재시도</p>
           )}
           {data.closing_run?.stage && <p>단계 {CLOSING_STAGE_LABELS[data.closing_run.stage] || data.closing_run.stage}</p>}
           {!!data.closing_run?.failed_steps?.length && (

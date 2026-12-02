@@ -32,9 +32,12 @@ _HOSTS = {
     "demo": "https://openapivts.koreainvestment.com:29443",
 }
 _PATH = "/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily"
-_MIN_INTERVAL = 1.0
-_MAX_REQUESTS = 30
-_MAX_SECONDS = 90
+# [INFRA-131] KRX 일괄 조회를 쓸 수 없는 날에는 대상 전체(약 2,000종목)를 KIS 로 채워야 한다.
+# 2026-12-02 실측에서 0.2초 간격은 7번째 요청에 초당 건수 초과(EGW00201)로 막혔다. 0.4초 간격으로 보내고
+# 요청 수와 시간에 상한을 둔다(2,000종목이면 약 14분)
+_MIN_INTERVAL = 0.4
+_MAX_REQUESTS = 2500
+_MAX_SECONDS = 1200
 _MIN_AMOUNT = -(2**63)
 _MAX_AMOUNT = 2**63 - 1
 _UNITS = (1, 1000, 10000, 1000000)

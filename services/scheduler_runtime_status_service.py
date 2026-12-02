@@ -61,10 +61,9 @@ def _runtime_status_lock(data_dir: str):
 def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
     """재시도는 결과 생성 전 실패에만, 첫 실행 뒤 같은 거래일에 한 번 허용한다.
 
-    [INFRA-128] KRX 당일 수급 미확정(supply_source_pending)으로만 실패했으면 확정될 때까지 그날 안에서
-    SUPPLY_PENDING_RETRY_MINUTES 간격으로 다시 시도한다. 확정 시각이 17:00 정기 실행과 한 시간 창보다 늦기 때문이다.
-    미확정 재시도 뒤에 다른 사유로 실패하면 attempt 가 이미 1 을 넘었으므로 더 시도하지 않는다. 확정 자료로도
-    실패한 실행을 저녁 내내 반복하지 않으려는 것이다.
+    [INFRA-128] KRX 당일 수급이 게시되지 않았거나 조회에 실패해(supply_source_pending) 멈췄으면 그날 안에서
+    SUPPLY_PENDING_RETRY_MINUTES 간격으로 다시 시도한다. 그 재시도 뒤에 다른 사유로 실패하면 attempt 가 이미
+    1 을 넘었으므로 더 시도하지 않는다. 자료를 받고도 실패한 실행을 저녁 내내 반복하지 않으려는 것이다.
     """
     steps = run.get("failed_steps")
     if (
