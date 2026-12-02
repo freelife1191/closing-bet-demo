@@ -6,6 +6,12 @@ pytest 공통 설정
 
 import os
 
+# [INFRA-134] 테스트가 이 서버의 .env 를 읽지 않게 한다. load_dotenv() 는 상위 디렉터리까지 올라가 .env 를 찾으므로
+# worktree 에서도 운영 설정이 들어왔다. 운영 서버에 저장된 AI 공급자·모델 설정 때문에 LLM 관련 테스트 24건이
+# 이 호스트에서만 실패했고, 그중 하나는 실제 Codex CLI 를 실행했다. .env 파일을 직접 읽는 경로는 아래
+# _isolate_repo_writes 가 막는다
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+
 # [INFRA-121] .env 의 KRX 자격 증명으로 pykrx 가 로그인하지 않게 한다. load_dotenv 는 이미 있는 키를
 # 덮어쓰지 않으므로 프로젝트 모듈 import 전에 빈 값으로 둔다
 os.environ["KRX_ID"] = ""
@@ -238,6 +244,11 @@ def _isolate_repo_writes(tmp_path, tmp_path_factory, monkeypatch):
         if module is not None:
             relative = Path(module.__file__).resolve().relative_to(PROJECT_ROOT)
             monkeypatch.setattr(module, "__file__", str(fake_root / relative))
+    # [INFRA-134] 저장소 .env 를 직접 읽고 쓰는 경로(AI 설정 스냅샷, 관리자 설정 저장, Market Gate 주기)가 운영 파일에
+    # 닿지 않게 한다. 자기 .env 가 필요한 테스트는 resolve_env_path 나 resolve_project_root 를 다시 돌린다
+    from services import common_env_service
+
+    monkeypatch.setattr(common_env_service, "resolve_project_root", lambda: str(fake_root))
     # 루트 .env 를 읽는 AI 설정 스냅샷(read_ai_settings)이 개발자 PC 의 실제 설정·키를 보지 않게 한다.
     # 지연 import 되는 모듈이고 .env 읽기는 세션 끝 검사가 잡지 못하므로 처음 쓰는 테스트 전에 불러 둔다
     env_service = importlib.import_module("services.common_env_service")
