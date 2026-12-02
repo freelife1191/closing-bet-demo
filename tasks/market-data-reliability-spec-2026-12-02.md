@@ -110,8 +110,9 @@ A 를 택한다. 지금 필요한 공급자는 데이터 종류마다 두세 개
 ### 3단계 — 비공식 Toss 폐기, 공식 Toss 로 실시간 시세 교체
 
 - 수급 체인에서 Toss 비공식 백필을 제거한다. 한 달째 0행이고, 살아나도 근사값이라 정확값 체인에 설 자리가 없다.
-- 모의투자 가격 동기화(`services/paper_trading_price_fetchers.py`)의 1순위를 공식 `/api/v1/prices`(한 번에 200종목)로 바꾼다. 지금은 매분 400 을 받고 Naver 로 넘어가 하루 약 2,760건의 경고가 쌓인다.
-- 선행 조건: Toss WTS 설정에서 서버 IP 를 허용 목록에 등록(소유자 작업).
+- 모의투자 가격 동기화(`services/paper_trading_price_fetchers.py`)의 1순위를 공식 `/api/v1/prices`(한 번에 200종목)로 바꾼다. 지금은 매분 400 을 받고 Naver 로 넘어가 하루 약 2,760건의 경고가 쌓인다. **`[INFRA-129]`로 완료.** 서버 IP 는 이미 허용돼 있었고, 실제 응답으로 보유 12종목을 모두 받았다.
+- 남은 것: `fetch_stock_price`(`engine/data_sources_stock_price.py`, `scripts/init_data.py`)와 `TossCollector`(종목 정보·재무·투자지표·수급)는 아직 비공식 API 를 부른다. 공식 API 에는 재무·투자지표가 없으므로 종가베팅 분석이 그 값을 어디서 받을지부터 정해야 한다.
+- 알아 둘 차이: 공식 API 의 `lastPrice` 는 장 마감 뒤 시간외 체결을 반영한다. 12-02 17:17 대조에서 5종목 중 2종목이 Naver 값과 호가 한 단위 달랐다.
 
 ### 4단계 — 일별 시세 품질
 

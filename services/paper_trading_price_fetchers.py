@@ -9,6 +9,8 @@ Paper Trading 가격 수집 유틸리티
 from __future__ import annotations
 
 import logging
+import os
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
@@ -19,6 +21,9 @@ from engine.ticker_utils import normalize_ticker
 
 
 _normalize_ticker = normalize_ticker
+_TOSS_OPENAPI_URL = "https://openapi.tossinvest.com"
+_TOSS_TOKEN: tuple[str, float] | None = None
+_TOSS_TOKEN_LOCK = threading.Lock()
 
 
 def _is_normalized_unique_ticker_list(tickers: list[str]) -> bool:
@@ -124,6 +129,39 @@ def _fetch_pykrx_batch_close_map(
     return _extract_krx_close_map(batch_df if isinstance(batch_df, pd.DataFrame) else pd.DataFrame())
 
 
+def _toss_access_token(session: Any, timeout_sec: float, logger: Any, *, renew: bool = False) -> str | None:
+    """[INFRA-129] Toss 증권 공식 Open API 토큰. 자격 증명이 없거나 발급이 거부되면 None 이다.
+
+    클라이언트당 유효한 토큰은 하나뿐이라 다시 발급하면 앞의 토큰이 폐기된다(공식 문서).
+    shortcut: 프로세스 안 캐시, 가격 동기화를 스케줄러 리더 밖의 워커도 돌리게 되면 공유 저장소로 옮긴다
+    """
+    global _TOSS_TOKEN
+    with _TOSS_TOKEN_LOCK:
+        if not renew and _TOSS_TOKEN and time.monotonic() < _TOSS_TOKEN[1]:
+            return _TOSS_TOKEN[0]
+        _TOSS_TOKEN = None
+        client_id, client_secret = (os.getenv(name, "").strip() for name in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET"))
+        if not client_id or not client_secret:
+            logger.debug("Toss Open API 자격 증명이 없어 Toss 시세를 건너뜁니다.")
+            return None
+        try:
+            response = session.post(f"{_TOSS_OPENAPI_URL}/oauth2/token", timeout=timeout_sec, data={
+                "grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret,
+            })
+            payload = response.json() if response.status_code == 200 else {}
+            token, ttl = payload.get("access_token"), float(payload.get("expires_in", 0))
+        except Exception as error:
+            # 요청 예외에는 본문·자격 증명이 실릴 수 있어 종류만 남긴다
+            logger.warning(f"Toss Open API 토큰 발급 실패: {type(error).__name__}")
+            return None
+        if not isinstance(token, str) or not token or ttl <= 0:
+            # 403 은 허용 IP 미등록일 때 온다. 응답 본문은 기록하지 않는다
+            logger.warning(f"Toss Open API 토큰 발급 거부: HTTP {response.status_code}")
+            return None
+        _TOSS_TOKEN = (token, time.monotonic() + max(0.0, ttl - 60))
+        return token
+
+
 def fetch_prices_toss(
     *,
     session: Any,
@@ -135,7 +173,10 @@ def fetch_prices_toss(
     retry_max_delay_sec: float,
     logger: Any,
 ) -> Dict[str, int]:
-    """Toss API에서 여러 종목 가격을 한 번에 조회한다."""
+    """Toss 증권 공식 Open API 에서 여러 종목의 현재가를 한 번에 조회한다(호출당 최대 200종목).
+
+    [INFRA-129] 비공식 wts-info-api 는 2026-11-04 부터 모든 요청을 invalid-client-state 로 거부한다.
+    """
     if not tickers:
         return {}
 
@@ -143,43 +184,42 @@ def fetch_prices_toss(
     if not normalized_tickers:
         return {}
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
-    ticker_map = {ticker: ticker for ticker in normalized_tickers}
-    toss_codes = [f"A{ticker}" for ticker in normalized_tickers]
     normalized_timeout_sec = _normalize_positive_float(
         request_timeout_sec,
         default=8.0,
         minimum=1.0,
     )
     normalized_retry_count = max(1, int(retry_count))
+    token = _toss_access_token(session, normalized_timeout_sec, logger)
+    if not token:
+        return {}
+    wanted = set(normalized_tickers)
+    reissued = False
 
     prices: Dict[str, int] = {}
-    for i in range(0, len(toss_codes), chunk_size):
-        chunk = toss_codes[i : i + chunk_size]
-        codes_str = ",".join(chunk)
-        url = (
-            "https://wts-info-api.tossinvest.com/api/v3/stock-prices/details"
-            f"?productCodes={codes_str}"
-        )
+    for i in range(0, len(normalized_tickers), chunk_size):
+        url = f"{_TOSS_OPENAPI_URL}/api/v1/prices?symbols={','.join(normalized_tickers[i : i + chunk_size])}"
 
         for attempt in range(normalized_retry_count):
             try:
-                response = session.get(url, headers=headers, timeout=normalized_timeout_sec)
+                response = session.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=normalized_timeout_sec)
                 if response.status_code == 200:
-                    results = response.json().get("result", [])
-                    for item in results:
-                        raw_code = item.get("code", "")
-                        clean_code = raw_code[1:] if raw_code.startswith("A") else raw_code
-                        original_ticker = ticker_map.get(clean_code)
-                        close = item.get("close")
-                        if original_ticker and close is not None:
-                            prices[original_ticker] = int(close)
+                    for item in response.json().get("result", []):
+                        try:
+                            symbol, price = item.get("symbol"), int(float(item.get("lastPrice")))
+                        except (AttributeError, TypeError, ValueError, OverflowError):
+                            continue
+                        if symbol in wanted and price > 0:
+                            prices[symbol] = price
                     break
+
+                if response.status_code == 401 and not reissued:
+                    # 다른 프로세스가 토큰을 다시 발급해 이 토큰이 폐기됐을 수 있다. 실행당 한 번만 다시 받는다
+                    reissued = True
+                    token = _toss_access_token(session, normalized_timeout_sec, logger, renew=True)
+                    if not token:
+                        return prices
+                    continue
 
                 if response.status_code == 429:
                     wait_seconds = _compute_retry_delay_seconds(
@@ -207,10 +247,11 @@ def fetch_prices_toss(
                     logger.warning(f"Toss API returned {response.status_code} after retries")
                     break
 
-                logger.warning(
-                    f"Toss API returned {response.status_code}: {response.text[:100]}"
-                )
+                logger.warning(f"Toss API returned {response.status_code}")
                 if 400 <= response.status_code < 500:
+                    # 인증·권한 거부는 다음 묶음도 같은 결과다
+                    if response.status_code in (401, 403):
+                        return prices
                     break
             except Exception as error:
                 if attempt < normalized_retry_count - 1:
@@ -222,10 +263,10 @@ def fetch_prices_toss(
                     time.sleep(wait_seconds)
                     logger.warning(
                         f"Toss API Retry {attempt + 1}/{normalized_retry_count} failed "
-                        f"(timeout={normalized_timeout_sec}s, next_wait={wait_seconds}s): {error}"
+                        f"(timeout={normalized_timeout_sec}s, next_wait={wait_seconds}s): {type(error).__name__}"
                     )
                 else:
-                    logger.error(f"Toss API Error after retries: {error}")
+                    logger.error(f"Toss API Error after retries: {type(error).__name__}")
 
     return prices
 

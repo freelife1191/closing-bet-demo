@@ -139,7 +139,8 @@ def test_refresh_price_cache_once_chains_providers_only_for_missing_tickers(monk
         _cleanup_service(service)
 
 
-def test_fetch_prices_toss_parses_bulk_response():
+def test_fetch_prices_toss_parses_bulk_response(monkeypatch):
+    monkeypatch.setattr("services.paper_trading_price_fetchers._toss_access_token", lambda *_a, **_k: "token")
     service = _build_service()
     try:
         session = _FakeSession(
@@ -148,8 +149,8 @@ def test_fetch_prices_toss_parses_bulk_response():
                     200,
                     {
                         "result": [
-                            {"code": "A005930", "close": 70200},
-                            {"code": "A000660", "close": 121000},
+                            {"symbol": "005930", "lastPrice": "70200"},
+                            {"symbol": "000660", "lastPrice": "121000"},
                         ]
                     },
                 )
@@ -160,19 +161,20 @@ def test_fetch_prices_toss_parses_bulk_response():
 
         assert prices == {"005930": 70200, "000660": 121000}
         assert len(session.calls) == 1
-        assert "productCodes=A005930,A000660" in session.calls[0][0]
+        assert "symbols=005930,000660" in session.calls[0][0]
     finally:
         _cleanup_service(service)
 
 
-def test_fetch_prices_toss_normalizes_and_deduplicates_input_tickers():
+def test_fetch_prices_toss_normalizes_and_deduplicates_input_tickers(monkeypatch):
+    monkeypatch.setattr("services.paper_trading_price_fetchers._toss_access_token", lambda *_a, **_k: "token")
     service = _build_service()
     try:
         session = _FakeSession(
             [
                 _FakeResponse(
                     200,
-                    {"result": [{"code": "A005930", "close": 70200}]},
+                    {"result": [{"symbol": "005930", "lastPrice": "70200"}]},
                 )
                 ],
             )
@@ -181,7 +183,7 @@ def test_fetch_prices_toss_normalizes_and_deduplicates_input_tickers():
 
         assert prices == {"005930": 70200}
         assert len(session.calls) == 1
-        assert "productCodes=A005930" in session.calls[0][0]
+        assert session.calls[0][0].endswith("symbols=005930")
     finally:
         _cleanup_service(service)
 

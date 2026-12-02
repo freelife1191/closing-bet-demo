@@ -303,6 +303,11 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
 1. **Ports**: Flask 5501, Next.js 3500
 2. **Logs**: `logs/backend.log`, `logs/frontend.log`
 3. **Data sources**: two separate fallback chains. Period data goes through `DataSourceManager` (FDR → pykrx → yfinance); single-ticker realtime quotes go through `fetch_stock_price` (Toss → Naver → yfinance)
+   모의투자 가격 동기화(`services/paper_trading_price_fetchers.py`)는 `[INFRA-129]`부터 Toss 증권 공식
+   Open API(`openapi.tossinvest.com`, `TOSS_CLIENT_ID`·`TOSS_CLIENT_SECRET`) → Naver → yfinance → pykrx
+   순입니다. 공식 API 의 현재가는 장 마감 뒤 시간외 체결을 반영하므로 Naver 의 종가와 호가 한두 단위
+   다를 수 있습니다. 토큰은 리더 워커의 프로세스 안에만 둡니다. `fetch_stock_price` 와 `TossCollector` 가
+   쓰는 비공식 `wts-info-api` 는 2026-11-04 부터 모든 요청이 거부되며 아직 옮기지 않았습니다.
    기관·외국인 수급(`create_institutional_trend`)은 별도 체인입니다. `[INFRA-128]`부터 KRX 일괄 조회 →
    당일 확정 판정 → KRX 종목별 조회(`services/krx_ticker_supply.py`, 원 단위 정확값) → KIS(설정 시) →
    Toss 순입니다. 당일 일괄 조회가 비었거나 실패했거나 기관 행 수가 외국인 행 수의 87% 미만이면 확정되지 않은 것으로 보고
