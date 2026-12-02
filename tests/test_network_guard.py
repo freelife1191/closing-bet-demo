@@ -4,15 +4,12 @@
 [INFRA-121] conftest 의 외부 접속 가드 검사
 """
 
-import os
 import socket
 
 import pytest
 
 
 def test_guard_blocks_external_and_allows_loopback(request):
-    if os.getenv("RUN_GEMINI_HANG_TESTS", "").strip().lower() == "true":
-        pytest.skip("수동 Gemini 테스트를 켜면 가드를 설치하지 않는다")
     leaks = request.config._network_leaks
     nodeid = request.node.nodeid
     try:

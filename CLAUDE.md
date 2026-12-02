@@ -373,12 +373,16 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
    기준일로 봅니다. 파일을 누가 다시 썼는지는 가리지 않으므로 화면 문구는 출처를 단정하지 않습니다.
 5. **Scheduler**: `services/scheduler.py`가 업무 잡 두 개와 분당 가격 동기화 복구 잡 하나를 등록합니다. Market Gate 동기화는 `MARKET_GATE_UPDATE_INTERVAL_MINUTES`(코드 기본값 30분) 간격으로 돌고, 장 마감 분석은 `CLOSING_SCHEDULE_TIME`(기본 17:00 KST) 에 하루 한 번 돌며 종가베팅은 그 체인 안에서 이어집니다. 수집 단계 실패는 10~60분 뒤 한 번 다시 시도하고, 당일 KRX 조회가 비었는데 보조 공급자로도 못 채워(`supply_source_pending`) 실패했으면 그날 안에서 30분 간격으로 다시 시도합니다(`[INFRA-128]`). 관련 모듈: `scheduler_jobs.py`, `scheduler_loop.py`, `scheduler_runtime_status_service.py`
 6. **Tests**: pytest (Python), vitest (TypeScript)
-   `[INFRA-134]`부터 pytest 는 이 서버의 `.env` 를 읽지 않습니다. `tests/conftest.py` 가 `load_dotenv()` 를 끄고
-   (`PYTHON_DOTENV_DISABLED`), `.env` 를 직접 읽고 쓰는 경로(`resolve_project_root`)를 테스트마다 빈 임시
-   디렉터리로 돌립니다. 그 전에는 운영에 저장된 AI 공급자·모델 설정이 테스트로 들어와 LLM 관련 24건이 이
-   호스트에서만 실패했고, 한 건은 실제 Codex CLI 를 실행했습니다. 환경 변수나 `.env` 가 필요한 테스트는
-   `monkeypatch.setenv` 나 자기 임시 파일로 준비합니다. 실제 `.env` 를 읽는 검사는
-   `tests/scripts/test_env_value_sh.py` 의 기동 키 대조 하나뿐입니다.
+   `[INFRA-134]`부터 pytest 는 이 서버의 설정을 읽지 않습니다. `tests/conftest.py` 가 `load_dotenv()` 를 끄고
+   (`PYTHON_DOTENV_DISABLED`), 셸에 export 된 AI 공급자·모델·키(`engine/openai_profiles._AI_RUNTIME_KEYS`)를
+   테스트마다 지웁니다. 그 전에는 `load_dotenv()` 가 상위 디렉터리의 `.env` 를 찾아(worktree 포함) 운영에 저장된
+   AI 설정이 테스트로 들어왔고, LLM 관련 24건이 이 호스트에서만 실패했으며 한 건은 실제 Codex CLI 를
+   실행했습니다. 환경 변수나 `.env` 가 필요한 테스트는 `monkeypatch.setenv` 나 자기 임시 파일로 준비합니다.
+   실제 `.env` 를 읽는 검사는 `tests/scripts/test_env_value_sh.py` 의 기동 키 대조 하나뿐입니다.
+   **`tests/` 아래 `test_*.py` 는 pytest 가 수집할 때 import 됩니다. 모듈 최상단에서 요청을 보내거나 LLM 을 부르는
+   수동 스크립트를 그 이름으로 두지 않습니다.** 2026-12-02 까지 `tests/manual/test_gemini_reanalyze2.py` 가 수집될
+   때마다 운영 Flask(`localhost:5501`)로 POST 를 보냈습니다(대상 엔드포인트가 은퇴해 410 만 돌려줬습니다).
+   외부 접속 가드는 loopback 을 허용하므로 이런 요청을 막지 못합니다.
 7. **루트 `AGENTS.md`**: codex 처럼 `AGENTS.md` 만 자동으로 읽는 도구의 진입점입니다.
    그 도구들은 이 파일을 읽지 않으므로 `AGENTS.md` 가 첫 절에서 이 파일을 먼저 읽도록
    지시합니다. 규범과 아키텍처는 이 파일에만 두고 `AGENTS.md` 에는 진입 방법과 코드

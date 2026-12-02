@@ -6,10 +6,11 @@ pytest 공통 설정
 
 import os
 
-# [INFRA-134] 테스트가 이 서버의 .env 를 읽지 않게 한다. load_dotenv() 는 상위 디렉터리까지 올라가 .env 를 찾으므로
-# worktree 에서도 운영 설정이 들어왔다. 운영 서버에 저장된 AI 공급자·모델 설정 때문에 LLM 관련 테스트 24건이
-# 이 호스트에서만 실패했고, 그중 하나는 실제 Codex CLI 를 실행했다. .env 파일을 직접 읽는 경로는 아래
-# _isolate_repo_writes 가 막는다
+# [INFRA-134] 테스트가 이 서버의 .env 를 읽지 않게 한다. load_dotenv() 는 부르는 파일의 디렉터리에서 위로 올라가며
+# .env 를 찾으므로 저장소 안의 worktree 에서도 운영 설정이 os.environ 에 들어왔다. 운영 서버에 저장된 AI 공급자·
+# 모델 설정 때문에 LLM 관련 테스트 24건이 이 호스트에서만 실패했고, 그중 하나는 실제 Codex CLI 를 실행했다.
+# 저장소 .env 를 직접 읽는 경로는 _isolate_repo_writes 가 모듈 위치를 돌려 이미 막고 있고, 셸에 export 된 AI 설정은
+# _isolate_ai_settings 가 지운다
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 # [INFRA-121] .env 의 KRX 자격 증명으로 pykrx 가 로그인하지 않게 한다. load_dotenv 는 이미 있는 키를
@@ -107,9 +108,7 @@ def _install_network_guard():
     curl_requests.AsyncSession.request = guarded_async_request
 
 
-# 수동 Gemini 통합 테스트는 실제 API 에 닿아야 한다
-if os.getenv("RUN_GEMINI_HANG_TESTS", "").strip().lower() != "true":
-    _install_network_guard()
+_install_network_guard()
 
 
 def pytest_configure(config):
@@ -163,30 +162,6 @@ def pytest_sessionfinish(session, exitstatus):
     session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def pytest_collection_modifyitems(config, items):
-    """무거운/수동 테스트는 명시적으로 활성화될 때만 실행."""
-    _ = config
-    run_gemini_hang_tests = os.getenv("RUN_GEMINI_HANG_TESTS", "").strip().lower() == "true"
-    run_project_showcase_tests = (
-        os.getenv("RUN_PROJECT_SHOWCASE_TESTS", "").strip().lower() == "true"
-    )
-
-    skip_gemini_hang_marker = pytest.mark.skip(
-        reason="manual integration test (set RUN_GEMINI_HANG_TESTS=true to enable)"
-    )
-    skip_project_showcase_marker = pytest.mark.skip(
-        reason="project-showcase-kit tests are excluded by default (set RUN_PROJECT_SHOWCASE_TESTS=true to enable)"
-    )
-
-    for item in items:
-        path = str(item.fspath)
-        normalized_path = path.replace("\\", "/")
-        if not run_gemini_hang_tests and "/tests/manual/test_gemini_hang.py" in normalized_path:
-            item.add_marker(skip_gemini_hang_marker)
-        if not run_project_showcase_tests and "/project/project-showcase-kit/tests/" in normalized_path:
-            item.add_marker(skip_project_showcase_marker)
-
-
 def pytest_pyfunc_call(pyfuncitem):
     """pytest-asyncio 미설치 환경에서도 async test 함수를 실행한다."""
     test_func = pyfuncitem.obj
@@ -229,6 +204,15 @@ def _isolate_supply_failure():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_ai_settings(monkeypatch):
+    """셸에 export 된 AI 공급자·모델·키가 테스트로 들어오지 않게 한다([INFRA-134]). 필요한 테스트는 setenv 로 연다."""
+    from engine.openai_profiles import _AI_RUNTIME_KEYS
+
+    for key in _AI_RUNTIME_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_repo_writes(tmp_path, tmp_path_factory, monkeypatch):
     """data/·logs/ 쓰기가 저장소가 아닌 임시 디렉터리로 가게 한다([INFRA-083])."""
     monkeypatch.chdir(tmp_path)
@@ -244,11 +228,6 @@ def _isolate_repo_writes(tmp_path, tmp_path_factory, monkeypatch):
         if module is not None:
             relative = Path(module.__file__).resolve().relative_to(PROJECT_ROOT)
             monkeypatch.setattr(module, "__file__", str(fake_root / relative))
-    # [INFRA-134] 저장소 .env 를 직접 읽고 쓰는 경로(AI 설정 스냅샷, 관리자 설정 저장, Market Gate 주기)가 운영 파일에
-    # 닿지 않게 한다. 자기 .env 가 필요한 테스트는 resolve_env_path 나 resolve_project_root 를 다시 돌린다
-    from services import common_env_service
-
-    monkeypatch.setattr(common_env_service, "resolve_project_root", lambda: str(fake_root))
     # 루트 .env 를 읽는 AI 설정 스냅샷(read_ai_settings)이 개발자 PC 의 실제 설정·키를 보지 않게 한다.
     # 지연 import 되는 모듈이고 .env 읽기는 세션 끝 검사가 잡지 못하므로 처음 쓰는 테스트 전에 불러 둔다
     env_service = importlib.import_module("services.common_env_service")
