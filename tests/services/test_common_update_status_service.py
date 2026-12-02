@@ -1069,3 +1069,52 @@ def test_mutation_proceeds_when_lock_file_unavailable(tmp_path: Path):
     (tmp_path / "update_status.json.lock").mkdir()  # 열기가 OSError 가 되게 한다
     status_service.stop_update(update_lock=threading.Lock(), update_status_file=str(path), logger=_logger())
     assert json.loads(path.read_text(encoding="utf-8"))["stopRequested"] is True
+
+
+def _failed_manual_status(**overrides):
+    return {
+        "isRunning": False, "startTime": "2026-12-02T16:03:24.353702", "currentItem": None,
+        "items": [
+            {"name": "Daily Prices", "status": "done"},
+            {"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state",
+             "coverage": {"target_valid": 1635, "required": 1797}},
+            {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+            {"name": "AI Jongga V2", "status": "cancelled"},
+            {"name": "Market Gate", "status": "error", "reason": "market_gate_failed"},
+        ], **overrides,
+    }
+
+
+def test_public_status_shows_items_done_once_a_later_closing_run_succeeded():
+    """[INFRA-133] 2026-12-02 재현. 16:03 수동 업데이트가 수급에서 실패한 뒤 18:51 장 마감 자동 분석이 성공했는데도
+    화면에는 실패 이력이 그대로 남았다. 자동 분석이 다시 만드는 항목은 완료로 보이고, 그 사실을 표시로 남긴다.
+    Market Gate 는 자동 분석이 만들지 않으므로 그대로다."""
+    from services.common_update_status_service import public_update_status
+
+    closing = {"status": "success", "finished_at": "2026-12-02T18:51:23.875942+09:00"}
+    items = public_update_status(_failed_manual_status(), closing)["items"]
+
+    assert items == [
+        {"name": "Daily Prices", "status": "done"},
+        {"name": "Institutional Trend", "status": "done", "superseded_by": "closing_run"},
+        {"name": "VCP Signals", "status": "done", "superseded_by": "closing_run"},
+        {"name": "AI Jongga V2", "status": "done", "superseded_by": "closing_run"},
+        {"name": "Market Gate", "status": "error", "reason": "market_gate_failed"},
+    ]
+
+
+@pytest.mark.parametrize("status_overrides, closing", [
+    ({}, None),                                                                        # 자동 분석 기록 없음
+    ({}, {"status": "failed", "finished_at": "2026-12-02T18:51:23+09:00"}),            # 자동 분석도 실패
+    ({}, {"status": "running", "started_at": "2026-12-02T18:45:09+09:00"}),            # 아직 진행 중
+    ({}, {"status": "success", "finished_at": "2026-12-02T15:00:00+09:00"}),           # 수동 실행보다 앞선 성공
+    ({}, {"status": "success", "finished_at": "not-a-time"}),                          # 시각을 읽지 못함
+    ({"isRunning": True}, {"status": "success", "finished_at": "2026-12-02T18:51:23+09:00"}),  # 수동 실행이 도는 중
+    ({"startTime": None}, {"status": "success", "finished_at": "2026-12-02T18:51:23+09:00"}),
+])
+def test_public_status_keeps_manual_failures_without_a_later_successful_closing_run(status_overrides, closing):
+    from services.common_update_status_service import public_update_status
+
+    status = _failed_manual_status(**status_overrides)
+    assert public_update_status(status, closing)["items"] == public_update_status(status)["items"]
+    assert public_update_status(status)["items"][1]["status"] == "error"

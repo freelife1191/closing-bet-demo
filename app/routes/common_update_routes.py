@@ -115,16 +115,17 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
             except TypeError:
                 loaded_status = ctx.load_update_status()
 
-            # [INFRA-124] 허용한 필드만 새 객체로 복사한다. 워커 pid·서버 경로 같은 내부 값은 공개 응답에 싣지 않는다
-            status = public_update_status(loaded_status)
             scheduler_data_dir = os.path.dirname(ctx.update_status_file) or "data"
             try:
                 scheduler_status = get_scheduler_runtime_status(data_dir=scheduler_data_dir)
-                status["scheduler_status_error"] = False
+                scheduler_status_error = False
             except (OSError, ValueError):
                 ctx.logger.warning("스케줄러 상태를 읽지 못했습니다.")
                 scheduler_status = {}
-                status["scheduler_status_error"] = True
+                scheduler_status_error = True
+            # [INFRA-124] 허용한 필드만 새 객체로 복사한다. 워커 pid·서버 경로 같은 내부 값은 공개 응답에 싣지 않는다
+            status = public_update_status(loaded_status, scheduler_status.get("closing_run"))
+            status["scheduler_status_error"] = scheduler_status_error
             status["closing_run"] = public_closing_run(scheduler_status.get("closing_run"))
             if scheduler_status.get("is_data_scheduling_running"):
                 status["isRunning"] = True

@@ -69,6 +69,8 @@ interface UpdateItem {
   status: 'pending' | 'running' | 'done' | 'error' | 'cancelled';
   reason?: string;
   coverage?: SupplyCoverage;
+  // [INFRA-133] 수동 업데이트는 실패했지만 그 뒤 장 마감 자동 분석이 이 자료를 다시 만들었다
+  superseded_by?: 'closing_run';
 }
 
 // 수급 항목은 당일·5거래일 수급과 KIS 상태를, 일별 주가(Daily Prices) 항목은 기존 기준일 유효 종가(priced)만 싣는다
@@ -176,6 +178,7 @@ function UpdateOutcome({ item }: { item?: UpdateItem }) {
   return (
     <div className={`mb-4 text-sm ${tone}`}>
       <span><i aria-hidden="true" className={`fas ${icon} mr-1.5`} />{label}</span>
+      {item.superseded_by === 'closing_run' && <p className="mt-1 text-xs">장 마감 자동 분석이 갱신했습니다.</p>}
       {reason && <p className="mt-1 text-xs">{reason}</p>}
       {item.coverage && item.name === 'Daily Prices' && (
         <ul className="mt-1 text-xs">

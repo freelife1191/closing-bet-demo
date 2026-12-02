@@ -16,6 +16,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict
+from zoneinfo import ZoneInfo
 
 from numpy_json_encoder import NumpyEncoder
 from services.sqlite_utils import (
@@ -734,6 +735,8 @@ _PUBLIC_COVERAGE_KEYS = (
 )
 _PUBLIC_CLOSING_KEYS = ("trade_date", "status", "attempt", "stage", "started_at", "finished_at", "failed_steps", "supply_reason")
 _PUBLIC_QUALITY_KEYS = ("trade_date", "expected_count", "price_count", "supply_count", "supply_sources", "approximate")
+# 장 마감 자동 분석이 다시 만드는 수동 업데이트 항목. Market Gate 는 별도 동기화가 만든다
+_CLOSING_CHAIN_ITEMS = frozenset({"Daily Prices", "Institutional Trend", "VCP Signals", "AI Analysis", "AI Jongga V2"})
 
 
 def _public_value(value: Any) -> bool:
@@ -759,14 +762,37 @@ def public_closing_run(closing_run: Any) -> dict[str, Any] | None:
     return public
 
 
-def public_update_status(status: Any) -> dict[str, Any]:
-    """공개 상태 폴링 응답. 실행 상태와 단계별 사유·수급 집계만 담는다."""
+def _closing_run_succeeded_after(status: Any, closing_run: Any) -> bool:
+    """수동 업데이트가 시작된 뒤에 장 마감 자동 분석이 성공으로 끝났는지. 시각을 읽지 못하면 거짓이다."""
+    if not isinstance(status, dict) or not isinstance(closing_run, dict):
+        return False
+    if status.get("isRunning") or closing_run.get("status") != "success":
+        return False
+    try:
+        started = datetime.fromisoformat(str(status.get("startTime")))
+        finished = datetime.fromisoformat(str(closing_run.get("finished_at")))
+    except ValueError:
+        return False
+    # 수동 실행 시각은 시간대 없이 서버 지역 시각(KST)으로 저장된다
+    kst = ZoneInfo("Asia/Seoul")
+    return finished.replace(tzinfo=finished.tzinfo or kst) > started.replace(tzinfo=started.tzinfo or kst)
+
+
+def public_update_status(status: Any, closing_run: Any = None) -> dict[str, Any]:
+    """공개 상태 폴링 응답. 실행 상태와 단계별 사유·수급 집계만 담는다.
+
+    [INFRA-133] 수동 업데이트가 실패한 뒤 장 마감 자동 분석이 성공했으면, 자동 분석이 다시 만든 항목은 완료로
+    싣고 superseded_by 로 그 사실을 남긴다. 저장된 수동 실행 기록은 바꾸지 않는다.
+    """
     public = _pick(status, _PUBLIC_STATUS_KEYS)
     items = status.get("items") if isinstance(status, dict) else None
+    superseded = _closing_run_succeeded_after(status, closing_run)
     public["items"] = []
     for item in items if isinstance(items, list) else []:
         entry = _pick(item, _PUBLIC_ITEM_KEYS)
-        if isinstance(item, dict) and isinstance(item.get("coverage"), dict):
+        if superseded and entry.get("name") in _CLOSING_CHAIN_ITEMS and entry.get("status") in {"error", "cancelled"}:
+            entry = {"name": entry["name"], "status": "done", "superseded_by": "closing_run"}
+        elif isinstance(item, dict) and isinstance(item.get("coverage"), dict):
             entry["coverage"] = _pick(item["coverage"], _PUBLIC_COVERAGE_KEYS)
         if entry:
             public["items"].append(entry)
