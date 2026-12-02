@@ -12,6 +12,8 @@ from typing import Any, Dict
 
 import pandas as pd
 
+from services.kis_market import fetch_change_pcts
+
 
 def fetch_benchmark_data(start_date: str, end_date: str, logger: logging.Logger) -> pd.DataFrame:
     """KOSPI 지수 데이터 로드 (RS 계산용)."""
@@ -91,8 +93,9 @@ def get_sector_data(
     target_date: str | None,
     global_data: dict | None,
     logger: logging.Logger,
+    data_dir: str = "data",
 ) -> dict:
-    """주요 섹터 ETF 등락률 수집 (pykrx 사용)."""
+    """주요 섹터 ETF 등락률 수집. KIS 공식 시세 한 번으로 받고, KIS 를 쓸 수 없을 때만 pykrx 로 묻는다."""
     del target_date
     try:
         from pykrx import stock
@@ -100,6 +103,10 @@ def get_sector_data(
         now = datetime.now()
         today = now.strftime("%Y%m%d")
         start_date = (now - timedelta(days=5)).strftime("%Y%m%d")
+        # [INFRA-132] 종전에는 동기화마다 섹터 ETF 를 종목별로 KRX 에 조회했다(5분 간격이면 하루 약 3,000건).
+        # KRX Data Marketplace 는 자동화 수단의 대량 조회를 제한하므로 KIS 가 답했으면 KRX 로 되묻지 않는다.
+        # 장 시작 전에는 오늘 거래된 ETF 가 없어 섹터가 모두 결측이 된다(None 은 KIS 를 쓸 수 없다는 뜻)
+        quotes = fetch_change_pcts(data_dir, sectors.values())
 
         # [INFRA-105] 조회하지 못한 섹터는 0.0 이 아니라 None 이다. 0 은 급락 감점의 평균과 하락 비율을 희석한다
         result: dict[str, float | None] = {}
@@ -110,6 +117,12 @@ def get_sector_data(
                     result[name] = kospi_indices["change_pct"]
                     logger.debug(f"Sector {name} synchronized with Global Index: {result[name]}%")
                     continue
+
+            if quotes is not None:
+                result[name] = round(quotes[ticker], 2) if ticker in quotes else None
+                if result[name] is None:
+                    logger.debug(f"Sector {name} missing from KIS quotes")
+                continue
 
             try:
                 df = stock.get_market_ohlcv_by_date(start_date, today, ticker)

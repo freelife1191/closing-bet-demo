@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+from services.kis_market import fetch_daily_prices as fetch_kis_daily_prices
 from services.kr_market_data_cache_service import load_csv_file
 
 def _load_cached_csv_frame(
@@ -84,7 +85,17 @@ def load_price_data(
             logger.error(f"CSV 로드 실패: {error}")
 
     if df.empty:
-        logger.debug("CSV에 KODEX 200 데이터 없음. pykrx 조회 시도...")
+        # [INFRA-132] daily_prices.csv 에는 ETF 가 없어 동기화마다 여기로 온다. KIS 공식 일봉 한 번으로 받고,
+        # KIS 를 쓸 수 없을 때만 KRX 에 묻는다
+        now = datetime.now()
+        df, _ = fetch_kis_daily_prices(
+            data_dir, [kodex_ticker], (now - timedelta(days=120)).strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d"),
+            lambda: False, exclusive=False,
+        )
+        df = df.sort_values("date")
+
+    if df.empty:
+        logger.debug("CSV·KIS 에 KODEX 200 데이터 없음. pykrx 조회 시도...")
         try:
             from pykrx import stock
 

@@ -72,6 +72,107 @@ class _StopCollection(Exception):
         self.retry_at = retry_at
 
 
+class KisClient:
+    """KIS 읽기 전용 요청 한 묶음. 요청 간격·요청 수·시간 상한과 토큰 발급을 맡고, 멈춰야 하는 실패는
+    _StopCollection 으로 올린다. 수급(collect_kis_supply)과 시세(services/kis_market.py)가 함께 쓴다."""
+
+    def __init__(self, session: requests.Session, settings: _KisSettings, lock: TextIO | None,
+                 stopped: Callable[[], bool]) -> None:
+        self.session, self.settings, self.lock, self.stopped = session, settings, lock, stopped
+        self.requests_used = 0
+        self._next_request = 0.0
+        self._deadline = time.monotonic() + _MAX_SECONDS
+        self._cache_key = hashlib.sha256(f"{settings.host}\0{settings.key}\0{settings.secret}".encode()).hexdigest()
+        self._token_entry: tuple[str, str, float] | None = None
+
+    def cached_token(self) -> tuple[str, str, float] | None:
+        """이 프로세스에 캐시된, 같은 키의 유효한 토큰."""
+        entry = _TOKEN
+        return entry if entry and entry[0] == self._cache_key and entry[2] > time.monotonic() else None
+
+    def request(self, method: str, path: str, **kwargs) -> tuple[dict, object]:
+        if self.requests_used >= _MAX_REQUESTS:
+            raise _StopCollection("request_limit")
+        if self.stopped():
+            raise _StopCollection("user_stop")
+        wait = max(0.0, self._next_request - time.monotonic())
+        if time.monotonic() + wait >= self._deadline:
+            raise _StopCollection("deadline")
+        if wait:
+            time.sleep(wait)
+        if self.stopped():
+            raise _StopCollection("user_stop")
+        self.requests_used += 1
+        self._next_request = time.monotonic() + _MIN_INTERVAL
+        try:
+            response = self.session.request(
+                method, self.settings.host + path,
+                timeout=min(8.0, max(0.1, self._deadline - time.monotonic())), allow_redirects=False, **kwargs)
+            if response.status_code == 429:
+                raise _StopCollection("rate_limited", time.time() + retry_after_seconds(response.headers.get("Retry-After"), 60))
+            if response.status_code in {401, 403}:
+                raise _StopCollection("authorization_error")
+            try:
+                payload = response.json()
+            except ValueError:
+                reason = "invalid_response" if response.status_code == 200 else "http_error"
+                raise _StopCollection(reason) from None
+        except requests.RequestException:
+            raise _StopCollection("transport_error") from None
+        code = payload.get("msg_cd") if isinstance(payload, dict) else None
+        if code == "EGW00201":
+            raise _StopCollection("rate_limited", time.time() + retry_after_seconds(response.headers.get("Retry-After"), 60))
+        if code == "EGW00123":
+            raise _StopCollection("authorization_error")
+        if response.status_code != 200:
+            raise _StopCollection("http_error")
+        if not isinstance(payload, dict):
+            raise _StopCollection("invalid_response")
+        return payload, response.headers
+
+    def authorize(self) -> None:
+        """프로세스에 캐시된 토큰을 쓰고, 없으면 발급한다. 발급은 잠금 파일에 적힌 시각으로 60초 간격을 지킨다.
+        잠금 없이 연 묶음(lock=None)은 발급하지 않는다."""
+        global _TOKEN
+        settings = self.settings
+        entry = self.cached_token()
+        if entry is None:
+            lock = self.lock
+            if lock is None:
+                raise _StopCollection("collector_busy")
+            lock.seek(0)
+            issued_at = lock.read(64).strip()
+            if issued_at.isdecimal() and time.time() - int(issued_at) < 60:
+                raise _StopCollection("token_issuance_cooldown")
+            lock.seek(0)
+            lock.truncate()
+            lock.write(str(int(time.time())))
+            lock.flush()
+            payload, _ = self.request("POST", "/oauth2/tokenP", json={
+                "grant_type": "client_credentials", "appkey": settings.key, "appsecret": settings.secret,
+            })
+            token, ttl = payload.get("access_token"), payload.get("expires_in")
+            if not isinstance(token, str) or not token or not str(ttl).isdigit() or int(ttl) <= 0:
+                raise _StopCollection("authorization_error")
+            entry = (self._cache_key, token, time.monotonic() + max(0, min(int(ttl), 86400) - 60))
+            _TOKEN = entry
+        self._token_entry = entry
+
+    def get(self, path: str, tr_id: str, params: dict, tr_cont: str = "") -> tuple[dict, object]:
+        """authorize() 뒤에 부른다."""
+        headers = {
+            "authorization": f"Bearer {self._token_entry[1]}", "appkey": self.settings.key,
+            "appsecret": self.settings.secret, "tr_id": tr_id, "tr_cont": tr_cont,
+        }
+        return self.request("GET", path, headers=headers, params=params)
+
+    def forget_token(self) -> None:
+        """인증이 거부된 토큰을 캐시에서 지운다. 그 사이 다른 실행이 새로 받은 토큰은 건드리지 않는다."""
+        global _TOKEN
+        if _TOKEN is self._token_entry:
+            _TOKEN = None
+
+
 def _parse_rows(payload: dict, ticker: str, wanted: frozenset[str], unit: int) -> list[dict]:
     records = payload.get("output2")
     if not isinstance(records, list):
@@ -156,8 +257,8 @@ def _no_trades(record: dict, prefix: str) -> bool:
     금액 필드는 백만 원 단위 반올림이라 0 이 단위 미만 금액일 수 있지만, 거래량은 반올림되지 않으므로
     둘 다 0 이면 순매수 금액도 실제 0 이다(공식 필드: frgn/orgn_shnu_vol, frgn/orgn_seln_vol).
     shortcut: 외국인 금액은 등록 외국인이지만 거래량은 외국인 전체로 본다. 기타외국인만 거래한 날의 등록 외국인 0 은
-    확정하지 못하고 결측으로 남는다(보수적). 등록 외국인 수량(frgn_reg_bidp/askp_qty)을 pykrx 외국인 0 과 대조해
-    근거가 생기면 그쪽으로 바꾼다.
+    실제 0 으로 확정하지 못하고, _resolve_rounded_zeros 가 등록 외국인 순매수 수량으로 추정한다(근사 표시).
+    등록 외국인 수량(frgn_reg_bidp/askp_qty)을 pykrx 외국인 0 과 대조해 근거가 생기면 확정 규칙을 그쪽으로 바꾼다.
     """
     values = [str(record.get(f"{prefix}_{side}_vol", "")).strip() for side in ("shnu", "seln")]
     return all(re.fullmatch(r"[+-]?[0-9]{1,16}", value) and int(value) == 0 for value in values)
@@ -167,6 +268,27 @@ def _zero_confirmed(row: dict, record: dict) -> bool:
     """금액이 0 인 투자자는 거래량이 모두 0 이어야 실제 0 으로 확정한다."""
     return all(row[column] != 0 or _no_trades(record, prefix)
                for column, prefix in (("foreign_buy", "frgn"), ("inst_buy", "orgn")))
+
+
+def _resolve_rounded_zeros(row: dict, record: dict, unit: int) -> dict | None:
+    """[INFRA-132] 배율 단위로 0 이 된 금액을 확정하거나 추정한 행. 쓸 수 없으면 None 이다.
+
+    거래량이 모두 0 이면 실제 0 이다. 거래가 있었으면 단위 미만 금액이므로 순매수 수량×종가로 추정한다(Toss 근사와
+    같은 방식). 2026-12-02 KRX 확정값 대조에서 수량이 같은 374건의 오차 중앙값은 1천 원 미만이었다. 추정값이 단위
+    이상이면 0 으로 반올림될 수 없는 값이라 그 응답을 쓰지 않는다. 행은 kis_rounded(근사)로 남고 KRX 가 열리면 교체된다.
+    """
+    resolved = dict(row)
+    for column, prefix, quantity in (("foreign_buy", "frgn", "frgn_reg_ntby_qty"), ("inst_buy", "orgn", "orgn_ntby_qty")):
+        if row[column] != 0 or _no_trades(record, prefix):
+            continue
+        values = [str(record.get(key, "")).strip() for key in (quantity, "stck_clpr")]
+        if not all(re.fullmatch(r"[+-]?[0-9]{1,16}", value) for value in values):
+            return None
+        estimate = int(values[0]) * int(values[1])
+        if abs(estimate) >= unit:
+            return None
+        resolved[column] = estimate
+    return resolved
 
 
 def _zero_volume_stats(compared: list[tuple[dict, tuple]], records_by_day: dict[str, dict]) -> dict[str, int]:
@@ -314,7 +436,6 @@ def _collect_locked(
     dates: frozenset[str], stopped: Callable[[], bool], settings: _KisSettings,
     events: list, finish: Callable[..., list[dict]], lock: TextIO, session: requests.Session,
 ) -> list[dict]:
-    global _TOKEN
     eligible = {ticker for ticker in tickers if re.fullmatch(r"[0-9A-Z]{6}", ticker)}
     valid = valid_unique_supply_rows(existing, eligible, dates)
     coverage = {ticker: set(group["date"]) for ticker, group in valid.groupby("ticker")} if not valid.empty else {}
@@ -341,87 +462,24 @@ def _collect_locked(
     )
     if not sample and not candidates:
         return finish("no_missing_rows")
-    requests_used = 0
-    next_request = 0.0
-    deadline = time.monotonic() + _MAX_SECONDS
+    client = KisClient(session, settings, lock, stopped)
     rows = []
-    cache_key = hashlib.sha256(f"{settings.host}\0{settings.key}\0{settings.secret}".encode()).hexdigest()
-    token_entry = _TOKEN
     active_attempt: tuple[str, int] | None = None
 
-    def request(method: str, path: str, **kwargs):
-        nonlocal requests_used, next_request
-        if requests_used >= _MAX_REQUESTS:
-            raise _StopCollection("request_limit")
-        if stopped():
-            raise _StopCollection("user_stop")
-        wait = max(0.0, next_request - time.monotonic())
-        if time.monotonic() + wait >= deadline:
-            raise _StopCollection("deadline")
-        if wait:
-            time.sleep(wait)
-        if stopped():
-            raise _StopCollection("user_stop")
-        requests_used += 1
-        next_request = time.monotonic() + _MIN_INTERVAL
-        try:
-            response = session.request(method, settings.host + path, timeout=min(8.0, max(0.1, deadline - time.monotonic())),
-                                        allow_redirects=False, **kwargs)
-            if response.status_code == 429:
-                raise _StopCollection("rate_limited", time.time() + retry_after_seconds(response.headers.get("Retry-After"), 60))
-            if response.status_code in {401, 403}:
-                raise _StopCollection("authorization_error")
-            try:
-                payload = response.json()
-            except ValueError:
-                reason = "invalid_response" if response.status_code == 200 else "http_error"
-                raise _StopCollection(reason) from None
-        except requests.RequestException:
-            raise _StopCollection("transport_error") from None
-        code = payload.get("msg_cd") if isinstance(payload, dict) else None
-        if code == "EGW00201":
-            raise _StopCollection("rate_limited", time.time() + retry_after_seconds(response.headers.get("Retry-After"), 60))
-        if code == "EGW00123":
-            raise _StopCollection("authorization_error")
-        if response.status_code != 200:
-            raise _StopCollection("http_error")
-        if not isinstance(payload, dict):
-            raise _StopCollection("invalid_response")
-        return payload, response.headers
-
     try:
-        if not token_entry or token_entry[0] != cache_key or token_entry[2] <= time.monotonic():
-            lock.seek(0)
-            issued_at = lock.read(64).strip()
-            if issued_at.isdecimal() and time.time() - int(issued_at) < 60:
-                raise _StopCollection("token_issuance_cooldown")
-            lock.seek(0)
-            lock.truncate()
-            lock.write(str(int(time.time())))
-            lock.flush()
-            payload, _ = request("POST", "/oauth2/tokenP", json={
-                "grant_type": "client_credentials", "appkey": settings.key, "appsecret": settings.secret,
-            })
-            token, ttl = payload.get("access_token"), payload.get("expires_in")
-            if not isinstance(token, str) or not token or not str(ttl).isdigit() or int(ttl) <= 0:
-                raise _StopCollection("authorization_error")
-            token_entry = (cache_key, token, time.monotonic() + max(0, min(int(ttl), 86400) - 60))
-            _TOKEN = token_entry
+        client.authorize()
         for ticker in [*sample, *candidates]:
-            active_attempt = (ticker, requests_used)
+            active_attempt = (ticker, client.requests_used)
             wanted = dates if ticker in sample else dates.difference(coverage.get(ticker, ()))
             params = {
                 "FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": ticker,
                 "FID_INPUT_DATE_1": trade_date.replace("-", ""), "FID_ORG_ADJ_PRC": "", "FID_ETC_CLS_CODE": "",
             }
-            headers = {
-                "authorization": f"Bearer {token_entry[1]}", "appkey": settings.key, "appsecret": settings.secret,
-                "tr_id": "FHPTJ04160001", "tr_cont": "",
-            }
+            tr_cont = ""
             records: list = []
             has_more = False
             for _ in range(2):
-                payload, response_headers = request("GET", _PATH, headers=dict(headers), params=params)
+                payload, response_headers = client.get(_PATH, "FHPTJ04160001", params, tr_cont)
                 if payload.get("rt_cd") != "0":
                     raise _StopCollection("provider_error")
                 page = payload.get("output2")
@@ -433,15 +491,17 @@ def _collect_locked(
                 # 필요한 날짜가 응답에 모두 있으면 금액을 못 쓰더라도 다음 쪽은 도움이 되지 않는다
                 if not has_more or _record_days(records) >= wanted:
                     break
-                headers["tr_cont"] = "N"
+                tr_cont = "N"
             compared = [(item, exact[(ticker, item["date"])]) for item in parsed if (ticker, item["date"]) in exact]
             returned = _record_days(records)
             records_by_day = {f"{d[:4]}-{d[4:6]}-{d[6:]}": row for row in records if isinstance(row, dict)
                               and isinstance(d := row.get("stck_bsop_date"), str) and re.fullmatch(r"[0-9]{8}", d)}
             # [INFRA-125] 배율이 1이 아니면 KIS 0 은 단위 미만 금액일 수 있다. 그 투자자의 매수·매도 거래량이 모두 0 일
-            # 때만 실제 0 으로 확정한다. 확정하지 못한 행은 저장하지 않고 5거래일 커버리지에도 세지 않는다
-            usable = [row for row in parsed
-                      if settings.unit == 1 or _zero_confirmed(row, records_by_day.get(row["date"], {}))]
+            # 때만 실제 0 으로 확정한다. [INFRA-132] 거래가 있었으면 순매수 수량×종가로 추정하고, 그것도 못 하는 행은
+            # 저장하지 않고 5거래일 커버리지에도 세지 않는다
+            resolved_rows = [(row, row if settings.unit == 1 else _resolve_rounded_zeros(
+                row, records_by_day.get(row["date"], {}), settings.unit)) for row in parsed]
+            usable = [resolved for _, resolved in resolved_rows if resolved]
             recovered = {row["date"] for row in usable}
             # 다른 날짜만 돌아온 경우는 복구가 아니다. 필요한 날짜가 다 왔으면 금액 문제이고, 연속조회가 남았는데
             # 멈췄으면 미확인, 끝까지 없으면 공급자 미반환이다
@@ -454,13 +514,16 @@ def _collect_locked(
                 "returned_dates": len(returned), "earliest_date": min(returned, default=None),
                 "latest_date": max(returned, default=None), "wanted": len(wanted),
                 "returned_wanted": len(wanted & returned), "unverified_zero": len(parsed) - len(usable),
+                "estimated_small": sum(bool(resolved) and settings.unit != 1
+                                       and not _zero_confirmed(row, records_by_day.get(row["date"], {}))
+                                       for row, resolved in resolved_rows),
                 # 설정 배율과 무관하게 금액 하나라도 0 인 행 수. 배율 1 로 돌린 shadow 에서도 1 이 아닐 때의 손실을 본다
                 "zero_amount_rows": sum(not (row["foreign_buy"] and row["inst_buy"]) for row in parsed),
                 "zero_volume_confirmed": sum(not (row["foreign_buy"] and row["inst_buy"])
                                              and _zero_confirmed(row, records_by_day.get(row["date"], {}))
                                              for row in parsed),
                 "valid_rows": len(usable), "remaining_pages": int(has_more),
-                "requests": requests_used - active_attempt[1],
+                "requests": client.requests_used - active_attempt[1],
                 "compared": len(compared), **_compare_amounts(compared, settings.unit),
                 **_zero_volume_stats(compared, records_by_day),
             }))
@@ -473,19 +536,19 @@ def _collect_locked(
                 if ticker in priced and recovered >= wanted:
                     selected_count += 1
                 if target_count >= required and selected_count >= required:
-                    return finish("coverage_met", requests_used, rows)
+                    return finish("coverage_met", client.requests_used, rows)
     except _StopCollection as error:
         if active_attempt is not None:
             ticker, started_at_request = active_attempt
-            if requests_used > started_at_request:
+            if client.requests_used > started_at_request:
                 # 연속조회 도중 실패한 종목도 기록해야 다음 실행이 같은 후보부터 반복하지 않는다.
                 events.append(("kis_attempt", ticker, {
-                    "reason": str(error), "requests": requests_used - started_at_request,
+                    "reason": str(error), "requests": client.requests_used - started_at_request,
                     "valid_rows": 0, "outcome": "unconfirmed",
                 }))
         if error.retry_at:
             events.append(("kis_cooldown", "supply", {"retry_at_epoch": error.retry_at}))
-        if str(error) == "authorization_error" and _TOKEN is token_entry:
-            _TOKEN = None
-        return finish(str(error), requests_used, rows)
-    return finish("candidates_exhausted" if rows else "no_valid_rows", requests_used, rows)
+        if str(error) == "authorization_error":
+            client.forget_token()
+        return finish(str(error), client.requests_used, rows)
+    return finish("candidates_exhausted" if rows else "no_valid_rows", client.requests_used, rows)

@@ -12,6 +12,9 @@ os.environ["KRX_ID"] = ""
 os.environ["KRX_PW"] = ""
 # [INFRA-130] Toss 토큰은 클라이언트당 하나라, 테스트가 발급하면 운영 워커의 토큰이 폐기된다
 os.environ["TOSS_CLIENT_ID"] = os.environ["TOSS_CLIENT_SECRET"] = ""
+# [INFRA-132] .env 가 KIS 게시(backfill)를 켜 두면 시세·수급 대체 수집이 테스트에서 실제 KIS 로 나가려 한다.
+# KIS 를 켜야 하는 테스트는 monkeypatch.setenv 로 연다
+os.environ["KIS_SUPPLY_MODE"] = "off"
 # [INFRA-122] create_app() 이 실제 스케줄러를 켜면 저장소 services/scheduler.lock 을 잡고 가격 동기화·스케줄 루프
 # 스레드가 세션 끝까지 돈다. 켜야 하는 테스트는 monkeypatch.setenv 로 연다
 os.environ["SCHEDULER_ENABLED"] = "false"

@@ -731,10 +731,12 @@ def test_kis_compare_separates_one_unit_rounding_gap_from_definition_gap_and_cou
 
 def test_kis_zero_amount_is_confirmed_only_when_both_trade_volumes_are_zero(tmp_path, monkeypatch):
     """[INFRA-125] 백만 원 단위의 0 은 그 투자자의 매수·매도 거래량이 모두 0 일 때만 실제 0 으로 저장한다.
-    거래량이 있거나 형식이 다르거나 빠지면 저장하지 않고 커버리지에도 세지 않는다."""
+    [INFRA-132] 거래가 있었으면 단위 미만 금액이므로 순매수 수량×종가로 추정한다. KRX 없이 KIS 만으로 채우는 날에
+    이런 종목이 434개(2026-12-02)라, 버리면 당일 기준을 채우지 못한다. 수량·종가를 읽지 못하거나 추정값이 단위
+    이상이면 저장하지 않고 커버리지에도 세지 않는다."""
+    tickers = {"000001", "000002", "000003", "000004", "000005", "000006", "000007"}
     (tmp_path / "daily_prices.csv").write_text(
-        "date,ticker,close\n" + "".join(f"2026-12-01,{t},100\n" for t in ("000001", "000002", "000003", "000004")))
-    tickers = {"000001", "000002", "000003", "000004"}
+        "date,ticker,close\n" + "".join(f"2026-12-01,{t},100\n" for t in sorted(tickers)))
     existing = pd.DataFrame([{"date": day, "ticker": t, "foreign_buy": 1, "inst_buy": 1, "source": "toss"}
                              for t in tickers for day in _DAYS if day != _DAYS[2]])
     volumes = {
@@ -742,6 +744,13 @@ def test_kis_zero_amount_is_confirmed_only_when_both_trade_volumes_are_zero(tmp_
         "000002": {"frgn_shnu_vol": "0", "frgn_seln_vol": "120"},        # 매도 거래 있음: 단위 미만 금액
         "000003": {"frgn_shnu_vol": "0"},                                 # 매도 거래량 없음: 확인 불가
         "000004": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0.0"},        # 형식 다름: 확인 불가
+        # 매도 120주, 종가 4,000원: 순매수 -480,000원으로 추정한다
+        "000005": {"frgn_shnu_vol": "0", "frgn_seln_vol": "120", "frgn_reg_ntby_qty": "-120", "stck_clpr": "4000"},
+        # 추정값이 -2,000,000원: 0 으로 반올림될 수 없는 값이라 응답을 믿지 않는다
+        "000006": {"frgn_shnu_vol": "0", "frgn_seln_vol": "500", "frgn_reg_ntby_qty": "-500", "stck_clpr": "4000"},
+        # 기관이 7주 사고 7주 팔았다: 순매수 수량 0 이라 추정값도 0 이다(외국인은 거래 없음)
+        "000007": {"frgn_shnu_vol": "0", "frgn_seln_vol": "0", "orgn_ntby_tr_pbmn": "0", "orgn_shnu_vol": "7",
+                   "orgn_seln_vol": "7", "orgn_ntby_qty": "0", "stck_clpr": "4000"},
     }
 
     def handler(method, kw):
@@ -761,8 +770,17 @@ def test_kis_zero_amount_is_confirmed_only_when_both_trade_volumes_are_zero(tmp_
     monkeypatch.setattr(kis_supply, "_kst_now", lambda: pd.Timestamp("2026-12-01T18:00:00+09:00"))
     monkeypatch.setattr(kis_supply.requests.Session, "request", lambda _s, method, url, **kw: handler(method, kw))
     rows = collect_kis_supply(str(tmp_path), "run", "2026-12-01", tickers, existing, lambda: False)
-    assert rows == [{"date": _DAYS[2], "ticker": "000001", "foreign_buy": 0, "inst_buy": -3_000_000,
-                     "source": "kis_rounded"}]
+    assert sorted(rows, key=lambda row: row["ticker"]) == [
+        {"date": _DAYS[2], "ticker": "000001", "foreign_buy": 0, "inst_buy": -3_000_000, "source": "kis_rounded"},
+        {"date": _DAYS[2], "ticker": "000005", "foreign_buy": -480_000, "inst_buy": -3_000_000,
+         "source": "kis_rounded"},
+        {"date": _DAYS[2], "ticker": "000007", "foreign_buy": 0, "inst_buy": 0, "source": "kis_rounded"},
+    ]
+    import sqlite3
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        estimated = {subject: json.loads(details).get("estimated_small") for subject, details in db.execute(
+            "SELECT subject, details FROM update_events WHERE kind = 'kis_attempt'")}
+    assert estimated == {"000001": 0, "000002": 0, "000003": 0, "000004": 0, "000005": 1, "000006": 0, "000007": 1}
 
 
 def test_kis_shadow_checks_zero_volume_rule_against_pykrx_real_zero():

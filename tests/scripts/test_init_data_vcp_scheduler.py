@@ -673,7 +673,7 @@ def test_create_daily_prices_switches_to_yfinance_on_known_pykrx_error(monkeypat
 
     assert result is True
     assert fallback_calls["count"] == 1
-    assert any("yfinance 폴백으로 전환" in message for _, message in logs)
+    assert any("대체 공급자로 전환" in message for _, message in logs)
     assert not any("날짜별 수집 실패" in message for _, message in logs)
 
 
@@ -831,8 +831,9 @@ def test_create_daily_prices_drops_stored_holiday_rows_on_next_save(monkeypatch,
     assert result is True
     assert fallbacks == 0
     assert sorted(saved["date"].unique()) == ["2026-09-21", "2026-09-23"]
-    # 0원 날짜를 빼면 마지막 저장일이 09-21 로 돌아가 09-22 를 다시 조회한다
-    assert fetched == ["20260922", "20260923"]
+    # 0원 날짜를 빼면 마지막 저장일이 09-21 로 돌아가 09-22 를 다시 조회한다.
+    # [INFRA-132] 마지막 저장일(09-21)도 확정값으로 다시 받는다
+    assert fetched == ["20260921", "20260922", "20260923"]
 
 
 def test_create_daily_prices_handles_file_with_only_holiday_rows(monkeypatch, tmp_path):
@@ -903,6 +904,186 @@ def test_all_zero_close_dates_handles_missing_columns():
     assert init_data._all_zero_close_dates(pd.DataFrame({"date": ["2026-09-22"], "open": [0]})) == []
     mixed = pd.DataFrame({"date": ["2026-09-22", "2026-09-22", "2026-09-23"], "close": [0, "x", 5]})
     assert init_data._all_zero_close_dates(mixed) == ["2026-09-22"]
+
+
+def test_create_daily_prices_refetches_the_last_stored_day_and_the_target(monkeypatch, tmp_path):
+    """[INFRA-132] 2026-12-02 재현. 16:03 에 받은 당일 행이 있으면 17:00 실행이 「이미 최신」으로 끝나 마감 전 값이
+    그대로 남았다. 저장된 마지막 거래일부터 다시 받아 확정값으로 바꾼다."""
+    fetched = []
+    stale_then_final = {"20261130": _krx_ohlcv_frame({"005930": (197300, 202500, 192100, 192500)})}
+    existing = [["2026-11-27", "005930", 1, 1, 1, 193200, 1, 1],
+                ["2026-11-30", "005930", 197300, 202500, 193100, 195500, 15896735, 3133012499850]]
+
+    result, fallbacks, saved = _run_daily_prices_with_fake_krx(
+        monkeypatch, tmp_path, "2026-11-30", stale_then_final, existing, on_fetch=fetched.append)
+
+    assert result is True and fallbacks == 0
+    assert fetched == ["20261130"]
+    assert saved.set_index("date")["close"].to_dict() == {"2026-11-27": 193200, "2026-11-30": 192500}
+
+    fetched.clear()
+    frames = {"20261130": _krx_ohlcv_frame({"005930": (1, 1, 1, 192500)}),
+              "20261201": _krx_ohlcv_frame({"005930": (1, 1, 1, 190000)})}
+    result, fallbacks, saved = _run_daily_prices_with_fake_krx(
+        monkeypatch, tmp_path, "2026-12-01", frames, existing, on_fetch=fetched.append)
+
+    assert result is True and fallbacks == 0
+    assert fetched == ["20261130", "20261201"]
+    assert saved.set_index("date")["close"].to_dict() == {
+        "2026-11-27": 193200, "2026-11-30": 192500, "2026-12-01": 190000}
+
+
+def test_create_daily_prices_keeps_a_stored_past_target_when_krx_gives_nothing(monkeypatch, tmp_path):
+    """[INFRA-132] 지난 기준일의 시세가 저장돼 있으면 KRX 가 막혀 있어도 대체 수집(종목별 약 2,000건)을 돌리지 않는다."""
+    existing = [["2026-09-22", "000001", 100, 110, 90, 105, 100, 10500]]
+
+    result, fallbacks, saved = _run_daily_prices_with_fake_krx(monkeypatch, tmp_path, "2026-09-22", {}, existing)
+
+    assert result is True and fallbacks == 0
+    assert saved["close"].tolist() == [105]
+
+
+def test_create_daily_prices_replaces_stored_same_day_rows_through_the_fallback(monkeypatch, tmp_path):
+    """[INFRA-132] 오늘 저장된 행은 장중 값일 수 있다. KRX 가 주지 않으면 대체 수집으로 다시 받는다."""
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    existing = [[today, "000001", 100, 110, 90, 105, 100, 10500]]
+
+    result, fallbacks, _ = _run_daily_prices_with_fake_krx(monkeypatch, tmp_path, today, {}, existing)
+
+    assert result is True and fallbacks == 1
+
+
+def _price_fallback_case(monkeypatch, tmp_path, kis_rows, kis_reason="ok"):
+    """종목 10개, 12-01 가격이 저장된 상태에서 12-02 를 KIS 로 채운다."""
+    from services.update_diagnostics import diagnostic_run, price_refresh_details
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    tickers = [f"{number:06d}" for number in range(1, 11)]
+    (data_dir / "korean_stocks_list.csv").write_text(
+        "ticker,market\n" + "".join(f"{ticker},KOSPI\n" for ticker in tickers), encoding="utf-8")
+    output = data_dir / "daily_prices.csv"
+    columns = ["date", "ticker", "open", "high", "low", "close", "volume", "trading_value"]
+    pd.DataFrame([["2026-12-01", ticker, 1, 1, 1, 100, 1, 100] for ticker in tickers]
+                 + [["2026-12-02", "000001", 1, 1, 1, 150, 1, 150]], columns=columns).to_csv(output, index=False)
+    asked = []
+
+    def fake_kis(directory, wanted, start, end, stopped, **_kwargs):
+        asked.append((directory, sorted(wanted), start, end))
+        return pd.DataFrame(kis_rows, columns=columns), kis_reason
+
+    monkeypatch.setattr(init_data, "fetch_kis_daily_prices", fake_kis)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", False)
+    monkeypatch.setattr(init_data, "log", lambda *_a, **_k: None)
+    yfinance_calls = []
+    monkeypatch.setattr(init_data, "fetch_prices_yfinance", lambda *args, **_k: yfinance_calls.append(args) or False)
+    with diagnostic_run("run-132"):
+        init_data.start_price_refresh()
+        result = init_data.fetch_prices_fallback(
+            datetime.datetime(2026, 12, 1), datetime.datetime(2026, 12, 2), str(output))
+        details = price_refresh_details()
+    return result, pd.read_csv(output, dtype={"ticker": str}), asked, yfinance_calls, details, tickers
+
+
+def test_price_fallback_uses_kis_before_yfinance(monkeypatch, tmp_path):
+    """[INFRA-132] KIS 일봉은 KRX 값과 같으므로 저장된 행을 덮어쓴다. 기준일 종목 수가 기준(90%)을 넘어야 저장한다."""
+    tickers = [f"{number:06d}" for number in range(1, 11)]
+    rows = [["2026-12-02", ticker, 1, 1, 1, 200, 5, 1000] for ticker in tickers[:9]] \
+        + [["2026-12-01", "000001", 1, 1, 1, 111, 5, 555]]
+
+    result, saved, asked, yfinance_calls, details, _ = _price_fallback_case(monkeypatch, tmp_path, rows)
+
+    assert result is True and yfinance_calls == []
+    assert asked == [(str(tmp_path / "data"), tickers, "2026-12-01", "2026-12-02")]
+    closes = saved.set_index(["date", "ticker"])["close"]
+    assert closes[("2026-12-02", "000001")] == 200 and closes[("2026-12-01", "000001")] == 111
+    assert closes[("2026-12-01", "000002")] == 100 and len(saved) == 19
+    assert details["kis_reason"] == "ok" and details["kis_target_valid"] == 9 and "failure" not in details
+
+
+@pytest.mark.parametrize("count, reason", [(8, "ok"), (0, "rate_limited"), (0, "not_configured")])
+def test_price_fallback_moves_on_to_yfinance_when_kis_is_short(monkeypatch, tmp_path, count, reason):
+    """[INFRA-132] KIS 가 기준일을 기준만큼 주지 못하면 저장하지 않고 yfinance 로 넘어간다."""
+    rows = [["2026-12-02", f"{number:06d}", 1, 1, 1, 200, 5, 1000] for number in range(1, count + 1)]
+
+    result, saved, _, yfinance_calls, details, _ = _price_fallback_case(monkeypatch, tmp_path, rows, reason)
+
+    assert result is False and len(yfinance_calls) == 1
+    assert len(saved) == 11 and saved["close"].max() == 150  # 파일은 그대로다
+    assert ("kis_reason" in details) == (reason != "not_configured")
+
+
+def test_price_fallback_stops_at_a_kis_save_failure(monkeypatch, tmp_path):
+    """[INFRA-132] 리뷰 지적: KIS 로 받고도 저장하지 못했으면 저장 실패로 남기고 yfinance 로 넘어가지 않는다.
+    넘어가면 같은 저장에서 또 실패하고, 사유가 공급자 실패로 바뀌어 마감 전 저장분이 「사용 가능」으로 판정될 수 있다."""
+    monkeypatch.setattr(init_data, "_merge_save_csv", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
+    rows = [["2026-12-02", f"{number:06d}", 1, 1, 1, 200, 5, 1000] for number in range(1, 11)]
+
+    result, _, _, yfinance_calls, details, _ = _price_fallback_case(monkeypatch, tmp_path, rows)
+
+    assert result is False and yfinance_calls == []
+    assert details["failure"] == "save_failed" and details["error_type"] == "OSError"
+
+
+def test_price_fallback_does_not_start_kis_after_a_stop_request(monkeypatch, tmp_path):
+    """[INFRA-132] 리뷰 지적: 중단된 실행이 KIS 를 열면 토큰 발급 시각만 남겨 다른 조회의 발급을 60초 막는다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "korean_stocks_list.csv").write_text("ticker,market\n000001,KOSPI\n", encoding="utf-8")
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", True)
+    monkeypatch.setattr(init_data, "fetch_kis_daily_prices", lambda *_a, **_k: pytest.fail("KIS 를 열면 안 된다"))
+
+    day = datetime.datetime(2026, 12, 2)
+    assert init_data.fetch_prices_kis(day, day, str(data_dir / "daily_prices.csv")) is False
+
+
+def test_yfinance_rows_do_not_replace_stored_days_or_invent_untraded_prices(monkeypatch, tmp_path):
+    """[INFRA-132] yfinance 는 거래정지 종목에 엉뚱한 값을 주고(000300: 21,086,206, 실제 4,200) 거래량 0 인 행의
+    가격도 틀린다. 지난 거래일의 저장 행은 덮지 않고, 거래량 0 인데 직전 저장 종가와 다른 행은 버린다."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    normal = [f"1{number:05d}" for number in range(36)]
+    tickers = ["000001", "000002", "000300", "000004", "000005", *normal]
+    (data_dir / "korean_stocks_list.csv").write_text(
+        "ticker,market\n" + "".join(f"{ticker},KOSPI\n" for ticker in tickers), encoding="utf-8")
+    output = data_dir / "daily_prices.csv"
+    columns = ["date", "ticker", "open", "high", "low", "close", "volume", "trading_value"]
+    today = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    past, day = (today - datetime.timedelta(days=1)).strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    older = (today - datetime.timedelta(days=2)).strftime("%Y-%m-%d")
+    pd.DataFrame([
+        [past, "000001", 0, 0, 0, 1000, 0, 0], [past, "000002", 0, 0, 0, 2000, 0, 0],
+        [past, "000300", 0, 0, 0, 4200, 0, 0], [older, "000005", 0, 0, 0, 300, 0, 0],
+        [day, "000001", 1, 1, 1, 1005, 5, 5025],                       # 장중에 받은 당일 행
+    ], columns=columns).to_csv(output, index=False)
+
+    def bars(*rows):
+        return pd.DataFrame([{"Open": c, "High": c, "Low": c, "Close": c, "Volume": v} for _, c, v in rows],
+                            index=pd.DatetimeIndex([d for d, _, _ in rows]))
+
+    fake_yf = types.ModuleType("yfinance")
+    fake_yf.download = lambda *_a, **_k: pd.concat({
+        "000001.KS": bars((past, 999, 10), (day, 1010, 10)),    # 지난 날은 저장 행 유지, 당일은 갱신
+        "000002.KS": bars((past, 1900, 10), (day, 2000, 0)),    # 거래 없이 직전 종가 그대로: 유지
+        "000300.KS": bars((past, 21086206, 0), (day, 21086206, 0)),  # 거래정지 종목의 엉뚱한 값
+        "000004.KS": bars((day, 500, 0)),                       # 직전 저장 종가가 없는 거래량 0 행
+        "000005.KS": bars((past, 330, 10), (day, 330, 0)),      # 어제 거래되고 오늘은 거래 없음: 어제 종가가 기준
+        **{f"{ticker}.KS": bars((day, 700, 10)) for ticker in normal},
+    }, axis=1)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", False)
+    monkeypatch.setattr(init_data, "log", lambda *_a, **_k: None)
+
+    assert init_data.fetch_prices_yfinance(today - datetime.timedelta(days=1), today, str(output)) is True
+
+    saved = pd.read_csv(output, dtype={"ticker": str})
+    saved = saved[~saved["ticker"].isin(normal)].set_index(["date", "ticker"])["close"].to_dict()
+    assert saved == {(past, "000001"): 1000, (past, "000002"): 2000, (past, "000300"): 4200,
+                     (day, "000001"): 1010, (day, "000002"): 2000,
+                     (older, "000005"): 300, (past, "000005"): 330, (day, "000005"): 330}
 
 
 def _fake_pykrx(monkeypatch, ohlcv):
@@ -2906,7 +3087,7 @@ def test_forced_refresh_with_empty_pykrx_keeps_prices_and_records_branch(monkeyp
     assert len(fetched) == 4
     assert output.read_bytes() == original
     assert details == {
-        "force": 1, "trade_date": "2026-12-01", "skipped_existing_days": 0,
+        "force": 1, "trade_date": "2026-12-01",
         "pykrx_fallback": "pykrx_no_rows", "yfinance_processed": 2,
         "yfinance_target_valid": 1, "yfinance_expected": 2, "failure": "provider_shortfall",
     }
