@@ -1162,11 +1162,28 @@ def test_public_status_needs_the_file_to_be_written_by_the_closing_run():
     assert public_update_status(_failed_manual_status(), _CLOSING)["items"][1]["status"] == "error"  # 수정 시각 모름
 
 
-def test_start_update_records_the_trade_date(tmp_path: Path):
+def test_trade_date_is_recorded_for_the_owning_run_and_cleared_by_the_next_start(tmp_path: Path):
+    """[INFRA-133] 대상 거래일은 그 실행이 아직 상태의 주인일 때만 쓰고, 다음 실행이 시작하면 지워진다."""
     status_service.clear_update_status_cache()
     path = tmp_path / "update_status.json"
-    assert status_service.start_update(
-        items_list=["Daily Prices"], update_lock=threading.Lock(), update_status_file=str(path),
-        shared_state=types.SimpleNamespace(), logger=_logger(), trade_date="2026-11-28",
-    )
-    assert json.loads(path.read_text(encoding="utf-8"))["tradeDate"] == "2026-11-28"
+    lock, state = threading.Lock(), types.SimpleNamespace()
+
+    def start():
+        assert status_service.start_update(
+            items_list=["Daily Prices"], update_lock=lock, update_status_file=str(path),
+            shared_state=state, logger=_logger())
+        state.LOCAL_PIPELINE_ACTIVE = False
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def record(trade_date, start_time):
+        status_service.record_update_trade_date(
+            trade_date=trade_date, start_time=start_time, update_lock=lock, update_status_file=str(path),
+            logger=_logger())
+        return json.loads(path.read_text(encoding="utf-8"))["tradeDate"]
+
+    first = start()
+    assert first["tradeDate"] is None
+    assert record("2026-11-28", first["startTime"]) == "2026-11-28"
+    assert record("2026-12-01", "another-run") == "2026-11-28"   # 다른 실행은 쓰지 못한다
+    assert record("2026-12-01", None) == "2026-11-28"
+    assert start()["tradeDate"] is None

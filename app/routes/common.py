@@ -24,12 +24,14 @@ from services.common_update_service import run_background_update_pipeline
 from services.common_update_status_service import (
     finish_update as finish_update_impl,
     load_update_status as load_update_status_impl,
+    record_update_trade_date,
     save_update_status as save_update_status_impl,
     start_update as start_update_impl,
     stop_update as stop_update_impl,
     update_item_status as update_item_status_impl,
 )
 from services.paper_trading import paper_trading
+from services.selection_input_quality import selection_trade_date
 
 
 logger = logging.getLogger(__name__)
@@ -68,7 +70,7 @@ def save_update_status(status):
     )
 
 
-def start_update(items_list, trade_date=None):
+def start_update(items_list):
     """업데이트 시작. 이 워커에서 앞 실행이 아직 돌면 False."""
     return start_update_impl(
         items_list=items_list,
@@ -76,7 +78,6 @@ def start_update(items_list, trade_date=None):
         update_status_file=UPDATE_STATUS_FILE,
         shared_state=shared_state,
         logger=logger,
-        trade_date=trade_date,
     )
 
 
@@ -117,6 +118,16 @@ def run_background_update(target_date, selected_items=None, force=False):
     """백그라운드에서 순차적으로 데이터 업데이트 실행."""
     # [INFRA-101] 직전 start_update 가 이 워커에 정한 이 실행의 시각. 대체된 뒤의 항목 쓰기를 거른다
     run_start_time = getattr(shared_state, "LOCAL_RUN_START_TIME", None)
+    # [INFRA-133] 모든 수동 실행(데이터 상태 화면, /api/kr/init-data, /api/kr/refresh)이 이 함수를 지난다.
+    # 대상 거래일을 여기서 남겨야 날짜를 지정한 실행의 실패가 그날 자동 분석의 성공으로 덮이지 않는다
+    try:
+        trade_date = selection_trade_date(target_date)
+    except (TypeError, ValueError):
+        trade_date = None  # 날짜 형식 오류는 실행 단계가 판정한다
+    record_update_trade_date(
+        trade_date=trade_date, start_time=run_start_time, update_lock=update_lock,
+        update_status_file=UPDATE_STATUS_FILE, logger=logger,
+    )
     with diagnostic_run(run_start_time):
         run_background_update_pipeline(
             target_date=target_date,

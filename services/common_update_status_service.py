@@ -562,13 +562,8 @@ def start_update(
     update_status_file: str,
     shared_state,
     logger,
-    trade_date: str | None = None,
 ) -> bool:
-    """업데이트 시작. 이 워커에서 앞 실행이 아직 돌면 상태를 바꾸지 않고 False 를 돌려준다.
-
-    trade_date 는 이 실행이 대상으로 삼는 거래일이다. 뒤에 끝난 장 마감 자동 분석이 같은 날을 다시 만들었는지
-    판정하는 데 쓴다([INFRA-133]).
-    """
+    """업데이트 시작. 이 워커에서 앞 실행이 아직 돌면 상태를 바꾸지 않고 False 를 돌려준다."""
     with update_lock, _status_file_lock(update_status_file, logger):
         if getattr(shared_state, "LOCAL_PIPELINE_ACTIVE", False):
             # [INFRA-099] 중단된 앞 실행이 끝나기 전이다. 플래그가 워커에 하나뿐이라 받으면 둘이 함께 돈다.
@@ -582,7 +577,7 @@ def start_update(
         status["isRunning"] = True
         status["stopRequested"] = False
         status["startTime"] = datetime.now().isoformat()
-        status["tradeDate"] = trade_date
+        status["tradeDate"] = None  # 앞 실행의 값을 지운다. 이 실행의 값은 record_update_trade_date 가 쓴다
         # [INFRA-107] 기동 초기화가 소유 워커 생존을 판정한다. 마스터 pid 는 재부팅 뒤 pid 재사용을 거른다
         status["ownerPid"] = os.getpid()
         status["ownerPpid"] = os.getppid()
@@ -597,6 +592,21 @@ def start_update(
         # ponytail: thread.start() 실패 시 이 워커는 재기동까지 시작을 거부한다
         shared_state.LOCAL_PIPELINE_ACTIVE = True
         return True
+
+
+def record_update_trade_date(
+    *, trade_date: str | None, start_time: str | None, update_lock, update_status_file: str, logger,
+) -> None:
+    """[INFRA-133] 실행이 대상으로 삼는 거래일을 남긴다. 그 실행이 아직 상태의 주인일 때만 쓴다.
+
+    뒤에 끝난 장 마감 자동 분석이 같은 날을 다시 만들었는지 판정하는 데 쓴다.
+    """
+    with update_lock, _status_file_lock(update_status_file, logger):
+        status = _read_status_file(update_status_file, logger)
+        if start_time is None or status.get("startTime") != start_time:
+            return
+        status["tradeDate"] = trade_date
+        save_update_status(status=status, update_status_file=update_status_file, logger=logger)
 
 
 def _owner_process_alive(pid: Any) -> bool:
@@ -784,8 +794,8 @@ def _closing_run_rebuilt_since(status: Any, closing_run: Any) -> float | None:
             value if value.tzinfo else value.replace(tzinfo=KST)
             for value in (datetime.fromisoformat(str(source.get(key))) for source, key in (
                 (status, "startTime"), (closing_run, "started_at"), (closing_run, "finished_at"))))
-        # shortcut: 대상 거래일을 저장하기 전의 기록과 넘기지 않는 호출자는 시작 시각의 실시간 기준일로 본다.
-        # 과거 날짜를 지정한 실행이면 틀린다. 데이터 상태 화면의 실행은 tradeDate 를 저장한다
+        # shortcut: 대상 거래일을 저장하기 전의 기록(2026-12-02 까지)은 시작 시각의 실시간 기준일로 본다.
+        # 과거 날짜를 지정한 실행이었다면 틀린다. 그 뒤의 실행은 run_background_update 가 tradeDate 를 저장한다
         trade_date = status.get("tradeDate") or selection_trade_date(None, now=manual_start)
     except ValueError:
         return None

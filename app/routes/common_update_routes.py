@@ -24,7 +24,6 @@ from services.common_env_service import (
     update_env_file,
 )
 from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
-from services.selection_input_quality import selection_trade_date
 
 
 _ACTIVITY_LOGGER = None
@@ -154,11 +153,7 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
                 current_status = ctx.load_update_status(deep_copy=False)
             except TypeError:
                 current_status = ctx.load_update_status()
-            try:
-                trade_date = selection_trade_date(target_date)
-            except (TypeError, ValueError):
-                trade_date = None  # 날짜 형식 오류는 실행이 단계에서 판정한다
-            if current_status.get("isRunning", False) or ctx.start_update(items_list, trade_date) is False:
+            if current_status.get("isRunning", False) or ctx.start_update(items_list) is False:
                 return jsonify({"status": "error", "message": "Already running"}), 409
 
             thread = Thread(

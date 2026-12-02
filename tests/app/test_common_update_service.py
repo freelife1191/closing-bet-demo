@@ -640,6 +640,22 @@ def test_route_background_update_wires_status_reader(monkeypatch):
     assert captured["load_update_status"] is common.load_update_status
 
 
+@pytest.mark.parametrize("target_date, expected", [("2026-11-28", "2026-11-28"), ("2026/11/28", None)])
+def test_route_background_update_records_the_trade_date_for_every_caller(monkeypatch, target_date, expected):
+    """[INFRA-133] /api/kr/init-data·/api/kr/refresh 도 이 함수를 지난다. 대상 거래일이 남지 않으면 과거 날짜를
+    지정한 실행의 실패가 그날 장 마감 자동 분석의 성공으로 덮여 보인다."""
+    import app.routes.common as common
+
+    recorded: list = []
+    monkeypatch.setattr(common, "run_background_update_pipeline", lambda **_kwargs: None)
+    monkeypatch.setattr(common, "record_update_trade_date", lambda **kwargs: recorded.append(kwargs))
+    monkeypatch.setattr(common.shared_state, "LOCAL_RUN_START_TIME", "run-A", raising=False)
+
+    common.run_background_update(target_date, ["Daily Prices"], False)
+
+    assert [(call["trade_date"], call["start_time"]) for call in recorded] == [(expected, "run-A")]
+
+
 def test_route_background_update_binds_start_time_to_finish(monkeypatch):
     # [INFRA-098] 대체 판정은 finish_update 가 하므로 라우트가 이 실행의 startTime 을 묶어 넘겨야 한다
     import app.routes.common as common

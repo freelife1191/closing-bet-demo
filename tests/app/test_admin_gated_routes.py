@@ -230,7 +230,7 @@ def test_start_update_route_rejects_when_start_update_refuses(monkeypatch, tmp_p
         update_lock=threading.Lock(),
         update_status_file=str(tmp_path / "update_status.json"),
         load_update_status=lambda **_k: {"isRunning": False},
-        start_update=lambda _items, _trade_date=None: False,
+        start_update=lambda _items: False,
         update_item_status=_must_not_run,
         stop_update=_must_not_run,
         finish_update=_must_not_run,
