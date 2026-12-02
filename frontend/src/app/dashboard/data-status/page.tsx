@@ -70,12 +70,50 @@ interface UpdateItem {
   coverage?: SupplyCoverage;
 }
 
+// 수급 항목은 당일·5거래일 수급과 KIS 상태를, 일별 주가(Daily Prices) 항목은 기존 기준일 유효 종가(priced)만 싣는다
 interface SupplyCoverage {
-  target_valid: number;
-  window_complete: number;
+  target_valid?: number;
+  window_complete?: number;
   required: number;
   expected: number;
   priced?: number;
+  kis_mode?: string;
+  kis_reason?: string;
+  kis_valid_rows?: number;
+}
+
+const KIS_REASONS: Record<string, string> = {
+  disabled: '비활성',
+  configuration_required: '설정 부족',
+  authorization_error: '인증 실패',
+  rate_limited: '요청 제한',
+  cooldown: '요청 제한 대기 중',
+  request_limit: '실행당 요청 한도 도달',
+  before_final_time: '당일 자료 확정 시각 전',
+  no_valid_rows: '사용 가능한 행 없음',
+  no_missing_rows: '보강할 결측 없음',
+  candidates_exhausted: '후보 소진',
+  coverage_met: '기준 충족',
+  token_issuance_cooldown: '토큰 발급 대기 중',
+  transport_error: '연결 오류',
+  http_error: 'HTTP 오류',
+  invalid_response: '응답 형식 오류',
+  provider_error: '공급자 오류',
+  deadline: '실행 시간 한도 도달',
+  user_stop: '사용자 중단',
+  not_trading_day: '거래일 아님',
+  future_trade_date: '미래 기준일',
+  collector_busy: '다른 수집 진행 중',
+  collector_lock_error: '수집 잠금 오류',
+};
+
+function kisStatusText(coverage: SupplyCoverage): string | null {
+  if (!coverage.kis_reason) return null;
+  const reason = KIS_REASONS[coverage.kis_reason] ?? coverage.kis_reason;
+  const mode = coverage.kis_mode === 'shadow' ? ' (비교 모드, 게시하지 않음)' : '';
+  const rows = typeof coverage.kis_valid_rows === 'number' && coverage.kis_valid_rows > 0
+    ? `, 검증 행 ${formatCount(coverage.kis_valid_rows)}` : '';
+  return `KIS 보강: ${reason}${mode}${rows}`;
 }
 
 function formatCount(value?: number): string {
@@ -83,7 +121,7 @@ function formatCount(value?: number): string {
 }
 
 // 실제로 막힌 조건. 예: 「당일 기준 충족, 5거래일 38종목 부족」 (Python supply_shortfall_text 와 같은 문구)
-function supplyShortfallText(coverage: SupplyCoverage): string {
+function supplyShortfallText(coverage: SupplyCoverage & { target_valid: number; window_complete: number }): string {
   return ([['당일', coverage.target_valid], ['5거래일', coverage.window_complete]] as const)
     .map(([label, count]) => (count >= coverage.required
       ? `${label} 기준 충족`
@@ -92,6 +130,11 @@ function supplyShortfallText(coverage: SupplyCoverage): string {
 }
 
 const UPDATE_REASONS: Record<string, string> = {
+  prices_refresh_failed_existing_usable: '이번 가격 갱신은 실패했지만 같은 기준일의 기존 가격이 품질 기준을 충족합니다. 수급과 선정 기준까지 충족해야 후속 분석에 사용합니다.',
+  prices_refresh_failed: '가격 갱신에 실패했고 같은 기준일의 기존 가격도 품질 기준에 미달하거나 확인할 수 없습니다.',
+  prices_save_failed: '가격 파일 저장에 실패해 기존 파일을 유지했습니다.',
+  prices_stopped: '사용자 요청으로 가격 갱신이 중단되었습니다.',
+  prices_collection_failed: '가격 수집 중 오류가 발생했거나 기준일 가격이 없습니다.',
   supply_coverage_shortfall: '기준일 수급 또는 유효 종가 종목의 5거래일 수급이 수집 기준에 미달했습니다.',
   supply_provider_cooldown: '공급자 요청 제한으로 보완 수집을 중단했고 기준일 또는 5거래일 수급이 부족합니다.',
   supply_provider_client_state: '공급자가 요청 클라이언트 상태를 거부해 보완 수집을 중단했습니다. 종목 자료 없음과 다른 공급자 측 거부입니다.',
@@ -125,16 +168,29 @@ function UpdateOutcome({ item }: { item?: UpdateItem }) {
     <div className={`mb-4 text-sm ${tone}`}>
       <span><i aria-hidden="true" className={`fas ${icon} mr-1.5`} />{label}</span>
       {reason && <p className="mt-1 text-xs">{reason}</p>}
-      {item.coverage && (
+      {item.coverage && item.name === 'Daily Prices' && (
+        <ul className="mt-1 text-xs">
+          <li>기존 기준일 유효 종가 {formatCount(item.coverage.priced)}/{formatCount(item.coverage.expected)}</li>
+          <li>기준 {formatCount(item.coverage.required)}</li>
+        </ul>
+      )}
+      {item.coverage && item.name !== 'Daily Prices' && (
         <ul className="mt-1 text-xs">
           {typeof item.coverage.target_valid === 'number' && typeof item.coverage.window_complete === 'number'
             && typeof item.coverage.required === 'number' && (
-            <li className="font-semibold">{supplyShortfallText(item.coverage)}</li>
+            <li className="font-semibold">
+              {supplyShortfallText({
+                ...item.coverage,
+                target_valid: item.coverage.target_valid,
+                window_complete: item.coverage.window_complete,
+              })}
+            </li>
           )}
           <li>당일 수급 {formatCount(item.coverage.target_valid)}/{formatCount(item.coverage.expected)}</li>
           <li>유효 종가 5거래일 수급 {formatCount(item.coverage.window_complete)}/{formatCount(item.coverage.expected)}</li>
           {item.coverage.priced !== undefined && <li>유효 종가 종목 {formatCount(item.coverage.priced)}</li>}
           <li>기준 {formatCount(item.coverage.required)}</li>
+          {kisStatusText(item.coverage) && <li>{kisStatusText(item.coverage)}</li>}
         </ul>
       )}
     </div>

@@ -102,6 +102,18 @@ sqlite3 -readonly data/update_diagnostics.db \
 
 현재 Toss 보강은 `wts-info-api.tossinvest.com/api/v1/stock-infos/trade/trend/trading-trend`를 쓴다. 이 호스트와 경로는 토스증권 공식 Open API 문서에 없다(2026-12-01 확인). 공식 문서의 투자자 동향은 `openapi.tossinvest.com`의 `GET /api/v1/stocks/{symbol}/investor-trading`이다. 이 경로는 OAuth 2.0 클라이언트 자격 증명과 허용 IP 등록이 필요하고, 거래량만 제공하며 금액은 제공하지 않는다. 운영에서 관측한 400 `invalid-client-state`도 공식 오류 코드 목록에 없다. 요청 형식이나 인증 방식을 바꿀 근거가 없으므로 코드는 바꾸지 않았다. 이 400은 `client_state_rejected`로 분류하며, 세 건이 연속되면 `supply_provider_client_state` 사유로 중단한다. 공식 경로로 옮기려면 자격 증명 발급, 약관상 사용 범위 검토, 별도 승인이 필요하다.
 
+#### 가격 갱신 실패와 기존 기준일 가격(`[INFRA-127]`)
+
+수동 업데이트의 Daily Prices 단계가 실패하면 실패 종류와 현재 요청 기준일의 기존 가격을 함께 판정한다. 갱신은 계속 실패(`error`)로 기록한다.
+
+- `prices_refresh_failed_existing_usable`: 공급자 측 실패(yfinance 기준일 부족·시간 초과·빈 응답·오류)이고, 저장된 `daily_prices.csv`의 같은 기준일 유효 종가 종목이 선정 기준(대상의 90%, 올림)을 넘는다. 이때만 Institutional Trend가 실패하지 않았고(선택하지 않은 경우 포함) 선정 품질 검사(유효 종가·5거래일 수급)를 거쳐 후속 선정이 기존 가격을 쓴다. 수급이 실패하면 `blocked_supply`로 막힌다.
+- `prices_refresh_failed`: 기존 가격도 기준에 미달하거나, 기준일을 확인하지 못했거나, 거래소 기준일과 선정 기준일이 다르다. 후속 단계는 `blocked_prices`다.
+- `prices_save_failed`, `prices_stopped`: 저장 실패와 사용자 중단은 기존 가격이 충분해도 같은 경로로 넘기지 않는다.
+
+진단 `daily_prices`(subject `refresh`)는 같은 `run_id`에 `force`, `trade_date`, `skipped_existing_days`, `pykrx_fallback`(`existing_dates_skipped`·`pykrx_unavailable`·`pykrx_target_missing`·`pykrx_no_rows`·`pykrx_exception`), `pykrx_error_type`, `pykrx_target_valid`, `yfinance_processed`, `yfinance_target_valid`, `yfinance_expected`, `failure`(`provider_shortfall`·`provider_timeout`·`provider_empty`·`provider_error`·`universe_missing`·`save_failed`·`stopped`·`setup_error`·`target_date_missing`), `error_type`(예외 클래스 이름만), `reason`, `expected_trade_date`, `selection_trade_date`, `existing_priced`·`existing_required`·`existing_expected`를 남긴다. 실시간 모드는 두 기준일 모두 16:00 KST 전이면 직전 거래일이 되어 서로 같다. 날짜를 오늘로 직접 지정하고 16:00 KST 전에 실행하면 거래소 기준일(직전 거래일)과 선정 기준일(오늘)이 달라 기존 가격 경로로 넘어가지 않는다(보수적 판정). 수집이 성공을 알렸는데 기준일 가격이 파일에 없으면 `failure`가 `target_date_missing`이고 같은 판정을 거친다. 강제 갱신에서 pykrx가 기준일만 주지 않으면 파일에 옛 기준일 행이 있어도 기준일만 yfinance로 다시 받는다. 2026-12-02 03:23 실행 당시에는 강제 갱신도 파일에 이미 있는 과거 평일을 pykrx에 묻지 않았다. 받은 자료가 없으니 yfinance로 넘어갔고, yfinance가 기준을 넘기면 구간 전체의 pykrx 값을 덮어쓸 수 있었다. 격리 재현에서 이 분기를 확인했지만, 운영 로그는 이 기록이 생기기 전이라 그 실행이 이 분기를 탔는지는 직접 확정하지 못했다. 이제 강제 갱신은 구간의 저장된 과거 거래일도 pykrx로 다시 받는다(구간 평일당 1회). 다시 받은 응답에서 종가가 0이거나 결측인 행은 저장된 유효 종가를 덮지 않으며, 그 수는 경고 로그에 남고, 갱신이 실패한 실행이면 진단의 `kept_existing_valid_rows`에도 남는다. pykrx가 빈 응답이나 오류를 줄 때만 yfinance로 넘어간다. yfinance가 기준일 일부 종목만 주면 기존 파일을 바꾸지 않는다. pykrx가 실패해서 yfinance가 기준을 넘긴 경우에는 종전처럼 구간 값을 yfinance 값으로 바꾼다.
+
+수급 실패 상태의 `coverage`에는 `kis_mode`, `kis_reason`, `kis_valid_rows`가 함께 실린다. 화면은 「KIS 보강: 비활성」과 Toss 중단 사유, 「당일 기준 충족, 5거래일 38종목 부족」을 나눠 표시한다. 스케줄러의 장 마감 체인과 VCP 단독 실행은 이 판정을 쓰지 않으며, 종전처럼 가격 수집이 실패하면 멈춘다.
+
 ## systemd 사용자 서비스로 운영하는 경우
 
 두 사용자 유닛이 사용하는 체크아웃에 최신 소스를 반영한 뒤 `./restart_prod.sh`를 실행합니다. 두 서비스를 중지하고 `scripts/sync_dependencies.sh`로 Python 가상환경과 Python·Node 의존성을 준비한 뒤 Next.js 운영 빌드를 생성합니다. 백엔드를 먼저 시작해 `/api/kr/market-gate` 응답을 확인한 뒤 프런트엔드를 시작합니다. 준비 확인에 쓰는 포트는 루트 `.env`의 `FLASK_PORT`, `FRONTEND_PORT`와 유닛 설정을 일치시켜야 합니다.

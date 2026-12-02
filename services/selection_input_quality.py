@@ -177,6 +177,18 @@ def valid_price_tickers(prices: pd.DataFrame, expected: set[str], trade_date: st
     return priced
 
 
+def price_coverage(data_dir: str | PathLike[str], trade_date: str) -> dict[str, int]:
+    """[INFRA-127] 저장된 가격 파일의 그 기준일 유효 종가 종목 수. 선정 단계와 같은 대상·검증·기준을 쓴다."""
+    directory = fspath(data_dir)
+    expected = selection_universe(load_csv_file(directory, "korean_stocks_list.csv", deep_copy=False).get("ticker", ()))
+    priced = valid_price_tickers(load_csv_file(directory, "daily_prices.csv", deep_copy=False), expected, trade_date)
+    return {
+        "priced": len(priced),
+        "required": math.ceil(len(expected) * SCREENING.SELECTION_INPUT_MIN_COVERAGE),
+        "expected": len(expected),
+    }
+
+
 def inspect_selection_inputs(data_dir: str | PathLike[str], trade_date: str) -> SelectionInputQuality:
     directory = fspath(data_dir)
     stocks = load_csv_file(directory, "korean_stocks_list.csv", deep_copy=False)

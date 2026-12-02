@@ -2757,3 +2757,186 @@ def test_toss_backfill_skips_window_requests_when_priced_tickers_cannot_reach_th
     assert not init_data._backfill_institutional_trend_from_toss(
         tickers_set=set(names), file_path=str(path), expected_latest_dt=datetime.datetime(2026, 12, 1),
     )
+
+
+def _forced_refresh_case(monkeypatch, tmp_path, pykrx_frame):
+    """[INFRA-127] 12-02 03:23 강제 갱신 재현. 구간의 평일 가격이 모두 저장된 상태에서 12-01 을 강제 갱신한다.
+    yfinance 는 기준일 두 종목 중 한 종목만 준다."""
+    from services.update_diagnostics import diagnostic_run, price_refresh_details
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "korean_stocks_list.csv").write_text(
+        "ticker,market\n005930,KOSPI\n000660,KOSPI\n", encoding="utf-8",
+    )
+    output = data_dir / "daily_prices.csv"
+    days = ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"]
+    pd.DataFrame([
+        {"date": d, "ticker": t, "open": 1, "high": 1, "low": 1, "close": 100, "volume": 1, "trading_value": 100}
+        for d in days for t in ("005930", "000660")
+    ]).to_csv(output, index=False)
+    original = output.read_bytes()
+
+    target = datetime.datetime(2026, 12, 1)
+    fetched = []
+
+    def get_market_ohlcv(day, **_k):
+        fetched.append(day)
+        return pykrx_frame(day) if callable(pykrx_frame) else pykrx_frame
+
+    monkeypatch.setitem(sys.modules, "pykrx", types.SimpleNamespace(
+        stock=types.SimpleNamespace(get_market_ohlcv=get_market_ohlcv)))
+    bar = pd.DataFrame({"Open": [1], "High": [1], "Low": [1], "Close": [105], "Volume": [10]},
+                       index=pd.DatetimeIndex(["2026-12-01"]))
+    fake_yf = types.ModuleType("yfinance")
+    fake_yf.download = lambda *_a, **_k: pd.concat({"005930.KS": bar}, axis=1)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", False)
+    monkeypatch.setattr(init_data, "get_last_trading_date", lambda reference_date=None: ("20261201", target))
+    monkeypatch.setattr(init_data, "log", lambda *_a, **_k: None)
+    monkeypatch.setattr(init_data.time, "sleep", lambda _s: None)
+
+    with diagnostic_run("run-1"):
+        result = init_data.create_daily_prices(target_date="2026-12-01", force=True)
+        details = price_refresh_details()
+    return result, fetched, output, original, details
+
+
+def test_forced_refresh_refetches_stored_past_days_from_pykrx(monkeypatch, tmp_path):
+    """[INFRA-127] 강제 갱신은 저장된 과거 거래일도 pykrx 로 다시 받고, yfinance 로 넘어가지 않는다."""
+    frame = _krx_ohlcv_frame({"005930": (1, 1, 1, 200), "000660": (1, 1, 1, 300)})
+    result, fetched, output, _, details = _forced_refresh_case(monkeypatch, tmp_path, frame)
+
+    assert result is True
+    assert fetched == ["20261126", "20261127", "20261130", "20261201"]
+    saved = pd.read_csv(output, dtype={"ticker": str})
+    target_rows = saved[saved["date"].eq("2026-12-01")].set_index("ticker")["close"].to_dict()
+    assert target_rows == {"005930": 200, "000660": 300}
+    assert "pykrx_fallback" not in details and details["pykrx_target_valid"] == 2
+    assert saved.loc[saved["date"].eq("2026-11-25"), "close"].tolist() == [100, 100]  # 구간 밖 날짜는 그대로
+
+
+def test_forced_refresh_does_not_replace_valid_stored_close_with_invalid_one(monkeypatch, tmp_path):
+    """[INFRA-127] 다시 받은 저장 날짜에서 일부 종목 종가가 0 으로 오면 그 종목은 기존 유효 가격을 유지한다."""
+    frame = _krx_ohlcv_frame({"005930": (1, 1, 1, 200), "000660": (0, 0, 0, 0)})
+    result, _, output, _, details = _forced_refresh_case(monkeypatch, tmp_path, frame)
+
+    assert result is True
+    saved = pd.read_csv(output, dtype={"ticker": str})
+    recent = saved[saved["date"].ge("2026-11-26")]
+    assert recent.groupby("ticker")["close"].apply(set).to_dict() == {"005930": {200}, "000660": {100}}
+    assert details["kept_existing_valid_rows"] == 4
+    assert not saved.duplicated(["date", "ticker"]).any()
+
+
+def test_forced_refresh_without_target_day_from_pykrx_is_not_reported_as_refreshed(monkeypatch, tmp_path):
+    """[INFRA-127] 리뷰 지적: pykrx 가 과거 평일만 주고 기준일을 주지 않으면, 파일에 옛 기준일 행이 있어도
+    갱신 성공으로 끝내지 않고 기준일만 yfinance 로 다시 받는다(여기서는 기준 미달이라 실패·기존 행 보존)."""
+    frame = _krx_ohlcv_frame({"005930": (1, 1, 1, 100), "000660": (1, 1, 1, 100)})
+    result, fetched, output, _, details = _forced_refresh_case(
+        monkeypatch, tmp_path, lambda day: pd.DataFrame() if day == "20261201" else frame)
+
+    assert result is False and len(fetched) == 4
+    assert details["pykrx_fallback"] == "pykrx_target_missing" and details["failure"] == "provider_shortfall"
+    saved = pd.read_csv(output, dtype={"ticker": str})
+    assert saved.loc[saved["date"].eq("2026-12-01"), "close"].tolist() == [100, 100]
+
+
+def test_forced_refresh_with_empty_pykrx_keeps_prices_and_records_branch(monkeypatch, tmp_path):
+    """[INFRA-127] pykrx 가 빈 응답이면 yfinance 로 넘어가고, 기준일 일부 종목만 오면 기존 가격을 그대로 둔다."""
+    result, fetched, output, original, details = _forced_refresh_case(monkeypatch, tmp_path, pd.DataFrame())
+
+    assert result is False
+    assert len(fetched) == 4
+    assert output.read_bytes() == original
+    assert details == {
+        "force": 1, "trade_date": "2026-12-01", "skipped_existing_days": 0,
+        "pykrx_fallback": "pykrx_no_rows", "yfinance_processed": 2,
+        "yfinance_target_valid": 1, "yfinance_expected": 2, "failure": "provider_shortfall",
+    }
+
+
+def test_yfinance_save_failure_is_not_reported_as_provider_failure(monkeypatch, tmp_path):
+    from services.update_diagnostics import diagnostic_run, price_refresh_details
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "korean_stocks_list.csv").write_text("ticker,market\n005930,KOSPI\n", encoding="utf-8")
+    bar = pd.DataFrame({"Open": [1], "High": [1], "Low": [1], "Close": [105], "Volume": [10]},
+                       index=pd.DatetimeIndex(["2026-12-01"]))
+    fake_yf = types.ModuleType("yfinance")
+    fake_yf.download = lambda *_a, **_k: pd.concat({"005930.KS": bar}, axis=1)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", False)
+    monkeypatch.setattr(init_data, "_merge_save_csv", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
+
+    day = datetime.datetime(2026, 12, 1)
+    with diagnostic_run("run-1"):
+        init_data.start_price_refresh()
+        assert init_data.fetch_prices_yfinance(day, day, str(data_dir / "daily_prices.csv")) is False
+        assert price_refresh_details()["failure"] == "save_failed"
+
+
+def test_supply_failure_keeps_kis_state_next_to_provider_reason(monkeypatch, tmp_path):
+    """[INFRA-127] KIS 비활성에서 Toss 보강이 실패하면 상태에 「KIS 비활성」과 Toss 사유·부족 수가 함께 남는다."""
+    from services.update_diagnostics import diagnostic_run, supply_failure_coverage, supply_failure_reason
+
+    for name in ("KIS_SUPPLY_MODE", "KIS_APP_KEY", "KIS_APP_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    with diagnostic_run("run-127"):
+        result, _ = _run_trend_with_fake_krx(monkeypatch, tmp_path, lambda: None, toss_rows=[])
+        reason, coverage = supply_failure_reason(), supply_failure_coverage()
+    assert result is False
+    assert reason == "supply_coverage_shortfall"
+    assert coverage["kis_mode"] == "off" and coverage["kis_reason"] == "disabled" and coverage["kis_valid_rows"] == 0
+    assert {"target_valid", "window_complete", "required", "expected", "priced"} <= set(coverage)
+
+
+@pytest.mark.parametrize("case, failure", [("stop", "stopped"), ("timeout", "provider_timeout"),
+                                           ("bad_list", "universe_missing")])
+def test_yfinance_failure_kinds_are_recorded_at_source(monkeypatch, tmp_path, case, failure):
+    """[INFRA-127] 중단·시간 초과·종목 리스트 오류는 각각 다른 실패 종류로 남고 기존 파일은 그대로다."""
+    from services.update_diagnostics import diagnostic_run, price_refresh_details
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    stocks = data_dir / "korean_stocks_list.csv"
+    if case == "bad_list":
+        stocks.write_bytes(b"\xff\xfe\x00bad")
+    else:
+        stocks.write_text("ticker,market\n005930,KOSPI\n", encoding="utf-8")
+    output = data_dir / "daily_prices.csv"
+    output.write_text("date,ticker,close\n2026-12-01,005930,100\n", encoding="utf-8")
+    bar = pd.DataFrame({"Open": [1], "High": [1], "Low": [1], "Close": [105], "Volume": [10]},
+                       index=pd.DatetimeIndex(["2026-12-01"]))
+    fake_yf = types.ModuleType("yfinance")
+    fake_yf.download = lambda *_a, **_k: pd.concat({"005930.KS": bar}, axis=1)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data.shared_state, "STOP_REQUESTED", case == "stop")
+    monkeypatch.setattr(init_data, "log", lambda *_a, **_k: None)
+
+    if case == "timeout":
+        clock = iter(range(0, 10**9, 1000))  # 호출마다 1000초씩 흘러 첫 청크 전에 실행 시간 한도를 넘는다
+        monkeypatch.setattr(init_data.time, "time", lambda: next(clock))
+
+    day = datetime.datetime(2026, 12, 1)
+    with diagnostic_run("run-1"):
+        init_data.start_price_refresh()
+        result = init_data.fetch_prices_yfinance(day, day, str(output))
+        details = price_refresh_details()
+    assert result is False and details["failure"] == failure
+    assert output.read_text(encoding="utf-8") == "date,ticker,close\n2026-12-01,005930,100\n"
+
+
+def test_create_daily_prices_setup_error_is_classified_not_raised(monkeypatch):
+    """[INFRA-127] 수집 구간을 정하기 전 오류는 UnboundLocalError 로 빠지지 않고 setup_error 로 남는다."""
+    from services.update_diagnostics import diagnostic_run, price_refresh_details
+
+    monkeypatch.setitem(sys.modules, "pykrx", types.SimpleNamespace(stock=object()))
+    monkeypatch.setattr(init_data, "log", lambda *_a, **_k: None)
+    with diagnostic_run("run-1"):
+        assert init_data.create_daily_prices(target_date="2026/12/01", force=True) is False
+        assert price_refresh_details()["failure"] == "setup_error"

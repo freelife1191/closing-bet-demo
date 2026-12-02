@@ -7,6 +7,7 @@ Common Update Pipeline Steps 리팩토링 테스트
 from __future__ import annotations
 
 import datetime
+import json
 import sys
 import types
 
@@ -323,3 +324,114 @@ def test_run_ai_jongga_v2_step_distinguishes_empty_selection_from_missing_result
     )
 
     assert statuses == [("AI Jongga V2", "running"), ("AI Jongga V2", expected_status)]
+
+
+def _price_failure_case(tmp_path, monkeypatch, *, failure, valid_closes, target="2026-12-01",
+                        trading_day="2026-12-01", stopped=False, recorded_date=None, collected=False):
+    """[INFRA-127] 10종목, 기준 9. 갱신이 실패한 뒤 기존 가격으로 판정한 사유·커버리지·진단을 돌려준다."""
+    import sqlite3
+
+    from services import common_update_pipeline_steps as step_module
+    from services.update_diagnostics import (
+        diagnostic_run, note_price_refresh, price_failure_coverage, price_failure_reason, start_price_refresh,
+    )
+
+    tickers = [f"{i:06d}" for i in range(1, 11)]
+    pd.DataFrame({"ticker": tickers}).to_csv(tmp_path / "korean_stocks_list.csv", index=False)
+    prices = tmp_path / "daily_prices.csv"
+    pd.DataFrame([{"date": recorded_date or target, "ticker": t, "close": 100 if i < valid_closes else 0}
+                  for i, t in enumerate(tickers)]).to_csv(prices, index=False)
+    before = prices.read_bytes()
+    monkeypatch.setattr(step_module, "_resolve_data_file_path", lambda name: str(tmp_path / name))
+
+    class _InitData:
+        @staticmethod
+        def get_last_trading_date(reference_date=None, **_k):
+            day = datetime.datetime.strptime(trading_day, "%Y-%m-%d")
+            return day.strftime("%Y%m%d"), day
+
+        @staticmethod
+        def create_daily_prices(*_a, **_k):
+            shared.STOP_REQUESTED = stopped  # 수집 도중 들어온 중단 요청
+            start_price_refresh(force=1)
+            note_price_refresh(pykrx_fallback="pykrx_no_rows", yfinance_target_valid=3, failure=failure)
+            return collected
+
+    statuses = []
+    shared = types.SimpleNamespace(STOP_REQUESTED=False)
+    with diagnostic_run("run-127"):
+        ok = run_daily_prices_step(
+            init_data=_InitData(), target_date=target, force=True,
+            update_item_status=lambda name, status: statuses.append(status),
+            shared_state=shared, logger=_logger(),
+        )
+        reason, coverage = price_failure_reason(), price_failure_coverage()
+    with sqlite3.connect(tmp_path / "update_diagnostics.db") as db:
+        events = [(run_id, kind, json.loads(details)) for run_id, kind, details in
+                  db.execute("SELECT run_id, kind, details FROM update_events")]
+    assert ok is False and statuses == ["running", "error"]
+    assert prices.read_bytes() == before
+    return reason, coverage, events
+
+
+def test_provider_failure_with_valid_existing_target_day_is_marked_usable(tmp_path, monkeypatch):
+    reason, coverage, events = _price_failure_case(tmp_path, monkeypatch, failure="provider_shortfall", valid_closes=9)
+    assert reason == "prices_refresh_failed_existing_usable"
+    assert coverage == {"priced": 9, "required": 9, "expected": 10}
+    # 같은 run_id 에 실제 기준일, 강제 여부, 폴백 사유, 공급자 기준일 수, 기존 CSV 유효 종목 수가 함께 남는다
+    assert events == [("run-127", "daily_prices", {
+        "force": 1, "pykrx_fallback": "pykrx_no_rows", "yfinance_target_valid": 3,
+        "failure": "provider_shortfall", "reason": "prices_refresh_failed_existing_usable",
+        "expected_trade_date": "2026-12-01", "selection_trade_date": "2026-12-01",
+        "existing_priced": 9, "existing_required": 9, "existing_expected": 10,
+    })]
+
+
+@pytest.mark.parametrize("case, expected", [
+    ({"failure": "provider_shortfall", "valid_closes": 8}, "prices_refresh_failed"),
+    ({"failure": "provider_shortfall", "valid_closes": 10, "recorded_date": "2026-11-30"}, "prices_refresh_failed"),
+    ({"failure": "provider_shortfall", "valid_closes": 10, "trading_day": "2026-11-30"}, "prices_refresh_failed"),
+    ({"failure": "save_failed", "valid_closes": 10}, "prices_save_failed"),
+    ({"failure": "stopped", "valid_closes": 10}, "prices_stopped"),
+    ({"failure": "provider_shortfall", "valid_closes": 10, "stopped": True}, "prices_stopped"),
+    ({"failure": "universe_missing", "valid_closes": 10}, "prices_refresh_failed"),
+])
+def test_other_price_failures_do_not_use_existing_prices(tmp_path, monkeypatch, case, expected):
+    reason, _coverage, events = _price_failure_case(tmp_path, monkeypatch, **case)
+    assert reason == expected
+    assert events[0][2]["reason"] == expected
+
+
+class _FixedKstClock(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.datetime(2026, 12, 2, 3, 23, tzinfo=tz)
+
+
+@pytest.mark.parametrize("target, expected", [
+    # 실시간 모드 03:23: 거래소 기준일과 선정 기준일이 모두 직전 거래일 12-01 이다
+    (None, "prices_refresh_failed_existing_usable"),
+    # 오늘을 직접 지정하고 16시 전: 선정 기준일(12-02)이 거래소 기준일(12-01)과 달라 기존 가격으로 넘기지 않는다
+    ("2026-12-02", "prices_refresh_failed"),
+])
+def test_realtime_and_explicit_today_trade_dates_at_0323(tmp_path, monkeypatch, target, expected):
+    from services import selection_input_quality
+
+    monkeypatch.setattr(selection_input_quality, "datetime", _FixedKstClock)
+    reason, _coverage, events = _price_failure_case(
+        tmp_path, monkeypatch, failure="provider_shortfall", valid_closes=10, target=target,
+        recorded_date="2026-12-01",
+    )
+    assert reason == expected
+    assert events[0][2]["selection_trade_date"] == ("2026-12-01" if target is None else "2026-12-02")
+
+
+def test_reported_success_without_target_day_prices_is_judged_and_recorded(tmp_path, monkeypatch):
+    """[INFRA-127] 수집이 성공을 알렸는데 기준일 가격이 없으면 같은 판정을 거쳐 사유와 진단을 남긴다."""
+    reason, coverage, events = _price_failure_case(
+        tmp_path, monkeypatch, failure=None, valid_closes=10, recorded_date="2026-11-30", collected=True,
+    )
+    assert reason == "prices_refresh_failed"
+    assert coverage == {"priced": 0, "required": 9, "expected": 10}
+    assert events[0][2]["failure"] == "target_date_missing"
+

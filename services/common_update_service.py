@@ -16,6 +16,7 @@ import pandas as pd
 
 from services.common_update_ai_analysis_service import run_ai_analysis_step
 from services.common_update_pipeline_steps import (
+    PRICES_EXISTING_USABLE,
     is_stop_requested,
     run_ai_jongga_v2_step,
     run_daily_prices_step,
@@ -25,7 +26,8 @@ from services.common_update_pipeline_steps import (
 )
 from services.selection_input_quality import SelectionInputShortfall, require_selection_inputs
 from services.update_diagnostics import (
-    diagnostic_run_id, record_update_events, supply_failure_coverage, supply_failure_reason,
+    diagnostic_run_id, price_failure_coverage, price_failure_reason, record_update_events,
+    supply_failure_coverage, supply_failure_reason,
 )
 
 
@@ -101,6 +103,7 @@ def run_background_update_pipeline(
     items = selected_items or list(DEFAULT_UPDATE_ITEMS)
     vcp_df: pd.DataFrame | None = None
     daily_prices_ok = True
+    existing_prices_usable = False
     institutional_trend_ok = True
     vcp_step_blocked = False
     watch_done = threading.Event()
@@ -129,10 +132,15 @@ def run_background_update_pipeline(
                 init_data=init_data,
                 target_date=target_date,
                 force=force,
-                update_item_status=update_item_status,
+                update_item_status=lambda name, status: (
+                    fail_item(name, price_failure_reason(), price_failure_coverage())
+                    if status == "error" else update_item_status(name, status)
+                ),
                 shared_state=shared_state,
                 logger=logger,
             )
+            # [INFRA-127] 갱신은 실패로 남기되, 같은 기준일 기존 가격이 기준을 넘으면 선정 품질 검사에 맡긴다
+            existing_prices_usable = not daily_prices_ok and price_failure_reason() == PRICES_EXISTING_USABLE
 
         if "Institutional Trend" in items:
             institutional_trend_ok = run_institutional_trend_step(
@@ -156,7 +164,8 @@ def run_background_update_pipeline(
             )
 
         input_block = (
-            "blocked_supply" if not institutional_trend_ok else "blocked_prices" if not daily_prices_ok else None
+            "blocked_supply" if not institutional_trend_ok
+            else "blocked_prices" if not (daily_prices_ok or existing_prices_usable) else None
         )
         input_quality = None
         if input_block is None and ("VCP Signals" in items or "AI Jongga V2" in items):

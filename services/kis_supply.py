@@ -11,6 +11,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TextIO
@@ -40,6 +41,13 @@ _UNITS = (1, 1000, 10000, 1000000)
 # 이보다 작은 금액은 여러 배율 후보에 동시에 맞을 수 있어 배율 근거로 쓰지 않는다
 _UNIT_EVIDENCE_MIN = max(_UNITS)
 _TOKEN: tuple[str, str, float] | None = None
+# [INFRA-127] 이 실행의 KIS 종료 상태. 수급 실패 상태에 「KIS 비활성」 등을 공급자 거부와 따로 싣는다
+_LAST_OUTCOME: ContextVar[dict[str, int | str] | None] = ContextVar("kis_supply_outcome", default=None)
+
+
+def last_kis_outcome() -> dict[str, int | str]:
+    """가장 최근 collect_kis_supply 의 모드·사유·검증 행 수. 호출하지 않았으면 빈 사전이다."""
+    return dict(_LAST_OUTCOME.get() or {})
 
 
 @dataclass(frozen=True)
@@ -251,10 +259,14 @@ def collect_kis_supply(
     unit = os.getenv("KIS_SUPPLY_KRW_MULTIPLIER", "").strip()
     final_after = os.getenv("KIS_SUPPLY_FINAL_AFTER_KST", "").strip()
     events = []
+    _LAST_OUTCOME.set(None)
 
     def finish(reason: str, requests_used: int = 0, rows: list[dict] | None = None, **extra) -> list[dict]:
+        subject = mode if mode in {"off", "shadow", "backfill"} else "invalid"
+        _LAST_OUTCOME.set({"kis_mode": subject, "kis_reason": reason,
+                           "kis_valid_rows": len(rows or ()) if mode == "backfill" else 0})
         # [INFRA-124] 비활성도 기록해 「연동 꺼짐」과 「실행되지 않음」을 진단에서 구분한다. kst_time 은 게시 시각 대조용이다
-        record_update_events(directory, run_id, trade_date, [*events, ("kis_supply", mode if mode in {"off", "shadow", "backfill"} else "invalid", {
+        record_update_events(directory, run_id, trade_date, [*events, ("kis_supply", subject, {
             "reason": reason, "requests": requests_used, "valid_rows": len(rows or ()),
             "kst_time": _kst_now().strftime("%H:%M"), **extra,
         })])

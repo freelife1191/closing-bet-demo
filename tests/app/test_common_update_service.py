@@ -845,3 +845,51 @@ def test_supply_failure_reason_and_counts_reach_status_and_block_analysis(monkey
         ("AI Analysis", "blocked_vcp", None),
         ("AI Jongga V2", "blocked_supply", None),
     ]
+
+
+@pytest.mark.parametrize("price_reason, supply_ok, expected_vcp", [
+    # [INFRA-127] 기존 기준일 가격 사용 가능 + 수급 통과면 선정 품질 검사로 넘어간다(가격 갱신은 실패로 남는다)
+    ("prices_refresh_failed_existing_usable", True, "selected"),
+    # 수급이 실패하면 기존 가격이 충분해도 진입하지 않는다
+    ("prices_refresh_failed_existing_usable", False, "blocked_supply"),
+    # 기준일 기존 가격이 부족하거나 저장 실패·중단이면 종전대로 막는다
+    ("prices_refresh_failed", True, "blocked_prices"),
+    ("prices_save_failed", True, "blocked_prices"),
+])
+def test_existing_target_day_prices_reach_selection_only_with_supply(monkeypatch, tmp_path, price_reason,
+                                                                     supply_ok, expected_vcp):
+    from services import common_update_service as service
+    from services.selection_input_quality import SelectionInputQuality
+    from services.update_diagnostics import diagnostic_run, set_price_failure
+
+    fake_scripts = types.ModuleType("scripts")
+    fake_scripts.init_data = types.SimpleNamespace(BASE_DIR=str(tmp_path))
+    monkeypatch.setitem(sys.modules, "scripts", fake_scripts)
+
+    def _prices_step(*, update_item_status, **_kwargs):
+        update_item_status("Daily Prices", "running")
+        set_price_failure(price_reason, {"priced": 1970, "required": 1797, "expected": 1996})
+        update_item_status("Daily Prices", "error")
+        return False
+
+    selected = []
+    monkeypatch.setattr(service, "run_daily_prices_step", _prices_step)
+    monkeypatch.setattr(service, "run_institutional_trend_step", lambda **_k: supply_ok)
+    monkeypatch.setattr(service, "require_selection_inputs", lambda *_a: SelectionInputQuality(
+        "2026-12-01", 1996, 1970, 1797, ("pykrx",), frozenset({"005930"}),
+    ))
+    monkeypatch.setattr(service, "run_vcp_signals_step", lambda **kwargs: selected.append(kwargs["target_date"]))
+    failed = {}
+    with diagnostic_run("run-127"):
+        run_background_update_pipeline(
+            target_date="2026-12-01", selected_items=["Daily Prices", "Institutional Trend", "VCP Signals"],
+            force=True, update_item_status=lambda *_a: None, finish_update=lambda: None,
+            update_failed_item=lambda name, reason, coverage=None: failed.__setitem__(name, (reason, coverage)),
+            shared_state=types.SimpleNamespace(STOP_REQUESTED=False), logger=_noop_logger(),
+        )
+
+    assert failed["Daily Prices"] == (price_reason, {"priced": 1970, "required": 1797, "expected": 1996})
+    if expected_vcp == "selected":
+        assert selected == ["2026-12-01"] and "VCP Signals" not in failed
+    else:
+        assert selected == [] and failed["VCP Signals"] == (expected_vcp, None)

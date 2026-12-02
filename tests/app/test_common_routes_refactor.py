@@ -84,7 +84,8 @@ def test_admin_check_ignores_email_query_parameter(monkeypatch):
 def test_public_update_status_hides_internal_fields_and_keeps_consumed_ones(monkeypatch):
     """[INFRA-124] 인증 없는 폴링은 200 이고, 저장 파일·캐시에 남은 내부 값은 중첩 항목까지 응답에 싣지 않는다."""
     fake_path = "/srv/qa-secret-root/data/update_status.json"
-    coverage = {"target_valid": 1836, "window_complete": 1759, "required": 1797, "expected": 1996, "priced": 1990}
+    coverage = {"target_valid": 1836, "window_complete": 1759, "required": 1797, "expected": 1996, "priced": 1990,
+                "kis_mode": "off", "kis_reason": "disabled", "kis_valid_rows": 0}
     stored = {
         "isRunning": False, "stopRequested": False, "startTime": "2026-12-01T23:00:00", "currentItem": None,
         "_debug_path": fake_path, "_debug_exists": True, "ownerPid": 123, "ownerPpid": 45,

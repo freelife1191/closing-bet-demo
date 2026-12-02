@@ -639,7 +639,7 @@ def update_item_status(
     logger,
     start_time: str | None = None,
     reason: str | None = None,
-    coverage: dict[str, int] | None = None,
+    coverage: dict[str, int | str] | None = None,
 ) -> None:
     """아이템 상태 업데이트. start_time 이 주어지면 그 실행이 아직 상태의 주인일 때만 쓴다."""
     with update_lock, _status_file_lock(update_status_file, logger):
@@ -728,7 +728,9 @@ def finish_update(
 # 남을 수 있으므로 허용한 키만 복사한다. 원본 상태 객체와 저장 포맷은 바꾸지 않는다
 _PUBLIC_STATUS_KEYS = ("isRunning", "stopRequested", "startTime", "currentItem")
 _PUBLIC_ITEM_KEYS = ("name", "status", "reason")
-_PUBLIC_COVERAGE_KEYS = ("target_valid", "window_complete", "required", "expected", "priced")
+_PUBLIC_COVERAGE_KEYS = (
+    "target_valid", "window_complete", "required", "expected", "priced", "kis_mode", "kis_reason", "kis_valid_rows",
+)
 _PUBLIC_CLOSING_KEYS = ("trade_date", "status", "attempt", "stage", "started_at", "finished_at", "failed_steps")
 _PUBLIC_QUALITY_KEYS = ("trade_date", "expected_count", "price_count", "supply_count", "supply_sources", "approximate")
 

@@ -27,6 +27,9 @@ def test_kis_off_does_not_request_or_write_rows_but_records_disabled(tmp_path, m
         rows = db.execute("SELECT kind, subject, details FROM update_events").fetchall()
     assert [(kind, subject, json.loads(details)["reason"]) for kind, subject, details in rows] == [
         ("kis_supply", "off", "disabled")]
+    # [INFRA-127] 수급 실패 상태에 실을 KIS 상태
+    from services.kis_supply import last_kis_outcome
+    assert last_kis_outcome() == {"kis_mode": "off", "kis_reason": "disabled", "kis_valid_rows": 0}
 
 
 @pytest.mark.parametrize("mode", ["shadow", "backfill"])

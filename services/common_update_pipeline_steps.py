@@ -13,7 +13,15 @@ from typing import Any, Callable, TypeVar
 
 import pandas as pd
 
+from services.selection_input_quality import price_coverage, selection_trade_date
+from services.update_diagnostics import (
+    diagnostic_run_id, note_price_refresh, price_refresh_details, record_update_events, set_price_failure,
+)
+
 T = TypeVar("T")
+PRICES_EXISTING_USABLE = "prices_refresh_failed_existing_usable"
+# 기존 파일을 건드리지 않은 공급자 측 실패만 기존 기준일 가격 판정으로 넘긴다
+_PROVIDER_FAILURES = frozenset({"provider_shortfall", "provider_timeout", "provider_empty", "provider_error"})
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -130,6 +138,46 @@ def _run_update_step(
         return None
 
 
+def _judge_price_refresh_failure(
+    *, data_dir: str, expected_date_str: str | None, target_date: str | None, shared_state: Any, logger: Any,
+) -> None:
+    """[INFRA-127] 갱신 실패 뒤 현재 요청의 기준일 기존 가격이 선정 기준을 채우는지 판정해 사유로 남긴다.
+
+    갱신 자체는 실패로 둔다. 공급자 측 실패이고 같은 기준일 기존 가격이 기준을 넘을 때만 「기존 가격 사용
+    가능」이며, 그때도 후속 선정은 수급 단계와 선정 품질 검사를 통과해야 진행된다. 중단·저장 실패·기준일 미확인·
+    다른 거래일·유효 종가 부족은 이 경로로 넘어가지 않는다.
+    """
+    details = price_refresh_details()
+    failure = details.get("failure")
+    try:
+        selection_date = selection_trade_date(target_date)
+    except ValueError:
+        selection_date = None
+    trade_date = expected_date_str if expected_date_str and expected_date_str == selection_date else None
+    coverage = price_coverage(data_dir, trade_date) if trade_date else {}
+    if is_stop_requested(shared_state) or failure == "stopped":
+        reason = "prices_stopped"
+    elif failure == "save_failed":
+        reason = "prices_save_failed"
+    elif (failure in _PROVIDER_FAILURES and coverage
+          and coverage["expected"] > 0 and coverage["priced"] >= coverage["required"]):
+        reason = PRICES_EXISTING_USABLE
+    else:
+        reason = "prices_refresh_failed"
+    set_price_failure(reason, coverage)
+    record_update_events(data_dir, diagnostic_run_id(), trade_date or expected_date_str or "", [
+        ("daily_prices", "refresh", {
+            **details, "reason": reason, "expected_trade_date": expected_date_str or "",
+            "selection_trade_date": selection_date or "",
+            **{f"existing_{key}": value for key, value in coverage.items()},
+        }),
+    ])
+    logger.warning(
+        "Daily Prices refresh failed: reason=%s, provider_failure=%s, existing=%s/%s (required %s)",
+        reason, failure, coverage.get("priced"), coverage.get("expected"), coverage.get("required"),
+    )
+
+
 def run_daily_prices_step(
     *,
     init_data: Any,
@@ -143,15 +191,23 @@ def run_daily_prices_step(
     daily_prices_path = _resolve_data_file_path("daily_prices.csv")
 
     def _execute() -> bool:
+        set_price_failure(None)
         result = init_data.create_daily_prices(target_date, force=force)
-        if result is False:
-            return False
-        return _validate_latest_date_not_stale(
+        if result is not False and _validate_latest_date_not_stale(
             file_path=daily_prices_path,
             expected_date_str=expected_date_str,
             step_name="Daily Prices",
             logger=logger,
+        ):
+            return True
+        if result is not False:
+            # 수집은 성공을 알렸지만 기준일 가격이 파일에 없다(지수상 거래일에 전 종목 종가 0 등)
+            note_price_refresh(failure="target_date_missing")
+        _judge_price_refresh_failure(
+            data_dir=os.path.dirname(daily_prices_path), expected_date_str=expected_date_str,
+            target_date=target_date, shared_state=shared_state, logger=logger,
         )
+        return False
 
     result = _run_update_step(
         step_name="Daily Prices",
@@ -290,6 +346,7 @@ def run_ai_jongga_v2_step(
 
 
 __all__ = [
+    "PRICES_EXISTING_USABLE",
     "is_stop_requested",
     "raise_if_stopped",
     "run_ai_jongga_v2_step",

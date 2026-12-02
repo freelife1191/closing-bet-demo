@@ -73,7 +73,7 @@ from engine.llm_analyzer import LLMAnalyzer
 from engine.market_schedule import MarketSchedule
 from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
-from services.kis_supply import collect_kis_supply
+from services.kis_supply import collect_kis_supply, last_kis_outcome
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
@@ -84,7 +84,8 @@ from services.selection_input_quality import (
 from services.kr_market_data_cache_service import load_csv_file
 
 from services.update_diagnostics import (
-    diagnostic_run_id, read_supply_backfill_history, record_update_events, set_supply_failure,
+    diagnostic_run_id, note_price_refresh, read_supply_backfill_history, record_update_events,
+    set_supply_failure, start_price_refresh, supply_failure_coverage, supply_failure_reason,
 )
 
 # =====================================================
@@ -862,11 +863,19 @@ def fetch_prices_yfinance(
         stocks_file = os.path.join(BASE_DIR, "data", "korean_stocks_list.csv")
         if not os.path.exists(stocks_file):
             log("종목 리스트 파일이 없어 yfinance 수집 불가", "ERROR")
+            note_price_refresh(failure="universe_missing")
             return False
 
-        stocks_df = pd.read_csv(stocks_file, dtype={"ticker": str})
+        try:
+            stocks_df = pd.read_csv(stocks_file, dtype={"ticker": str})
+        except (OSError, ValueError, pd.errors.ParserError) as read_error:
+            # 종목 리스트를 못 읽은 것은 공급자 실패가 아니다
+            log(f"종목 리스트를 읽지 못해 yfinance 수집 불가: {type(read_error).__name__}", "ERROR")
+            note_price_refresh(failure="universe_missing", error_type=type(read_error).__name__)
+            return False
         if stocks_df.empty or "ticker" not in stocks_df.columns:
             log("종목 리스트가 비어 있어 yfinance 수집을 건너뜁니다.", "WARNING")
+            note_price_refresh(failure="universe_missing")
             return False
 
         stocks_df["ticker"] = stocks_df["ticker"].astype(str).str.zfill(6)
@@ -978,7 +987,14 @@ def fetch_prices_yfinance(
                 "INFO",
             )
 
+        # [INFRA-127] 실패 종류를 남긴다. 공급자 실패만 기존 기준일 가격 판정으로 넘어가고, 중단·저장 실패는 넘어가지 않는다
+        note_price_refresh(yfinance_processed=processed_tickers)
+        # 중단 요청 뒤에는 모은 자료가 기준을 넘어도 저장하지 않는다(중단은 기존 파일 유지로 끝낸다)
+        if shared_state.STOP_REQUESTED:
+            note_price_refresh(failure="stopped")
+            return False
         if runtime_exceeded:
+            note_price_refresh(failure="provider_timeout")
             return False
 
         if new_data_list:
@@ -990,18 +1006,27 @@ def fetch_prices_yfinance(
             last_day_count = collected.loc[
                 collected["date"].eq(last_day) & valid_closes, "ticker"
             ].nunique()
+            note_price_refresh(yfinance_target_valid=int(last_day_count), yfinance_expected=int(expected_count))
             if not last_day_count or last_day_count < expected_count * 0.9:
                 log(f"yfinance 기준일 {last_day} 수집 부족 ({last_day_count}/{expected_count}), 기존 가격 보존", "WARNING")
+                note_price_refresh(failure="provider_shortfall")
                 return False
-            final_df = _merge_save_csv(collected, file_path)
+            try:
+                final_df = _merge_save_csv(collected, file_path)
+            except Exception as save_error:
+                log(f"yfinance 가격 저장 실패, 기존 파일 유지: {type(save_error).__name__}", "ERROR")
+                note_price_refresh(failure="save_failed", error_type=type(save_error).__name__)
+                return False
             log(f"yfinance 백업 수집 완료 ({len(final_df)}행)", "SUCCESS")
             return True
 
         log("yfinance 수집 데이터 없음", "WARNING")
+        note_price_refresh(failure="provider_empty", yfinance_target_valid=0)
         return False
 
     except Exception as e:
         log(f"yfinance 폴백 실패: {e}", "ERROR")
+        note_price_refresh(failure="provider_error", error_type=type(e).__name__)
         return False
 
 
@@ -1087,6 +1112,7 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
         lookback_days: 강제 업데이트 시 재수집할 기간 (기본: 5일)
     """
     log("일별 가격 데이터 수집 중 (Date-based Fast Mode)...", "DEBUG")
+    start_price_refresh(force=int(bool(force)))
     try:
         from pykrx import stock
         import time
@@ -1103,6 +1129,7 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
 
         # 마지막 개장일 확인
         end_date_str, end_date_obj = get_last_trading_date(reference_date=end_date_obj)
+        note_price_refresh(trade_date=end_date_obj.strftime('%Y-%m-%d'))
 
         # [Safety] 미래 날짜 요청 방지
         if end_date_obj > datetime.now():
@@ -1177,7 +1204,9 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
         pykrx_bulk_fetch_unavailable = False
         zero_close_days = 0  # 전 종목 종가 0 으로 건너뛴 평일(휴장일)
         missed_days = 0  # 빈 결과나 예외로 자료를 못 받은 평일
+        skipped_existing_days = 0  # 파일에 이미 있어 pykrx 에 묻지 않은 과거 평일
         target_day_closed = False
+        target_day_fetched = False  # 이번 실행에서 pykrx 가 기준일 시세를 줬는지
 
         for dt in date_range:
             if shared_state.STOP_REQUESTED:
@@ -1194,12 +1223,15 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
 
             # [Optimization] 이미 수집된 데이터는 건너뛰기 (과거 데이터인 경우만)
             # 오늘 날짜는 장중 변동 가능하므로 항상 수집
-            if not existing_df.empty and 'date' in existing_df.columns:
+            # [INFRA-127] 강제 갱신은 저장된 과거 날짜도 pykrx 로 다시 받는다. 건너뛰면 받은 자료가 없어
+            # yfinance 로 넘어가고, yfinance 가 기준을 넘기면 구간의 pykrx 값을 덮어썼다
+            if not force and not existing_df.empty and 'date' in existing_df.columns:
                 if cur_date_fmt in existing_df['date'].values:
                      # 오늘이 아니면 Skip
                     if dt.date() < datetime.now().date():
                          log(f"  -> {cur_date_fmt} 데이터 존재 (Skip)", "DEBUG")
                          processed_days += 1
+                         skipped_existing_days += 1
                          continue
                 
             try:
@@ -1241,6 +1273,9 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 
                 df['ticker'] = df['ticker'].astype(str).str.zfill(6)
                 df['date'] = cur_date_fmt
+                if cur_date_str == end_date_str and 'close' in df.columns:
+                    closes = pd.to_numeric(df['close'], errors='coerce')
+                    note_price_refresh(pykrx_target_valid=int(df.loc[closes.gt(0), 'ticker'].nunique()))
 
                 if _all_zero_close_dates(df):
                     target_day_closed = cur_date_str == end_date_str
@@ -1260,6 +1295,7 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 # 리스트에 추가 (메모리 고려: 바로바로 모음)
                 # DataFrame to dict list is slow? append DF to list then concat.
                 new_data_list.append(df_final)
+                target_day_fetched = target_day_fetched or cur_date_str == end_date_str
                 
                 processed_days += 1
                 progress = (processed_days / total_days) * 100
@@ -1280,27 +1316,46 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 missed_days += 1
                 processed_days += 1
 
+        note_price_refresh(skipped_existing_days=skipped_existing_days)
         if pykrx_bulk_fetch_unavailable:
+            note_price_refresh(pykrx_fallback="pykrx_unavailable")
             return fetch_prices_yfinance(start_date_obj, end_date_obj, file_path)
                 
         # 병합 및 저장
         if new_data_list:
             log("데이터 병합 중...", "DEBUG")
             new_chunk_df = pd.concat(new_data_list, ignore_index=True)
+            if force and not existing_df.empty and {'date', 'ticker', 'close'}.issubset(existing_df.columns):
+                # [INFRA-127] 강제 갱신이 다시 받은 저장 날짜에서 종가가 무효(0·결측)인 응답 행은 유효한 저장 행을 덮지 않는다
+                stored_valid = pd.MultiIndex.from_frame(existing_df.loc[
+                    pd.to_numeric(existing_df['close'], errors='coerce').gt(0), ['date', 'ticker']].astype(str))
+                protected = pd.MultiIndex.from_frame(new_chunk_df[['date', 'ticker']].astype(str)).isin(stored_valid)
+                invalid_new = ~pd.to_numeric(new_chunk_df['close'], errors='coerce').gt(0).to_numpy()
+                kept_existing = int((protected & invalid_new).sum())
+                if kept_existing:
+                    log(f"강제 갱신 응답의 무효 종가 {kept_existing}행은 기존 유효 가격을 유지합니다.", "WARNING")
+                    note_price_refresh(kept_existing_valid_rows=kept_existing)
+                    new_chunk_df = new_chunk_df.loc[~(protected & invalid_new)]
             try:
                 final_df = _merge_save_csv(new_chunk_df, file_path)
             except Exception as e:
                 # 저장 실패는 수집 실패가 아니다. 아래 except 로 흘리면 yfinance 로 최대 300초
                 # 다시 수집한 뒤 같은 저장에서 또 실패한다([INFRA-091] 리뷰)
                 log(f"일별 가격 저장 실패, 기존 파일 유지: {e}", "ERROR")
+                note_price_refresh(failure="save_failed", error_type=type(e).__name__)
                 return False
             log(f"일별 가격 저장 완료: 총 {len(final_df)}행 (신규 {len(new_chunk_df)}행)", "DEBUG")
             if shared_state.STOP_REQUESTED:
                 log("일별 가격 수집 중단: 기준일 완료를 확인할 수 없습니다.", "WARNING")
+                note_price_refresh(failure="stopped")
                 return False
             target_day = end_date_obj.strftime("%Y-%m-%d")
-            if not target_day_closed and not final_df["date"].eq(target_day).any():
+            # [INFRA-127] 강제 갱신은 파일에 옛 기준일 행이 있어도 이번에 받지 못했으면 갱신 실패로 본다
+            if not target_day_closed and (
+                not final_df["date"].eq(target_day).any() or (force and not target_day_fetched)
+            ):
                 log(f"pykrx 기준일 {target_day} 시세 누락, 기준일만 yfinance 폴백합니다.", "WARNING")
+                note_price_refresh(pykrx_fallback="pykrx_target_missing")
                 return fetch_prices_yfinance(end_date_obj, end_date_obj, file_path)
         else:
              if start_date_obj.date() > end_date_obj.date():
@@ -1314,12 +1369,26 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                  return True
 
              log("pykrx 수집 데이터 없음. yfinance 폴백 시도...", "DEBUG")
+             # [INFRA-127] 구간의 평일이 모두 파일에 있어 pykrx 에 묻지 않은 경우(강제 갱신의 과거 기준일)와
+             # pykrx 가 빈 결과를 준 경우를 나눈다
+             note_price_refresh(pykrx_fallback=(
+                 "existing_dates_skipped" if skipped_existing_days and not missed_days and not zero_close_days
+                 else "pykrx_no_rows"
+             ))
              return fetch_prices_yfinance(start_date_obj, end_date_obj, file_path)
                  
         return True
 
     except Exception as e:
+        if 'start_date_obj' not in locals():
+            # [INFRA-127] 기준일·수집 구간을 정하기 전의 오류(날짜 형식 등)는 폴백할 구간이 없다. 종전에는
+            # UnboundLocalError 로 빠져 실패 판정과 진단이 남지 않았다
+            log(f"일별 가격 수집 준비 실패: {type(e).__name__}", "ERROR")
+            note_price_refresh(failure="setup_error", error_type=type(e).__name__)
+            return False
         log(f"pykrx 수집 중 오류: {e} -> yfinance 폴백 시도", "WARNING")
+        # pykrx 호출 밖의 처리 오류도 여기로 온다. 사유 이름은 「pykrx 단계의 예외」라는 뜻이다
+        note_price_refresh(pykrx_fallback="pykrx_exception", pykrx_error_type=type(e).__name__)
         return fetch_prices_yfinance(start_date_obj, end_date_obj, file_path)
 
 
@@ -1560,9 +1629,13 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             return False
         if supply_coverage_ready(counts):
             return True
-        return _backfill_institutional_trend_from_toss(
+        if _backfill_institutional_trend_from_toss(
             tickers_set=watch_tickers, file_path=file_path, expected_latest_dt=end_date_obj, run_id=diagnostic_id,
-        )
+        ):
+            return True
+        # [INFRA-127] Toss 중단 사유 옆에 KIS 상태(비활성·설정 부족·요청 한도 등)를 함께 남긴다
+        set_supply_failure(supply_failure_reason(), {**(supply_failure_coverage() or counts), **last_kis_outcome()})
+        return False
 
     except Exception as e:
         log(f"수급 데이터 수집 중 치명적 오류: {type(e).__name__}", "ERROR")

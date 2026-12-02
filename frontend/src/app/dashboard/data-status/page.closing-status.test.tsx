@@ -208,3 +208,27 @@ it('수급 기준 수가 빠진 수치는 NaN 문구 없이 표시한다', async
   expect(await screen.findByText('기준 -')).toBeInTheDocument();
   expect(document.body.textContent).not.toContain('NaN');
 });
+
+it('[INFRA-127] 가격 갱신 실패와 기존 기준일 가격 사용 가능, KIS 비활성·Toss 거부·5거래일 부족을 구분해 표시한다', async () => {
+  api.fetchAPI.mockImplementation(async (path: string) => path === '/api/system/data-status'
+    ? { files: ['Daily Prices', 'Institutional Trend'].map(name => (
+        { name, path: name, exists: true, size: '1 KB', rowCount: 1 })),
+        update_status: { isRunning: false } }
+    : { isRunning: false, items: [
+      { name: 'Daily Prices', status: 'error', reason: 'prices_refresh_failed_existing_usable',
+        coverage: { priced: 1970, required: 1797, expected: 1996 } },
+      { name: 'Institutional Trend', status: 'error', reason: 'supply_provider_client_state',
+        coverage: { target_valid: 1836, window_complete: 1759, required: 1797, expected: 1996, priced: 1970,
+                    kis_mode: 'off', kis_reason: 'disabled', kis_valid_rows: 0 } },
+    ] });
+
+  render(<DataStatusPage />);
+  expect(await screen.findByText(/이번 가격 갱신은 실패했지만 같은 기준일의 기존 가격이 품질 기준을 충족합니다/))
+    .toBeInTheDocument();
+  expect(screen.getAllByText('업데이트 실패')).toHaveLength(2);
+  expect(screen.getByText('기존 기준일 유효 종가 1,970/1,996')).toBeInTheDocument();
+  expect(screen.queryByText('당일 수급 -/1,996')).toBeNull();
+  expect(screen.getByText('당일 기준 충족, 5거래일 38종목 부족')).toBeInTheDocument();
+  expect(screen.getByText(/요청 클라이언트 상태를 거부해 보완 수집을 중단/)).toBeInTheDocument();
+  expect(screen.getByText('KIS 보강: 비활성')).toBeInTheDocument();
+});

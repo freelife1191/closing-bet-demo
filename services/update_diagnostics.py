@@ -20,7 +20,10 @@ from services.sqlite_utils import connect_sqlite
 logger = logging.getLogger(__name__)
 _RUN_ID: ContextVar[str | None] = ContextVar("update_diagnostic_run", default=None)
 _SUPPLY_FAILURE: ContextVar[str | None] = ContextVar("supply_failure", default=None)
-_SUPPLY_COVERAGE: ContextVar[dict[str, int] | None] = ContextVar("supply_coverage", default=None)
+_SUPPLY_COVERAGE: ContextVar[dict[str, int | str] | None] = ContextVar("supply_coverage", default=None)
+# [INFRA-127] 일별 주가 갱신의 공급자별 경과와, 실패 시 기존 기준일 가격 판정
+_PRICE_REFRESH: ContextVar[dict[str, int | str] | None] = ContextVar("price_refresh", default=None)
+_PRICE_FAILURE: ContextVar[tuple[str, dict[str, int]] | None] = ContextVar("price_failure", default=None)
 _FILENAME = "update_diagnostics.db"
 _RETENTION_SECONDS = 30 * 86400
 Event = tuple[str, str, dict[str, int | float | str]]
@@ -31,9 +34,12 @@ def diagnostic_run(run_id: str | None) -> Iterator[None]:
     token = _RUN_ID.set(run_id)
     failure_token = _SUPPLY_FAILURE.set(None)
     coverage_token = _SUPPLY_COVERAGE.set(None)
+    price_tokens = (_PRICE_REFRESH.set(None), _PRICE_FAILURE.set(None))
     try:
         yield
     finally:
+        _PRICE_FAILURE.reset(price_tokens[1])
+        _PRICE_REFRESH.reset(price_tokens[0])
         _SUPPLY_COVERAGE.reset(coverage_token)
         _SUPPLY_FAILURE.reset(failure_token)
         _RUN_ID.reset(token)
@@ -43,7 +49,7 @@ def diagnostic_run_id() -> str:
     return _RUN_ID.get() or uuid4().hex
 
 
-def set_supply_failure(reason: str | None, coverage: dict[str, int] | None = None) -> None:
+def set_supply_failure(reason: str | None, coverage: dict[str, int | str] | None = None) -> None:
     _SUPPLY_FAILURE.set(reason)
     _SUPPLY_COVERAGE.set(coverage)
 
@@ -52,9 +58,38 @@ def supply_failure_reason() -> str:
     return _SUPPLY_FAILURE.get() or "supply_collection_failed"
 
 
-def supply_failure_coverage() -> dict[str, int] | None:
-    """실패 시점의 당일 수급·유효 종가 5거래일 수급·기준·대상 수."""
+def supply_failure_coverage() -> dict[str, int | str] | None:
+    """실패 시점의 당일 수급·유효 종가 5거래일 수급·기준·대상 수와 KIS 보강 상태."""
     return _SUPPLY_COVERAGE.get()
+
+
+def start_price_refresh(**fields: int | str) -> None:
+    _PRICE_REFRESH.set(dict(fields))
+
+
+def note_price_refresh(**fields: int | str) -> None:
+    """수집 중 알게 된 폴백 사유·공급자별 기준일 유효 종목 수를 같은 실행 기록에 더한다."""
+    current = _PRICE_REFRESH.get()
+    if current is not None:
+        current.update(fields)
+
+
+def price_refresh_details() -> dict[str, int | str]:
+    return dict(_PRICE_REFRESH.get() or {})
+
+
+def set_price_failure(reason: str | None, coverage: dict[str, int] | None = None) -> None:
+    _PRICE_FAILURE.set((reason, coverage or {}) if reason else None)
+
+
+def price_failure_reason() -> str:
+    failure = _PRICE_FAILURE.get()
+    return failure[0] if failure else "prices_collection_failed"
+
+
+def price_failure_coverage() -> dict[str, int] | None:
+    failure = _PRICE_FAILURE.get()
+    return failure[1] or None if failure else None
 
 
 def record_update_events(directory: str, run_id: str, trade_date: str, events: Sequence[Event]) -> None:
