@@ -45,7 +45,7 @@ class SelectionInputQuality:
             "supply_count": self.supply_count,
             "supply_sources": list(self.supply_sources),
             "approximate": (
-                True if any(source not in {"pykrx", "kis_exact", "unknown"} for source in self.supply_sources)
+                True if any(source not in _EXACT_SUPPLY_SOURCES for source in self.supply_sources)
                 else None if "unknown" in self.supply_sources
                 else False
             ),
@@ -56,6 +56,10 @@ class SelectionInputShortfall(ValueError):
     def __init__(self, message: str, quality: SelectionInputQuality) -> None:
         super().__init__(message)
         self.quality = quality
+
+
+# 원 단위 정확값인 출처. krx_ticker·krx_no_trade 는 KRX 종목별 조회와 무거래 확정이다([INFRA-128])
+_EXACT_SUPPLY_SOURCES = frozenset({"pykrx", "krx_ticker", "krx_no_trade", "kis_exact", "unknown"})
 
 
 def _session_offset() -> pd.offsets.CustomBusinessDay:

@@ -2940,3 +2940,114 @@ def test_create_daily_prices_setup_error_is_classified_not_raised(monkeypatch):
     with diagnostic_run("run-1"):
         assert init_data.create_daily_prices(target_date="2026/12/01", force=True) is False
         assert price_refresh_details()["failure"] == "setup_error"
+
+
+_KRX_DETAIL_COLUMNS = ["금융투자", "보험", "투신", "사모", "은행", "기타금융", "연기금", "기타법인", "개인", "외국인", "기타외국인", "전체"]
+
+
+def _trend_with_krx_ticker_backfill(monkeypatch, tmp_path, *, now, institution_count, total=10, detail="rows"):
+    """[INFRA-128] 2026-12-01 기준 수급 수집 한 번. 일괄 조회는 외국인 total 종목·기관 institution_count 종목을 주고,
+    종목별 조회는 detail 이 "rows" 이면 다섯 거래일 행을, "fail" 이면 호출 자체를 실패로 본다."""
+    from services import krx_ticker_supply
+    from services.update_diagnostics import diagnostic_run, supply_failure_coverage, supply_failure_reason
+
+    class _Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(now).replace(tzinfo=tz)
+
+    tickers = [f"{number:06d}" for number in range(1, total + 1)]
+    window = ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"]
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    pd.DataFrame({"ticker": tickers}).to_csv(data_dir / "korean_stocks_list.csv", index=False)
+    pd.DataFrame([{"date": day, "ticker": ticker, "open": 9, "high": 11, "low": 8, "close": 10, "volume": 5}
+                  for day in window for ticker in tickers]).to_csv(data_dir / "daily_prices.csv", index=False)
+    ticker_calls = []
+
+    class _Stock:
+        @staticmethod
+        def get_market_net_purchases_of_equities_by_ticker(_start, _end, _market, investor):
+            if institution_count is None:
+                raise ConnectionError("KRX 응답 없음")
+            names = tickers if investor == "외국인" else tickers[:institution_count]
+            return pd.DataFrame({"순매수거래대금": [100] * len(names)}, index=names)
+
+        @staticmethod
+        def get_market_trading_value_by_date(start, end, ticker, detail=False):
+            if globals_detail == "fail":
+                pytest.fail("미확정 당일에는 종목별 조회를 하지 않는다")
+            ticker_calls.append((start, end, ticker, detail))
+            frame = pd.DataFrame(0, index=pd.to_datetime(window), columns=_KRX_DETAIL_COLUMNS)
+            frame["외국인"], frame["투신"], frame["기타외국인"] = 7, 3, 999
+            return frame
+
+    globals_detail = detail
+    toss = types.ModuleType("engine.toss_collector")
+    toss.TossCollector = lambda: pytest.fail("KRX 보강으로 끝나거나 보류된 실행은 Toss 를 부르지 않는다")
+    monkeypatch.setitem(sys.modules, "engine.toss_collector", toss)
+    monkeypatch.setitem(sys.modules, "pykrx", types.SimpleNamespace(stock=_Stock))
+    for name in ("KIS_SUPPLY_MODE", "KIS_APP_KEY", "KIS_APP_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(init_data, "valid_price_tickers", _REAL_VALID_PRICE_TICKERS)
+    monkeypatch.setattr(init_data, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(init_data, "datetime", _Clock)
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(krx_ticker_supply.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(init_data, "get_last_trading_date",
+                        lambda reference_date=None: ("20261201", datetime.datetime(2026, 12, 1)))
+    with diagnostic_run("run-128"):
+        result = init_data.create_institutional_trend(target_date="2026-12-01")
+        path = data_dir / "all_institutional_trend_data.csv"
+        saved = pd.read_csv(path, dtype={"ticker": str, "date": str}) if path.exists() else pd.DataFrame()
+        return result, supply_failure_reason(), supply_failure_coverage(), saved, ticker_calls
+
+
+def test_provisional_boundary_is_87_percent_of_foreign_rows(monkeypatch, tmp_path):
+    """[INFRA-128] 외국인 100행일 때 기관 86행은 미확정, 87행은 확정이다."""
+    result, reason, _, _, calls = _trend_with_krx_ticker_backfill(
+        monkeypatch, tmp_path, now="2026-12-01T17:00:00", total=100, institution_count=86)
+    assert (result, reason, calls) == (False, "supply_source_pending", [])
+
+
+def test_provisional_same_day_supply_is_reported_as_pending_without_backfill(monkeypatch, tmp_path):
+    """[INFRA-128] 12-02 16:04 재현. 당일 기관 행이 외국인 행의 87% 미만이면 미확정으로 보류하고 어떤 보강도 하지 않는다."""
+    monkeypatch.setattr(init_data, "collect_kis_supply", lambda *_a, **_k: pytest.fail("KIS 를 부르면 안 된다"))
+    result, reason, coverage, saved, _ = _trend_with_krx_ticker_backfill(
+        monkeypatch, tmp_path, now="2026-12-01T17:00:00", institution_count=8, detail="fail")
+
+    assert result is False and reason == "supply_source_pending"
+    assert coverage == {"target_valid": 8, "window_complete": 8, "required": 9, "expected": 10, "priced": 10,
+                        "foreign_rows": 10, "institution_rows": 8}
+    assert set(saved["source"]) == {"pykrx"}
+    assert _toss_events(tmp_path / "data", "supply_pending")[-1][1]["institution_rows"] == 8
+
+
+def test_same_day_bulk_failure_is_pending_and_never_backfilled_from_ticker_rows(monkeypatch, tmp_path):
+    """[INFRA-128] 당일 일괄 조회가 실패하면 확정 여부를 알 수 없다. 종목별 조회의 미게시 값을 저장하지 않게 보류한다."""
+    monkeypatch.setattr(init_data, "collect_kis_supply", lambda *_a, **_k: pytest.fail("KIS 를 부르면 안 된다"))
+    result, reason, coverage, saved, _ = _trend_with_krx_ticker_backfill(
+        monkeypatch, tmp_path, now="2026-12-01T17:00:00", institution_count=None, detail="fail")
+
+    assert result is False and reason == "supply_source_pending"
+    assert (coverage["foreign_rows"], coverage["institution_rows"], coverage["target_valid"]) == (0, 0, 0)
+    assert saved.empty
+
+
+@pytest.mark.parametrize("now, total, institution_count", [
+    ("2026-12-02T03:00:00", 10, 8),     # 기준일이 지났으면 같은 행 수라도 확정 자료다
+    ("2026-12-01T20:00:00", 100, 87),   # 당일이어도 기관 행이 외국인 행의 87% 이상이면 확정으로 본다
+])
+def test_final_supply_gaps_are_filled_from_krx_ticker_rows(monkeypatch, tmp_path, now, total, institution_count):
+    """[INFRA-128] 기관이 거래하지 않아 일괄 조회에 없던 종목을 KRX 종목별 조회의 원 단위 값으로 채워 기준을 통과한다."""
+    result, _, _, saved, calls = _trend_with_krx_ticker_backfill(
+        monkeypatch, tmp_path, now=now, total=total, institution_count=institution_count)
+
+    assert result is True
+    # 기준(대상의 90%)을 채우는 만큼만 요청하고 멈춘다
+    needed = -(-total * 9 // 10) - institution_count
+    assert [call[:2] + call[3:] for call in calls] == [("20261125", "20261201", True)] * needed
+    filled = saved.loc[saved["source"].eq("krx_ticker")]
+    assert filled["ticker"].nunique() == needed and len(filled) == needed * 5
+    assert set(zip(filled["foreign_buy"], filled["inst_buy"])) == {(7, 3)}

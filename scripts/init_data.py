@@ -74,6 +74,7 @@ from engine.market_schedule import MarketSchedule
 from engine.pandas_utils_safe import safe_bool, safe_optional_float
 from engine.vcp_ai_orchestration_helpers import VCP_AI_RECOMMENDATION_FIELDS
 from services.kis_supply import collect_kis_supply, last_kis_outcome
+from services.krx_ticker_supply import collect_krx_ticker_supply, last_krx_outcome
 from services.kr_market_data_cache_core import atomic_write_text
 from services.kr_market_vcp_reanalysis_service import signals_log_lock, write_vcp_signals_csv_atomic
 from services.selection_input_quality import (
@@ -1596,6 +1597,7 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
                 log(f"[Supply Trend][pykrx] {cur_date_fmt} {metrics}", "DEBUG")
 
         record_update_events(os.path.dirname(file_path), diagnostic_id, target_day, diagnostic_events)
+        target_metrics = next((m for kind, day, m in reversed(diagnostic_events) if day == target_day), {})
         if new_data_list:
             log("수급 데이터 병합 및 저장 중...", "DEBUG")
             existing_df = _merge_save_csv(pd.DataFrame(new_data_list), file_path)
@@ -1614,6 +1616,25 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
             set_supply_failure("supply_prices_missing", counts)
             log(f"수급 보강 생략: {target_day} 유효 종가 {counts['priced']}/{counts['expected']}, 기준 {counts['required']}", "WARNING")
             return False
+        foreign_rows, institution_rows = target_metrics.get("foreign_rows", 0), target_metrics.get("institution_rows", 0)
+        if target_day == datetime.now(KST).strftime("%Y-%m-%d") and (
+            foreign_rows == 0 or institution_rows < foreign_rows * SCREENING.SUPPLY_PROVISIONAL_INSTITUTION_RATIO
+        ):
+            # [INFRA-128] KRX 가 당일 기관 수급을 아직 다 게시하지 않았거나(일괄 조회가 비었거나 실패한 경우 포함)
+            # 확정을 확인하지 못했다. 이때 종목별 조회의 0 은 실제 0 인지 미게시인지 구분되지 않으므로
+            # 보강하지 않고, 공급자 요청 한도도 쓰지 않는다
+            pending = {**counts, "foreign_rows": foreign_rows, "institution_rows": institution_rows}
+            set_supply_failure("supply_source_pending", pending)
+            record_update_events(data_dir, diagnostic_id, target_day, [("supply_pending", "pykrx", pending)])
+            log(f"수급 보강 보류: {target_day} KRX 당일 수급 미확정(기관 {institution_rows}행 / 외국인 {foreign_rows}행)", "WARNING")
+            return False
+        krx_rows = collect_krx_ticker_supply(
+            data_dir, diagnostic_id, target_day, watch_tickers, existing_df, lambda: shared_state.STOP_REQUESTED,
+            lambda ticker, start, end: stock.get_market_trading_value_by_date(start, end, ticker, detail=True),
+        )
+        if krx_rows:
+            existing_df = _merge_save_csv(pd.DataFrame(krx_rows), file_path, repair_supply=True)
+            counts = supply_coverage(existing_df, watch_tickers, target_day, priced)
         kis_rows = collect_kis_supply(
             os.path.dirname(file_path), diagnostic_id, target_day, watch_tickers, existing_df,
             lambda: shared_state.STOP_REQUESTED,
@@ -1634,7 +1655,9 @@ def create_institutional_trend(target_date=None, force=False, lookback_days=7):
         ):
             return True
         # [INFRA-127] Toss 중단 사유 옆에 KIS 상태(비활성·설정 부족·요청 한도 등)를 함께 남긴다
-        set_supply_failure(supply_failure_reason(), {**(supply_failure_coverage() or counts), **last_kis_outcome()})
+        set_supply_failure(supply_failure_reason(), {
+            **(supply_failure_coverage() or counts), **last_kis_outcome(), **last_krx_outcome(),
+        })
         return False
 
     except Exception as e:

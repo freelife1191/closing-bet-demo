@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from engine.constants import SCREENING
 from services.common_update_status_service import owned_by_live_sibling
 from services.kr_market_data_cache_service import (
     atomic_write_text,
@@ -58,12 +59,17 @@ def _runtime_status_lock(data_dir: str):
 
 
 def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
-    """재시도는 결과 생성 전 실패에만, 첫 실행 뒤 같은 거래일에 한 번 허용한다."""
+    """재시도는 결과 생성 전 실패에만, 첫 실행 뒤 같은 거래일에 한 번 허용한다.
+
+    [INFRA-128] KRX 당일 수급 미확정(supply_source_pending)으로만 실패했으면 확정될 때까지 그날 안에서
+    SUPPLY_PENDING_RETRY_MINUTES 간격으로 다시 시도한다. 확정 시각이 17:00 정기 실행과 한 시간 창보다 늦기 때문이다.
+    미확정 재시도 뒤에 다른 사유로 실패하면 attempt 가 이미 1 을 넘었으므로 더 시도하지 않는다. 확정 자료로도
+    실패한 실행을 저녁 내내 반복하지 않으려는 것이다.
+    """
     steps = run.get("failed_steps")
     if (
         run.get("trade_date") != now.date().isoformat()
         or run.get("status") != "failed"
-        or run.get("attempt", 1) != 1
         or not isinstance(steps, list)
         or not steps
         or any(step not in ("prices", "supply", "quality") for step in steps)
@@ -74,7 +80,9 @@ def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
         elapsed = now - finished
     except (ValueError, TypeError):
         return False
-    return timedelta(minutes=10) <= elapsed <= timedelta(hours=1)
+    if steps == ["supply"] and run.get("supply_reason") == "supply_source_pending":
+        return elapsed >= timedelta(minutes=SCREENING.SUPPLY_PENDING_RETRY_MINUTES)
+    return run.get("attempt", 1) == 1 and timedelta(minutes=10) <= elapsed <= timedelta(hours=1)
 
 
 def manual_work_running(data_dir: str = "data") -> bool:

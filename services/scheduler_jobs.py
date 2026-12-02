@@ -27,7 +27,7 @@ from services.scheduler_runtime_status_service import (
     today_result_exists,
 )
 from services.selection_input_quality import KST, SelectionInputQuality, SelectionInputShortfall, require_selection_inputs
-from services.update_diagnostics import diagnostic_run, record_update_events
+from services.update_diagnostics import diagnostic_run, record_update_events, supply_failure_reason
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +174,7 @@ def run_daily_closing_analysis(
                     logger.warning("[Scheduler] 오늘 장 마감 분석의 실행 기록이 있어 중복 실행을 건너뜁니다.")
                     return
                 retry_steps = previous["failed_steps"]
-                closing_run["attempt"] = 2
+                closing_run["attempt"] = int(previous.get("attempt", 1)) + 1
             if manual_work_running():
                 set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "manual_running"})
                 logger.warning("[Scheduler] 수동 작업이 진행 중이어서 장 마감 실행을 보류합니다.")
@@ -210,8 +210,11 @@ def run_daily_closing_analysis(
         logger.info("[Scheduler] 기관/외인 수급 데이터 수집...")
         with diagnostic_run(closing_run["started_at"]):
             inst_ok = init_data_functions["create_institutional_trend"]()
+            supply_reason = supply_failure_reason()
         if inst_ok is False:
             closing_run["failed_steps"].append("supply")
+            # 미확정 대기인지 다른 실패인지에 따라 재시도 규칙이 달라진다(closing_input_retry_due)
+            closing_run["supply_reason"] = supply_reason
             logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
 
         failed_inputs = [

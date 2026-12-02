@@ -21,6 +21,7 @@ from services.update_diagnostics import supply_failure_coverage, supply_failure_
 _SUPPLY_FAILURE_CAUSES = {
     "supply_prices_missing": "기준일 유효 종가 부족",
     "supply_universe_empty": "대상 종목 목록 없음",
+    "supply_source_pending": "KRX 당일 수급 미확정",
     "supply_provider_errors": "공급자 오류 연속 발생",
     "supply_provider_client_state": "공급자가 요청 클라이언트 상태 거부",
     "supply_provider_cooldown": "공급자 요청 제한 대기",

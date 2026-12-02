@@ -619,6 +619,28 @@ def test_pre_selection_failure_retry_is_bounded(monkeypatch, tmp_path, elapsed, 
     assert bool(calls) is expected
 
 
+@pytest.mark.parametrize("elapsed,attempt,steps,reason,expected", [
+    (29, 1, ["supply"], "supply_source_pending", False),
+    (30, 1, ["supply"], "supply_source_pending", True),
+    (30, 7, ["supply"], "supply_source_pending", True),       # 횟수 제한 없이 그날 안에서 반복한다
+    (240, 3, ["supply"], "supply_source_pending", True),      # 한 시간 창을 넘어도 다시 시도한다
+    (30, 2, ["supply"], "supply_coverage_shortfall", False),  # 다른 사유는 기존 1회 규칙 그대로다
+    (30, 2, ["prices", "supply"], "supply_source_pending", False),
+])
+def test_pending_supply_retry_rule(elapsed, attempt, steps, reason, expected):
+    """[INFRA-128] KRX 당일 수급 미확정 실패만 간격 재시도 대상이다."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import closing_input_retry_due
+
+    finished = datetime(2026, 12, 1, 17, 1, tzinfo=ZoneInfo("Asia/Seoul"))
+    run = {"trade_date": "2026-12-01", "status": "failed", "failed_steps": steps, "attempt": attempt,
+           "supply_reason": reason, "finished_at": finished.isoformat()}
+    assert closing_input_retry_due(run, finished + timedelta(minutes=elapsed)) is expected
+    # 날짜가 바뀌면 미확정 대기도 끝난다
+    assert closing_input_retry_due(run, finished + timedelta(days=1)) is False
+
+
 def test_unchanged_catchup_block_does_not_rewrite_runtime_status(monkeypatch, tmp_path):
     from datetime import datetime
     from zoneinfo import ZoneInfo
