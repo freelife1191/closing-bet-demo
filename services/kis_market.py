@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""[INFRA-132] KIS 읽기 전용 시세. KRX 일괄 조회를 쓸 수 없을 때의 일별 시세와 Market Gate 의 ETF 시세를 맡는다.
+"""[INFRA-132] KIS 읽기 전용 일별 시세. KRX 일괄 조회를 쓸 수 없을 때 쓴다.
 
-KIS 일봉(시장 구분 J, 원주가)은 KRX 일별 시세와 같은 값이다. 2026-12-02 대조에서 확정된 거래일의 시가·고가·저가·
-종가·거래량·거래대금이 모두 일치했다. 다른 점은 거래가 없던 날의 모양 하나로, KRX 는 시가·고가·저가를 0 으로 주고
-KIS 는 종가로 채운다. 저장할 때 KRX 모양으로 맞춘다.
+지난 거래일의 KIS 일봉(시장 구분 J, 원주가)은 KRX 일별 시세와 같은 값이다. 2026-12-02 대조에서 11-27·11-30·12-01 의
+1,970종목이 시가·고가·저가·종가·거래량·거래대금 모두 일치했다. 다른 점은 거래가 없던 날의 모양 하나로, KRX 는
+시가·고가·저가를 0 으로 주고 KIS 는 종가로 채운다. 저장할 때 KRX 모양으로 맞춘다.
+당일 봉은 저녁까지 계속 바뀐다(12-02 삼성전자 종가: 19:28 에 192,500, 20:05 에 192,000). 당일에 받은 행은
+잠정값이고, 다음 실행이 그 날짜를 다시 받아 확정값으로 바꾼다.
 """
 
 from __future__ import annotations
 
 import fcntl
-import logging
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -21,11 +22,7 @@ import requests
 
 from services.kis_supply import _HOSTS, KisClient, _KisSettings, _StopCollection
 
-logger = logging.getLogger(__name__)
-
 _DAILY_PATH = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
-_QUOTES_PATH = "/uapi/domestic-stock/v1/quotations/intstock-multprice"
-_QUOTES_PER_REQUEST = 30
 # 종목 하나의 거부는 건너뛰지만, 공급자가 계속 거부하면 남은 종목을 묻지 않는다
 _MAX_PROVIDER_ERRORS = 20
 _PRICE_COLUMNS = ["date", "ticker", "open", "high", "low", "close", "volume", "trading_value"]
@@ -33,30 +30,21 @@ _BAR_FIELDS = ("stck_oprc", "stck_hgpr", "stck_lwpr", "stck_clpr", "acml_vol", "
 
 
 @contextmanager
-def _client(directory: str, stopped: Callable[[], bool], *, exclusive: bool) -> Iterator[KisClient | None]:
+def _client(directory: str, stopped: Callable[[], bool]) -> Iterator[KisClient | None]:
     """KIS 게시가 켜져 있으면(KIS_SUPPLY_MODE=backfill, 키 설정) 요청 묶음을 연다. 아니면 None 이다.
 
-    대량 수집(exclusive)은 수급 수집과 같은 잠금을 잡는다. 둘은 같은 초당 한도를 쓰므로 함께 돌지 않는다.
-    잠금을 못 잡으면 BlockingIOError 다. exclusive 가 아닌 한두 건짜리 조회는 대량 수집과 함께 돈다. 캐시된 토큰이
-    있으면 잠금을 건드리지 않고, 토큰을 발급해야 할 때만 잠금을 잡는다(못 잡으면 발급하지 않는다).
+    수급 수집과 같은 잠금을 잡는다. 둘은 같은 초당 한도를 쓰므로 함께 돌지 않는다. 잠금을 못 잡으면 BlockingIOError 다.
     """
     key, secret = (os.getenv(name, "").strip() for name in ("KIS_APP_KEY", "KIS_APP_SECRET"))
     host = _HOSTS.get(os.getenv("KIS_SUPPLY_ENV", "real").strip().lower())
     if os.getenv("KIS_SUPPLY_MODE", "off").strip().lower() != "backfill" or not (key and secret and host):
         yield None
         return
-    with open(os.path.join(directory, "kis_supply.lock"), "a+", encoding="utf-8") as lock, \
-            requests.Session() as session:
-        session.trust_env = False
-        client = KisClient(session, _KisSettings("backfill", host, key, secret, 1), None, stopped)
-        if exclusive or client.cached_token() is None:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                client.lock = lock
-            except BlockingIOError:
-                if exclusive:
-                    raise
-        yield client
+    with open(os.path.join(directory, "kis_supply.lock"), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with requests.Session() as session:
+            session.trust_env = False
+            yield KisClient(session, _KisSettings("backfill", host, key, secret, 1), lock, stopped)
 
 
 def _daily_rows(records: object, ticker: str, start: str, end: str) -> list[list]:
@@ -80,7 +68,6 @@ def _daily_rows(records: object, ticker: str, start: str, end: str) -> list[list
 
 def fetch_daily_prices(
     directory: str, tickers: Iterable[str], start: str, end: str, stopped: Callable[[], bool],
-    *, exclusive: bool = True,
 ) -> tuple[pd.DataFrame, str]:
     """start~end(YYYY-MM-DD)의 종목별 일봉을 daily_prices.csv 열로 돌려준다. 둘째 값은 종료 사유다(정상은 ok).
 
@@ -91,7 +78,7 @@ def fetch_daily_prices(
     rows: list[list] = []
     reason = "ok"
     try:
-        with _client(directory, stopped, exclusive=exclusive) as client:
+        with _client(directory, stopped) as client:
             if client is None:
                 return pd.DataFrame(columns=_PRICE_COLUMNS), "not_configured"
             try:
@@ -119,45 +106,3 @@ def fetch_daily_prices(
         reason = "collector_lock_error"
     return pd.DataFrame(rows, columns=_PRICE_COLUMNS), reason
 
-
-def fetch_change_pcts(directory: str, tickers: Iterable[str]) -> dict[str, float] | None:
-    """오늘 거래된 종목의 전일 대비 등락률(%). 한 요청에 30종목이다. KIS 를 쓸 수 없거나 한 종목도 받기 전에
-    실패했으면 None 이고, KIS 가 답했으면 사전이다(받지 못한 종목은 사전에 없다).
-
-    오늘 거래량이 0 인 종목은 넣지 않는다. 장 시작 전에는 등락률이 오늘 값이 아니고(0 이거나 전일 값),
-    0 을 그대로 쓰면 「변동 없음」으로 읽힌다. 호출자는 빠진 종목을 결측으로 다룬다. 장 시작 전에는 빈 사전이 된다.
-    """
-    wanted = list(dict.fromkeys(tickers))
-    result: dict[str, float] = {}
-    answered = False
-    try:
-        with _client(directory, lambda: False, exclusive=False) as client:
-            if client is None:
-                return None
-            try:
-                client.authorize()
-                for offset in range(0, len(wanted), _QUOTES_PER_REQUEST):
-                    chunk = wanted[offset:offset + _QUOTES_PER_REQUEST]
-                    params = {}
-                    for index, ticker in enumerate(chunk, start=1):
-                        params[f"FID_COND_MRKT_DIV_CODE_{index}"] = "J"
-                        params[f"FID_INPUT_ISCD_{index}"] = ticker
-                    payload, _ = client.get(_QUOTES_PATH, "FHKST11300006", params)
-                    if payload.get("rt_cd") != "0" or not isinstance(payload.get("output"), list):
-                        raise _StopCollection("provider_error")
-                    answered = True
-                    for row in payload["output"]:
-                        ticker, price, volume, change = (
-                            str(row.get(key, "")).strip() if isinstance(row, dict) else ""
-                            for key in ("inter_shrn_iscd", "inter2_prpr", "acml_vol", "prdy_ctrt"))
-                        if ticker in chunk and all(re.fullmatch(r"[0-9]{1,18}", value) and int(value) > 0
-                                                   for value in (price, volume)) \
-                                and re.fullmatch(r"[+-]?[0-9]{1,4}(\.[0-9]{1,4})?", change):
-                            result[ticker] = float(change)
-            except _StopCollection as error:
-                logger.warning("KIS 시세 조회 중단: %s (받은 종목 %d/%d)", error, len(result), len(wanted))
-                if str(error) == "authorization_error":
-                    client.forget_token()
-    except OSError as error:
-        logger.warning("KIS 시세 조회 준비 실패: %s", type(error).__name__)
-    return result if answered else None

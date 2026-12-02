@@ -73,32 +73,3 @@ def test_load_price_data_uses_cached_csv(monkeypatch, tmp_path):
     assert calls["count"] == 2
     assert len(third) == 3
 
-
-
-def test_load_price_data_reads_kis_bars_before_asking_krx(monkeypatch, tmp_path):
-    """[INFRA-132] daily_prices.csv 에는 ETF 가 없어 동기화마다 KODEX 200 을 KRX 에 종목별로 물었다. KIS 일봉을 먼저 쓴다."""
-    import sys
-    import types
-
-    import pandas as pd
-
-    from engine import market_gate_fetchers_local as local
-
-    asked = []
-
-    def fake_kis(directory, tickers, start, end, stopped, *, exclusive):
-        asked.append((directory, list(tickers), exclusive))
-        return pd.DataFrame(
-            [["2026-12-02", "069500", 84840, 86120, 83575, 84135, 20259185, 1717079517627],
-             ["2026-12-01", "069500", 83075, 85175, 82000, 83095, 27830823, 2330951294337]],
-            columns=["date", "ticker", "open", "high", "low", "close", "volume", "trading_value"]), "ok"
-
-    monkeypatch.setattr(local, "fetch_kis_daily_prices", fake_kis)
-    monkeypatch.setitem(sys.modules, "pykrx", types.SimpleNamespace(stock=types.SimpleNamespace(
-        get_market_ohlcv_by_date=lambda *_a: (_ for _ in ()).throw(AssertionError("KRX 를 조회하면 안 된다")))))
-
-    frame = local.load_price_data(
-        data_dir=str(tmp_path), kodex_ticker="069500", target_date="2026-12-01", logger=logging.getLogger("test"))
-
-    assert asked == [(str(tmp_path), ["069500"], False)]
-    assert frame[["date", "close"]].values.tolist() == [["2026-12-01", 83095]]

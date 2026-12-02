@@ -1016,7 +1016,7 @@ def fetch_prices_yfinance(
                 note_price_refresh(failure="provider_shortfall")
                 return False
             # 지난 거래일의 저장 행은 KRX·KIS 값이거나 그보다 나을 것이 없는 값이라 yfinance 로 덮지 않는다.
-            # 2026-11-25·26 의 KRX 행 1,970건이 이렇게 덮였다. 당일 행은 장중 값이므로 새 값으로 바꾼다
+            # 2026-11-25·26 의 KRX 행 1,970건이 이렇게 덮였다. 당일 행은 잠정값이므로 새 값으로 바꾼다
             stored_past = pd.MultiIndex.from_frame(collected[["date", "ticker"]]).isin(
                 pd.MultiIndex.from_frame(stored[["date", "ticker"]])
             ) & collected["date"].lt(datetime.now().strftime("%Y-%m-%d")).to_numpy()
@@ -1222,9 +1222,10 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                         log(f"강제 업데이트: 기존 데이터 무시하고 최근 {lookback_days}일 재수집", "DEBUG")
                         start_date_obj = end_date_obj - timedelta(days=lookback_days)
                     elif max_date_str:
-                        # [INFRA-132] 저장된 마지막 거래일부터 다시 받는다. 그날 장중이나 마감 직후에 받은 행은 확정 전
-                        # 값이다. 종전에는 그 다음 날부터 받아, 당일 행이 이미 있으면 17:00 실행이 아무것도 받지 않았다
-                        # (2026-12-02: 16:03 에 받은 삼성전자 195,500 이 남았다. 종가는 192,500)
+                        # [INFRA-132] 저장된 마지막 거래일부터 다시 받는다. KRX 일별 시세는 그날 저녁까지 계속 바뀌므로
+                        # 당일에 받은 행은 잠정값이고, 뒷날 다시 받아야 확정값이 된다. 종전에는 그 다음 날부터 받아
+                        # 지난 날의 행이 받은 시각의 값으로 남았고(09-22~11-24 저장 종가의 67% 가 확정 종가와 달랐다),
+                        # 당일 행이 이미 있으면 17:00 실행이 아무것도 받지 않았다(2026-12-02 는 16:03 값으로 분석했다)
                         start_date_obj = datetime.strptime(max_date_str, '%Y-%m-%d')
                         log(f"기존 데이터 확인: {max_date_str}까지 존재. 그날부터 다시 수집.", "INFO")
                 else:
@@ -1344,8 +1345,8 @@ def create_daily_prices(target_date=None, force=False, lookback_days=5):
                 processed_days += 1
 
         target_day = end_date_obj.strftime("%Y-%m-%d")
-        # [INFRA-132] 대체 수집(KIS 는 종목별 조회라 약 2,000건)을 돌릴 경우. 저장된 당일 행은 장중 값일 수 있어 다시
-        # 받아야 하고, 지난 기준일의 저장 행은 KRX 가 다시 열릴 때까지 그대로 쓴다
+        # [INFRA-132] 대체 수집(KIS 는 종목별 조회라 약 2,000건)을 돌릴 경우. 저장된 당일 행은 받은 시각의 잠정값이라
+        # 다시 받아야 하고, 지난 기준일의 저장 행은 KRX 가 다시 열릴 때까지 그대로 쓴다
         needs_target = force or target_day not in stored_dates or end_date_obj.date() >= datetime.now().date()
 
         def fallback(first_date, reason):

@@ -907,8 +907,8 @@ def test_all_zero_close_dates_handles_missing_columns():
 
 
 def test_create_daily_prices_refetches_the_last_stored_day_and_the_target(monkeypatch, tmp_path):
-    """[INFRA-132] 2026-12-02 재현. 16:03 에 받은 당일 행이 있으면 17:00 실행이 「이미 최신」으로 끝나 마감 전 값이
-    그대로 남았다. 저장된 마지막 거래일부터 다시 받아 확정값으로 바꾼다."""
+    """[INFRA-132] 2026-12-02 재현. 16:03 에 받은 당일 행이 있으면 17:00 실행이 「이미 최신」으로 끝나 그 시각의 값이
+    그대로 남았다. 저장된 마지막 거래일부터 다시 받아 새 값으로 바꾼다."""
     fetched = []
     stale_then_final = {"20261130": _krx_ohlcv_frame({"005930": (197300, 202500, 192100, 192500)})}
     existing = [["2026-11-27", "005930", 1, 1, 1, 193200, 1, 1],
@@ -944,7 +944,7 @@ def test_create_daily_prices_keeps_a_stored_past_target_when_krx_gives_nothing(m
 
 
 def test_create_daily_prices_replaces_stored_same_day_rows_through_the_fallback(monkeypatch, tmp_path):
-    """[INFRA-132] 오늘 저장된 행은 장중 값일 수 있다. KRX 가 주지 않으면 대체 수집으로 다시 받는다."""
+    """[INFRA-132] 오늘 저장된 행은 받은 시각의 잠정값이다. KRX 가 주지 않으면 대체 수집으로 다시 받는다."""
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     existing = [[today, "000001", 100, 110, 90, 105, 100, 10500]]
 
@@ -1016,7 +1016,7 @@ def test_price_fallback_moves_on_to_yfinance_when_kis_is_short(monkeypatch, tmp_
 
 def test_price_fallback_stops_at_a_kis_save_failure(monkeypatch, tmp_path):
     """[INFRA-132] 리뷰 지적: KIS 로 받고도 저장하지 못했으면 저장 실패로 남기고 yfinance 로 넘어가지 않는다.
-    넘어가면 같은 저장에서 또 실패하고, 사유가 공급자 실패로 바뀌어 마감 전 저장분이 「사용 가능」으로 판정될 수 있다."""
+    넘어가면 같은 저장에서 또 실패하고, 사유가 공급자 실패로 바뀌어 앞서 받은 잠정 저장분이 「사용 가능」으로 판정될 수 있다."""
     monkeypatch.setattr(init_data, "_merge_save_csv", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
     rows = [["2026-12-02", f"{number:06d}", 1, 1, 1, 200, 5, 1000] for number in range(1, 11)]
 

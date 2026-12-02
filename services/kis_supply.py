@@ -76,7 +76,7 @@ class KisClient:
     """KIS 읽기 전용 요청 한 묶음. 요청 간격·요청 수·시간 상한과 토큰 발급을 맡고, 멈춰야 하는 실패는
     _StopCollection 으로 올린다. 수급(collect_kis_supply)과 시세(services/kis_market.py)가 함께 쓴다."""
 
-    def __init__(self, session: requests.Session, settings: _KisSettings, lock: TextIO | None,
+    def __init__(self, session: requests.Session, settings: _KisSettings, lock: TextIO,
                  stopped: Callable[[], bool]) -> None:
         self.session, self.settings, self.lock, self.stopped = session, settings, lock, stopped
         self.requests_used = 0
@@ -84,11 +84,6 @@ class KisClient:
         self._deadline = time.monotonic() + _MAX_SECONDS
         self._cache_key = hashlib.sha256(f"{settings.host}\0{settings.key}\0{settings.secret}".encode()).hexdigest()
         self._token_entry: tuple[str, str, float] | None = None
-
-    def cached_token(self) -> tuple[str, str, float] | None:
-        """이 프로세스에 캐시된, 같은 키의 유효한 토큰."""
-        entry = _TOKEN
-        return entry if entry and entry[0] == self._cache_key and entry[2] > time.monotonic() else None
 
     def request(self, method: str, path: str, **kwargs) -> tuple[dict, object]:
         if self.requests_used >= _MAX_REQUESTS:
@@ -131,15 +126,12 @@ class KisClient:
         return payload, response.headers
 
     def authorize(self) -> None:
-        """프로세스에 캐시된 토큰을 쓰고, 없으면 발급한다. 발급은 잠금 파일에 적힌 시각으로 60초 간격을 지킨다.
-        잠금 없이 연 묶음(lock=None)은 발급하지 않는다."""
+        """프로세스에 캐시된 토큰을 쓰고, 없으면 발급한다. 발급은 잠금 파일에 적힌 시각으로 60초 간격을 지킨다."""
         global _TOKEN
         settings = self.settings
-        entry = self.cached_token()
-        if entry is None:
+        entry = _TOKEN
+        if not entry or entry[0] != self._cache_key or entry[2] <= time.monotonic():
             lock = self.lock
-            if lock is None:
-                raise _StopCollection("collector_busy")
             lock.seek(0)
             issued_at = lock.read(64).strip()
             if issued_at.isdecimal() and time.time() - int(issued_at) < 60:

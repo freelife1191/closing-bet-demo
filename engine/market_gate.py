@@ -101,13 +101,12 @@ class MarketGate:
         )
 
     def _get_sector_data(self, target_date: str = None, global_data: dict = None) -> dict:
-        """주요 섹터 ETF 등락률 수집 (KIS 공식 시세, 쓸 수 없으면 pykrx)"""
+        """주요 섹터 ETF 등락률 수집 (pykrx 사용)"""
         return _get_sector_data_impl(
             sectors=self.sectors,
             target_date=target_date,
             global_data=global_data,
             logger=logger,
-            data_dir=self.data_dir,
         )
 
     def _load_price_data(self, target_date: str = None) -> pd.DataFrame:
