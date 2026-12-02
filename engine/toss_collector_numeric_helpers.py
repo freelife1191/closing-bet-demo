@@ -10,12 +10,6 @@ import math
 from typing import Any
 
 
-def normalize_result_payload(data: Any) -> Any:
-    if isinstance(data, dict):
-        return data.get("result", data)
-    return data
-
-
 def to_float(value: Any) -> float:
     if value is None:
         return 0.0
@@ -74,11 +68,3 @@ def compute_change_pct(close: Any, base: Any) -> float:
     if base_val == 0:
         return 0.0
     return (close_val - base_val) / base_val * 100.0
-
-
-def normalize_ticker_code(raw_code: Any) -> str:
-    code = str(raw_code or "")
-    if code.startswith("A"):
-        return code[1:]
-    return code
-

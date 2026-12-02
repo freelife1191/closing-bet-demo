@@ -67,6 +67,7 @@ import asyncio
 from numpy_json_encoder import NumpyEncoder
 from engine.config import config, app_config
 from engine.constants import SCREENING
+from engine.data_sources_stock_price import fetch_stock_price_from_toss
 from engine.constants_market_system import TickerSymbols
 from engine.collectors import EnhancedNewsCollector
 from engine.llm_analyzer import LLMAnalyzer
@@ -247,25 +248,11 @@ def fetch_stock_price(ticker):
 
     # 2. Try Toss Securities API (Fallback 1)
     try:
-        toss_url = f"https://wts-info-api.tossinvest.com/api/v3/stock-prices/details?productCodes=A{str(ticker).zfill(6)}"
-        res = requests.get(toss_url, timeout=3)
-        if res.status_code == 200:
-            result = res.json().get('result', [])
-            if result:
-                item = result[0]
-                current = float(item.get('close', 0))
-                prev = float(item.get('base', 0)) # base appears to be previous close
-                
-                if current > 0:
-                    change_pct = ((current - prev) / prev) * 100 if prev > 0 else 0
-                    return {
-                        'price': round(current, 0),
-                        'change_pct': round(change_pct, 2),
-                        'prev_close': round(prev, 0)
-                    }
+        toss = fetch_stock_price_from_toss(ticker)
+        if toss:
+            return {key: toss[key] for key in ('price', 'change_pct', 'prev_close')}
     except Exception as e:
-        # log(f"Toss API Fallback failed for {ticker}: {e}", "WARNING")
-        pass
+        log(f"Toss 시세 조회 실패 ({ticker}): {type(e).__name__}", "DEBUG")
 
     # 3. Try Naver Securities API (Fallback 2)
     try:
@@ -547,6 +534,10 @@ def _backfill_institutional_trend_from_toss(
             client_state_streak = client_state_streak + 1 if outcome == "client_state_rejected" else 0
         else:
             consecutive_errors = client_state_streak = 0
+        if outcome == "not_configured":
+            # [INFRA-130] Toss 자격 증명이 없거나 토큰 발급이 거부됐다. 공급자 장애가 아니므로 오류로 세지 않고 끝낸다
+            stop_reason = "not_configured"
+            break
         if outcome == "cooldown" or getattr(collector, "cooling_down", False):
             retry_at = time.time() + float(getattr(collector, "cooldown_remaining", 0))
             events.append(("toss_cooldown", "supply", {"retry_at_epoch": retry_at}))

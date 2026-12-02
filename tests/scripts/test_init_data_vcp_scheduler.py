@@ -2297,18 +2297,38 @@ def test_toss_backfill_handles_operational_coverage_and_early_empty_results(monk
 
 
 def _toss_backfill_case(monkeypatch, tmp_path, responses, *, tickers=10):
-    """실제 TossCollector 분류를 거치는 백필. responses 는 종목별 (status, body, headers)."""
+    """실제 TossCollector 분류를 거치는 백필. responses 는 종목별 (status, body, headers).
+
+    [INFRA-130] body 의 result.body 행(baseDate·close·순매수 수량)은 공식 Open API 의 두 응답으로 나눠 준다.
+    투자자 동향에는 날짜와 수량을, 일봉에는 그날 종가를 싣는다. calls 는 투자자 동향 요청만 센다.
+    """
     from engine import toss_collector
     from services import update_diagnostics
 
     monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
     monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    monkeypatch.setattr("engine.toss_openapi.access_token", lambda *_a, **_k: "token")
     calls = []
+    closes = {}
 
-    def get(_session, url, **_kwargs):
-        ticker = url.split("productCode=A", 1)[1][:6]
+    def get(_session, url, params=None, **_kwargs):
+        if url.endswith("/candles"):
+            bars = [{"timestamp": f"{day}T00:00:00.000+09:00", "closePrice": str(close)}
+                    for day, close in closes.get(params["symbol"], {}).items()]
+            return types.SimpleNamespace(status_code=200, headers={}, json=lambda: {"result": {"candles": bars}})
+        ticker = url.rsplit("/stocks/", 1)[1][:6]
         calls.append(ticker)
         status, body, headers = responses.get(ticker, (400, None, {}))
+        rows = body.get("result", {}).get("body") if isinstance(body, dict) and isinstance(body.get("result"), dict) else None
+        if isinstance(rows, list):
+            closes[ticker] = {row["baseDate"]: row["close"] for row in rows}
+            body = {"result": {"records": [{
+                "date": row["baseDate"],
+                "foreigner": {"netBuyVolume": row.get("netForeignerBuyVolume")},
+                "institution": {"netBuyVolume": row.get("netInstitutionBuyVolume")},
+            } for row in rows]}}
+        elif rows is not None:
+            body = {"result": {"records": rows}}
 
         def decode():
             if body is None:
@@ -2390,6 +2410,25 @@ def test_mixed_400_streak_stays_provider_errors_and_single_rejection_recovers(mo
     assert failure[0] == "supply_provider_errors"
     outcomes = [details["outcome"] for _, details in _toss_events(tmp_path, "toss_attempt")]
     assert outcomes == ["client_state_rejected", "ok", "client_state_rejected", "http_400", "client_state_rejected"]
+
+
+def test_toss_backfill_stops_at_once_when_toss_is_not_configured(monkeypatch, tmp_path):
+    """[INFRA-130] Toss 자격 증명이 없으면 공급자 오류로 세지 않고 첫 종목에서 끝낸다. 사유는 수집 기준 미달로 남는다."""
+    from engine import toss_collector
+    from services import update_diagnostics
+
+    monkeypatch.setattr(init_data, "shared_state", types.SimpleNamespace(STOP_REQUESTED=False))
+    monkeypatch.setattr(init_data.time, "sleep", lambda _: None)
+    monkeypatch.setattr("engine.toss_openapi.access_token", lambda *_a, **_k: None)
+    monkeypatch.setattr(toss_collector.requests.Session, "get", lambda *_a, **_k: pytest.fail("토큰 없이 요청하면 안 된다"))
+    with update_diagnostics.diagnostic_run("run"):
+        assert not init_data._backfill_institutional_trend_from_toss(
+            tickers_set={f"{i:06d}" for i in range(1, 11)}, file_path=str(tmp_path / "supply.csv"),
+            expected_latest_dt=datetime.datetime(2026, 12, 1),
+        )
+        assert update_diagnostics.supply_failure_reason() == "supply_coverage_shortfall"
+    assert [details["outcome"] for _, details in _toss_events(tmp_path, "toss_attempt")] == ["not_configured"]
+    assert _toss_events(tmp_path, "toss_backfill")[-1][1]["reason"] == "not_configured"
 
 
 def test_provider_stop_reason_is_kept_even_when_prices_are_also_short(monkeypatch, tmp_path):

@@ -140,7 +140,7 @@ def test_refresh_price_cache_once_chains_providers_only_for_missing_tickers(monk
 
 
 def test_fetch_prices_toss_parses_bulk_response(monkeypatch):
-    monkeypatch.setattr("services.paper_trading_price_fetchers._toss_access_token", lambda *_a, **_k: "token")
+    monkeypatch.setattr("engine.toss_openapi.access_token", lambda *_a, **_k: "token")
     service = _build_service()
     try:
         session = _FakeSession(
@@ -167,7 +167,7 @@ def test_fetch_prices_toss_parses_bulk_response(monkeypatch):
 
 
 def test_fetch_prices_toss_normalizes_and_deduplicates_input_tickers(monkeypatch):
-    monkeypatch.setattr("services.paper_trading_price_fetchers._toss_access_token", lambda *_a, **_k: "token")
+    monkeypatch.setattr("engine.toss_openapi.access_token", lambda *_a, **_k: "token")
     service = _build_service()
     try:
         session = _FakeSession(

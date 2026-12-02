@@ -10,52 +10,7 @@ from typing import Any
 
 from engine.investor_personal_flow import personal_flow_details
 
-from engine.toss_collector_numeric_helpers import normalize_result_payload, optional_volume, to_float, to_int
-
-
-def parse_investment_indicators(data: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not data:
-        return None
-
-    result = normalize_result_payload(data)
-    if not isinstance(result, dict):
-        return None
-
-    sections = result.get("indicatorSections", [])
-    if not isinstance(sections, list):
-        sections = []
-
-    indicators = {
-        "per": 0.0,
-        "pbr": 0.0,
-        "psr": 0.0,
-        "roe": 0.0,
-        "eps": 0,
-        "bps": 0,
-        "dividend_yield": 0.0,
-    }
-
-    for section in sections:
-        if not isinstance(section, dict):
-            continue
-
-        section_data = section.get("data", {})
-        if not isinstance(section_data, dict):
-            section_data = {}
-        section_name = section.get("sectionName", "")
-
-        if section_name == "가치평가":
-            indicators["per"] = to_float(section_data.get("displayPer", "0"))
-            indicators["pbr"] = to_float(section_data.get("displayPbr", "0"))
-            indicators["psr"] = to_float(section_data.get("displayPsr", "0"))
-        elif section_name == "수익":
-            indicators["eps"] = to_int(section_data.get("epsKrw", 0))
-            indicators["bps"] = to_int(section_data.get("bpsKrw", 0))
-            indicators["roe"] = to_float(section_data.get("roe", "0"))
-        elif section_name == "배당":
-            indicators["dividend_yield"] = to_float(section_data.get("dividendYieldRatio", 0)) * 100.0
-
-    return indicators
+from engine.toss_collector_numeric_helpers import optional_volume, to_float
 
 
 def parse_investor_trend(data: dict[str, Any] | None, days: int) -> dict[str, Any] | None:
@@ -195,18 +150,3 @@ def parse_financials(
                 result["operating_quarterly"] = op_quarterly
 
     return result
-
-
-def parse_stability(data: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not data:
-        return None
-
-    result = normalize_result_payload(data)
-    if not isinstance(result, dict):
-        return None
-
-    return {
-        "debt_ratio": result.get("liabilityRatio", 0),
-        "current_ratio": result.get("currentRatio", 0),
-        "interest_coverage": result.get("interestCoverageRatio", 0),
-    }

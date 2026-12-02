@@ -22,6 +22,7 @@ import logging
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from engine.data_sources_stock_price import local_krx_volume_and_value
 from engine.config import SignalConfig
 from engine.generator_result_storage import (
     save_result_to_json as _save_result_to_json_impl,
@@ -178,6 +179,22 @@ async def run_screener(
         return result
 
 
+def toss_price_for_scoring(code: str, toss_detail: Optional[dict], data_dir: str = "data") -> Optional[dict]:
+    """[INFRA-130] 단건 재분석이 쓸 Toss 가격 정보. 종목명이나 현재가가 없으면 None 이다(KRX 경로로 넘긴다).
+
+    Toss 거래량은 KRX+NXT 합계이고 거래대금은 그 추정값이라 등급 기준(KRX 단독)과 범위가 다르다.
+    같은 날의 KRX 값이 있으면 그 한 쌍으로 바꾼다.
+    """
+    price_info = (toss_detail or {}).get('price') or {}
+    if not (toss_detail or {}).get('name') or not price_info.get('current'):
+        return None
+    krx_flow = local_krx_volume_and_value(data_dir, code, price_info.get('session_date', ''))
+    if not krx_flow:
+        logger.warning(f"[SingleAnalysis] {code}: 같은 날 KRX 거래대금이 없어 Toss 추정값(KRX+NXT)을 씁니다.")
+        return price_info
+    return {**price_info, 'volume': krx_flow[0], 'trading_value': krx_flow[1]}
+
+
 async def analyze_single_stock_by_code(
     code: str,
     capital: float = 50_000_000,
@@ -188,8 +205,8 @@ async def analyze_single_stock_by_code(
         stock = None
         try:
             toss_detail = generator._toss_collector.get_full_stock_detail(code)
-            if toss_detail and toss_detail.get('name'):
-                price_info = toss_detail.get('price', {})
+            price_info = toss_price_for_scoring(code, toss_detail)
+            if price_info:
                 market_segment = toss_detail.get('market', 'KOSPI')
 
                 # Market Correction (Toss might return 'KOSPI' or 'KOSDAQ' string)

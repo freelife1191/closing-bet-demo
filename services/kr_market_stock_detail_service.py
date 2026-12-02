@@ -17,6 +17,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any
 
+from engine.data_sources_stock_price import local_krx_volume_and_value
 from engine.investor_personal_flow import cached_personal_value
 from services.kr_market_data_cache_sqlite_payload import (
     load_json_payload_from_sqlite as _load_json_payload_from_sqlite,
@@ -329,12 +330,36 @@ def load_naver_stock_detail_payload(ticker_padded: str) -> dict[str, Any] | None
     return detail_info
 
 
+def _fill_fundamentals_from_naver(payload: dict[str, Any], ticker_padded: str, logger: logging.Logger) -> None:
+    """[INFRA-130] 공식 Toss API 에 없는 투자지표·재무·안정성을 Naver 값으로 채운다.
+
+    시가총액은 Naver 값이 없을 때만 Toss 값을 둔다. Naver 가 실패하면 Toss 값만으로 응답한다.
+    (Naver 상세는 거래량·거래대금을 주지 않는다. 그 값은 fetch_stock_detail_payload 가 KRX 값으로 맞춘다.)
+    """
+    try:
+        naver = load_naver_stock_detail_payload(ticker_padded)
+    except Exception as error:
+        logger.warning(f"Naver 지표 보강 실패: {type(error).__name__}")
+        return
+    if not naver:
+        return
+    indicators = dict(naver.get("indicators") or {})
+    indicators["marketCap"] = indicators.get("marketCap") or payload["indicators"].get("marketCap", 0)
+    payload["indicators"] = {**payload["indicators"], **indicators}
+    for key in ("financials", "safety"):
+        if naver.get(key):
+            payload[key] = naver[key]
+
+
 def fetch_stock_detail_payload(
     ticker: str,
     logger: logging.Logger,
     data_dir: str | None = None,
 ) -> dict[str, Any]:
-    """종목 상세 조회를 Toss -> Naver -> 기본값 순서로 수행한다."""
+    """종목 상세 조회를 Toss -> Naver -> 기본값 순서로 수행한다.
+
+    [INFRA-130] Toss 증권 공식 Open API 는 시세와 투자자 동향만 준다. 투자지표·재무·안정성은 Naver 값으로 채운다.
+    """
     ticker_padded = normalize_ticker(ticker)
     cache_slot = _current_stock_detail_cache_slot()
 
@@ -351,8 +376,18 @@ def fetch_stock_detail_payload(
         from engine.toss_collector import TossCollector
 
         toss_data = TossCollector().get_full_stock_detail(ticker_padded)
-        if toss_data and toss_data.get("name"):
+        # [INFRA-130] 가격을 받지 못한 결과(current 0)는 쓰지 않고 캐시하지도 않는다. Naver 로 넘긴다
+        if toss_data and toss_data.get("name") and (toss_data.get("price") or {}).get("current"):
             payload = build_toss_detail_payload(ticker_padded, toss_data)
+            # Toss 거래량은 KRX+NXT 합계, 거래대금은 그 추정값이다. 같은 날 KRX 값이 있으면 그 한 쌍으로 바꾸고,
+            # 없으면 추정 거래대금을 값처럼 보이지 않게 결측으로 둔다(화면은 「-」로 그린다)
+            krx_flow = local_krx_volume_and_value(
+                (data_dir or "").strip() or "data", ticker_padded, toss_data["price"].get("session_date", ""))
+            payload["priceInfo"]["trading_value"] = krx_flow[1] if krx_flow else None
+            if krx_flow:
+                payload["priceInfo"]["volume"] = krx_flow[0]
+            if not toss_data.get("indicators"):
+                _fill_fundamentals_from_naver(payload, ticker_padded, logger)
             append_investor_trend_5day(payload, ticker_padded, logger, data_dir=data_dir)
             _save_cached_stock_detail_payload(
                 ticker_padded=ticker_padded,

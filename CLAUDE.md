@@ -303,11 +303,20 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
 1. **Ports**: Flask 5501, Next.js 3500
 2. **Logs**: `logs/backend.log`, `logs/frontend.log`
 3. **Data sources**: two separate fallback chains. Period data goes through `DataSourceManager` (FDR → pykrx → yfinance); single-ticker realtime quotes go through `fetch_stock_price` (Toss → Naver → yfinance)
-   모의투자 가격 동기화(`services/paper_trading_price_fetchers.py`)는 `[INFRA-129]`부터 Toss 증권 공식
-   Open API(`openapi.tossinvest.com`, `TOSS_CLIENT_ID`·`TOSS_CLIENT_SECRET`) → Naver → yfinance → pykrx
-   순입니다. 공식 API 의 현재가는 장 마감 뒤 시간외 체결을 반영하므로 Naver 의 종가와 호가 한두 단위
-   다를 수 있습니다. 토큰은 리더 워커의 프로세스 안에만 둡니다. `fetch_stock_price` 와 `TossCollector` 가
-   쓰는 비공식 `wts-info-api` 는 2026-11-04 부터 모든 요청이 거부되며 아직 옮기지 않았습니다.
+   Toss 는 `[INFRA-130]`부터 모두 증권 공식 Open API(`openapi.tossinvest.com`, `TOSS_CLIENT_ID`·
+   `TOSS_CLIENT_SECRET`)를 씁니다. 접근은 `engine/toss_openapi.py` 한 곳이 맡습니다. 클라이언트당 유효 토큰이
+   하나뿐이라 토큰을 `data/toss_openapi_token.json`(0600)으로 워커·스크립트가 공유하고 발급은 파일 잠금 안에서
+   합니다. 같은 클라이언트를 다른 프로그램에서 쓰면 서로의 토큰을 폐기합니다. 비공식 `wts-info-api` 는
+   2026-11-04 부터 모든 요청이 거부되어 호출부를 없앴습니다.
+   공식 API 가 주는 것은 현재가(한 번에 200종목), 일봉, 종목 기본 정보, 투자자별 순매수 **수량**입니다.
+   투자지표(PER·PBR 등)·재무·안정성·업종·종목별 거래대금은 없습니다. `TossCollector` 는 그 값을 요청하지 않고
+   비워 두며, 종목 상세 화면은 그 부분을 Naver 값으로 채웁니다. 묶음 시세(`get_prices_batch`)는 현재가만 주므로
+   거래대금이 있어야 동작하는 종가베팅 Hybrid 동기화와 KRX 실패 시 Toss 대체 목록은 값을 바꾸지 않습니다.
+   **Toss 의 거래량과 투자자별 수량은 KRX 와 넥스트레이드(NXT)를 합친 값**이라 NXT 지원 종목에서는 KRX 단독
+   집계(pykrx)보다 큽니다(2026-12-02 대조에서 1.1~1.5배). 현재가도 장 마감 뒤 시간외 체결을 반영합니다.
+   그래서 수급 CSV 의 Toss 행(`source=toss`)은 근사값으로 표시되고 다음 실행이 KRX 값으로 다시 받습니다.
+   종목 상세 화면과 단건 재분석은 Toss 의 거래량·추정 거래대금 대신 같은 날 `daily_prices.csv` 의 KRX 값을 쓰고
+   (`local_krx_volume_and_value`), 그 값이 없으면 화면은 거래대금을 비우고 재분석은 추정값임을 로그에 남깁니다.
    기관·외국인 수급(`create_institutional_trend`)은 별도 체인입니다. `[INFRA-128]`부터 KRX 일괄 조회 →
    당일 확정 판정 → KRX 종목별 조회(`services/krx_ticker_supply.py`, 원 단위 정확값) → KIS(설정 시) →
    Toss 순입니다. 당일 일괄 조회가 비었거나 실패했거나 기관 행 수가 외국인 행 수의 87% 미만이면 확정되지 않은 것으로 보고

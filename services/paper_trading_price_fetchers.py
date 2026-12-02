@@ -9,21 +9,17 @@ Paper Trading 가격 수집 유틸리티
 from __future__ import annotations
 
 import logging
-import os
-import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from engine import toss_openapi
 from engine.ticker_utils import normalize_ticker
 
 
 _normalize_ticker = normalize_ticker
-_TOSS_OPENAPI_URL = "https://openapi.tossinvest.com"
-_TOSS_TOKEN: tuple[str, float] | None = None
-_TOSS_TOKEN_LOCK = threading.Lock()
 
 
 def _is_normalized_unique_ticker_list(tickers: list[str]) -> bool:
@@ -129,39 +125,6 @@ def _fetch_pykrx_batch_close_map(
     return _extract_krx_close_map(batch_df if isinstance(batch_df, pd.DataFrame) else pd.DataFrame())
 
 
-def _toss_access_token(session: Any, timeout_sec: float, logger: Any, *, renew: bool = False) -> str | None:
-    """[INFRA-129] Toss 증권 공식 Open API 토큰. 자격 증명이 없거나 발급이 거부되면 None 이다.
-
-    클라이언트당 유효한 토큰은 하나뿐이라 다시 발급하면 앞의 토큰이 폐기된다(공식 문서).
-    shortcut: 프로세스 안 캐시, 가격 동기화를 스케줄러 리더 밖의 워커도 돌리게 되면 공유 저장소로 옮긴다
-    """
-    global _TOSS_TOKEN
-    with _TOSS_TOKEN_LOCK:
-        if not renew and _TOSS_TOKEN and time.monotonic() < _TOSS_TOKEN[1]:
-            return _TOSS_TOKEN[0]
-        _TOSS_TOKEN = None
-        client_id, client_secret = (os.getenv(name, "").strip() for name in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET"))
-        if not client_id or not client_secret:
-            logger.debug("Toss Open API 자격 증명이 없어 Toss 시세를 건너뜁니다.")
-            return None
-        try:
-            response = session.post(f"{_TOSS_OPENAPI_URL}/oauth2/token", timeout=timeout_sec, data={
-                "grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret,
-            })
-            payload = response.json() if response.status_code == 200 else {}
-            token, ttl = payload.get("access_token"), float(payload.get("expires_in", 0))
-        except Exception as error:
-            # 요청 예외에는 본문·자격 증명이 실릴 수 있어 종류만 남긴다
-            logger.warning(f"Toss Open API 토큰 발급 실패: {type(error).__name__}")
-            return None
-        if not isinstance(token, str) or not token or ttl <= 0:
-            # 403 은 허용 IP 미등록일 때 온다. 응답 본문은 기록하지 않는다
-            logger.warning(f"Toss Open API 토큰 발급 거부: HTTP {response.status_code}")
-            return None
-        _TOSS_TOKEN = (token, time.monotonic() + max(0.0, ttl - 60))
-        return token
-
-
 def fetch_prices_toss(
     *,
     session: Any,
@@ -190,7 +153,7 @@ def fetch_prices_toss(
         minimum=1.0,
     )
     normalized_retry_count = max(1, int(retry_count))
-    token = _toss_access_token(session, normalized_timeout_sec, logger)
+    token = toss_openapi.access_token(session, timeout=normalized_timeout_sec)
     if not token:
         return {}
     wanted = set(normalized_tickers)
@@ -198,7 +161,7 @@ def fetch_prices_toss(
 
     prices: Dict[str, int] = {}
     for i in range(0, len(normalized_tickers), chunk_size):
-        url = f"{_TOSS_OPENAPI_URL}/api/v1/prices?symbols={','.join(normalized_tickers[i : i + chunk_size])}"
+        url = f"{toss_openapi.BASE_URL}/api/v1/prices?symbols={','.join(normalized_tickers[i : i + chunk_size])}"
 
         for attempt in range(normalized_retry_count):
             try:
@@ -216,7 +179,7 @@ def fetch_prices_toss(
                 if response.status_code == 401 and not reissued:
                     # 다른 프로세스가 토큰을 다시 발급해 이 토큰이 폐기됐을 수 있다. 실행당 한 번만 다시 받는다
                     reissued = True
-                    token = _toss_access_token(session, normalized_timeout_sec, logger, renew=True)
+                    token = toss_openapi.access_token(session, rejected=token, timeout=normalized_timeout_sec)
                     if not token:
                         return prices
                     continue

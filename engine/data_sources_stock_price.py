@@ -34,25 +34,34 @@ def build_stock_price_payload(
 
 
 def fetch_stock_price_from_toss(ticker: str) -> Dict[str, Any] | None:
+    """[INFRA-130] Toss 증권 공식 Open API. 현재가는 시세 조회, 전일 종가와 거래량은 일봉 두 개에서 읽는다.
+
+    전일 종가를 모르면 등락률을 0 으로 내보내게 되므로 None 을 돌려 다음 공급자로 넘긴다.
+    """
     import requests
 
-    toss_url = (
-        "https://wts-info-api.tossinvest.com/api/v3/stock-prices/details"
-        f"?productCodes=A{str(ticker).zfill(6)}"
-    )
-    response = requests.get(toss_url, timeout=3)
-    if response.status_code != 200:
-        return None
+    from engine import toss_openapi
 
-    result = response.json().get("result", [])
-    if not result:
-        return None
-
-    item = result[0]
-    current = float(item.get("close", 0))
-    prev_close = float(item.get("base", 0))
-    volume = float(item.get("accTradeVolume", 0))
-    if current <= 0:
+    symbol = str(ticker).zfill(6)
+    with requests.Session() as session:
+        prices = toss_openapi.request(session, "/api/v1/prices", {"symbols": symbol}, timeout=3)
+        if prices is None or prices.status_code != 200:
+            return None
+        candles = toss_openapi.request(session, "/api/v1/candles", {"symbol": symbol, "interval": "1d", "count": 2}, timeout=3)
+        if candles is None or candles.status_code != 200:
+            return None
+        try:
+            quote = prices.json()["result"][0]
+            current = float(quote["lastPrice"])
+            latest, previous = candles.json()["result"]["candles"][:2]
+            # 시세가 최신 일봉보다 뒤 날짜면 오늘 일봉이 아직 없다(첫 체결 전). 그 일봉이 전일이고 당일 거래량은 0 이다
+            if str(latest.get("timestamp"))[:10] < str(quote.get("timestamp") or "")[:10]:
+                prev_close, volume = float(latest["closePrice"]), 0.0
+            else:
+                prev_close, volume = float(previous["closePrice"]), float(latest["volume"])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+    if current <= 0 or prev_close <= 0:
         return None
 
     return build_stock_price_payload(
@@ -61,6 +70,27 @@ def fetch_stock_price_from_toss(ticker: str) -> Dict[str, Any] | None:
         volume=volume,
         source="toss",
     )
+
+
+def local_krx_volume_and_value(data_dir: str, ticker: str, day: str) -> tuple[int, float] | None:
+    """[INFRA-130] 로컬 일별 시세(KRX 단독 집계)에서 그 날의 거래량과 거래대금. 없거나 0 이하면 None.
+
+    Toss 의 거래량은 KRX+NXT 합계이고 거래대금은 그 추정값이라, 등급 기준(KRX 단독)과 범위가 다르다.
+    같은 날의 KRX 값이 있으면 그것을 쓴다.
+    """
+    from services.kr_market_data_cache_core import load_csv_file
+
+    prices = load_csv_file(data_dir, "daily_prices.csv", deep_copy=False)
+    if not {"date", "ticker", "volume", "trading_value"}.issubset(prices.columns):
+        return None
+    rows = prices.loc[prices["date"].astype(str).eq(day)
+                      & prices["ticker"].astype(str).str.zfill(6).eq(str(ticker).zfill(6)), ["volume", "trading_value"]]
+    if len(rows) != 1:
+        return None
+    volume, value = (pd.to_numeric(rows[column], errors="coerce").iloc[0] for column in ("volume", "trading_value"))
+    if not (volume > 0 and value > 0):
+        return None
+    return int(volume), float(value)
 
 
 def fetch_stock_price_from_naver(ticker: str) -> Dict[str, Any] | None:

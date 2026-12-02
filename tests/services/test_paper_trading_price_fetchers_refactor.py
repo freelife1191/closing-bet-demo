@@ -46,7 +46,7 @@ class _FakeSession:
 @pytest.fixture
 def toss_token(monkeypatch):
     """시세 파싱·재시도 테스트는 토큰 발급을 건너뛴다. 발급 자체는 아래 토큰 테스트가 본다."""
-    monkeypatch.setattr(paper_trading_price_fetchers, "_toss_access_token", lambda *_a, **_k: "token")
+    monkeypatch.setattr(paper_trading_price_fetchers.toss_openapi, "access_token", lambda *_a, **_k: "token")
 
 
 def _toss_prices(session, tickers=("005930",), retry_count=3):
@@ -78,7 +78,9 @@ class _TossSession:
 def toss_credentials(monkeypatch):
     monkeypatch.setenv("TOSS_CLIENT_ID", "client-id")
     monkeypatch.setenv("TOSS_CLIENT_SECRET", "client-secret")
-    monkeypatch.setattr(paper_trading_price_fetchers, "_TOSS_TOKEN", None)
+    # 발급 직후 재발급 제한과 거부 뒤 대기는 test_toss_openapi.py 가 본다
+    monkeypatch.setattr(paper_trading_price_fetchers.toss_openapi, "_MIN_TOKEN_AGE_SECONDS", 0)
+    monkeypatch.setattr(paper_trading_price_fetchers.toss_openapi, "_refused_until", 0.0)
 
 
 def test_fetch_prices_toss_uses_official_api_with_bearer_token(toss_credentials):
@@ -100,31 +102,16 @@ def test_fetch_prices_toss_uses_official_api_with_bearer_token(toss_credentials)
     )]
 
 
-def test_fetch_prices_toss_reuses_token_until_it_expires(toss_credentials, monkeypatch):
-    clock = [1000.0]
-    monkeypatch.setattr(paper_trading_price_fetchers.time, "monotonic", lambda: clock[0])
-    ok = lambda: _FakeResponse(200, {"result": [{"symbol": "005930", "lastPrice": "1"}]})
-    session = _TossSession([ok(), ok(), ok()])
-
-    _toss_prices(session)
-    _toss_prices(session)
-    assert len(session.posts) == 1
-    clock[0] += 86399
-    _toss_prices(session)
-    assert [headers["Authorization"] for _, headers in session.calls] == ["Bearer token-1", "Bearer token-1", "Bearer token-2"]
-
-
-def test_fetch_prices_toss_reissues_token_once_when_it_was_revoked(toss_credentials, monkeypatch):
-    """클라이언트당 유효 토큰은 하나라 다른 프로세스가 발급하면 401 이 온다. 한 번만 다시 발급한다."""
+def test_fetch_prices_toss_reissues_token_once_when_it_was_revoked(toss_credentials):
+    """클라이언트당 유효 토큰은 하나라 다른 곳에서 발급하면 401 이 온다. 한 번만 다시 발급한다."""
     session = _TossSession([_FakeResponse(401, {}), _FakeResponse(200, {"result": [{"symbol": "005930", "lastPrice": "7"}]})])
     assert _toss_prices(session) == {"005930": 7}
     assert len(session.posts) == 2
 
     # 다시 받은 토큰도 거부되면 더 발급하지 않고 끝낸다
-    monkeypatch.setattr(paper_trading_price_fetchers, "_TOSS_TOKEN", None)
     session = _TossSession([_FakeResponse(401, {}), _FakeResponse(401, {})])
     assert _toss_prices(session) == {}
-    assert len(session.posts) == 2 and len(session.calls) == 2
+    assert len(session.posts) == 1 and len(session.calls) == 2
 
 
 @pytest.mark.parametrize("client_id, token_status", [("", 200), ("client-id", 403)])

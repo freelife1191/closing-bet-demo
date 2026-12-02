@@ -1698,3 +1698,33 @@ def test_fetch_yfinance_missing_prices_calls_download_with_threads_disabled(monk
 
     assert prices["005930"] == 70123.0
     assert captured_kwargs["threads"] is False
+
+
+def test_fetch_toss_bulk_prices_uses_official_api_in_chunks_of_200(monkeypatch):
+    """[INFRA-130] 공식 Open API 는 한 번에 200종목까지 현재가를 준다. 요청하지 않은 종목과 0 이하 가격은 버린다."""
+    import logging
+    from types import SimpleNamespace
+
+    from engine import toss_openapi
+    from services.kr_market_realtime_price_service import fetch_toss_bulk_prices
+
+    calls = []
+
+    def request(_session, path, params=None, *, timeout=8.0):
+        symbols = params["symbols"].split(",")
+        calls.append((path, len(symbols)))
+        result = [{"symbol": symbol, "lastPrice": "100.5"} for symbol in symbols]
+        result += [{"symbol": "999999", "lastPrice": "1"}, {"symbol": symbols[0], "lastPrice": "0"}, None]
+        return SimpleNamespace(status_code=200, json=lambda: {"result": result})
+
+    monkeypatch.setattr(toss_openapi, "request", request)
+    tickers = [f"{number:06d}" for number in range(1, 202)]
+
+    prices = fetch_toss_bulk_prices(tickers, logging.getLogger(__name__))
+
+    assert calls == [("/api/v1/prices", 200), ("/api/v1/prices", 1)]
+    assert len(prices) == 201 and prices["000002"] == 100.5 and "999999" not in prices
+
+    # 토큰이 없으면 요청 없이 비운 채 돌려 다음 공급자(Naver)가 채우게 한다
+    monkeypatch.setattr(toss_openapi, "request", lambda *_a, **_k: None)
+    assert fetch_toss_bulk_prices(tickers, logging.getLogger(__name__)) == {}

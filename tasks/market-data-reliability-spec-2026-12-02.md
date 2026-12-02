@@ -111,7 +111,9 @@ A 를 택한다. 지금 필요한 공급자는 데이터 종류마다 두세 개
 
 - 수급 체인에서 Toss 비공식 백필을 제거한다. 한 달째 0행이고, 살아나도 근사값이라 정확값 체인에 설 자리가 없다.
 - 모의투자 가격 동기화(`services/paper_trading_price_fetchers.py`)의 1순위를 공식 `/api/v1/prices`(한 번에 200종목)로 바꾼다. 지금은 매분 400 을 받고 Naver 로 넘어가 하루 약 2,760건의 경고가 쌓인다. **`[INFRA-129]`로 완료.** 서버 IP 는 이미 허용돼 있었고, 실제 응답으로 보유 12종목을 모두 받았다.
-- 남은 것: `fetch_stock_price`(`engine/data_sources_stock_price.py`, `scripts/init_data.py`)와 `TossCollector`(종목 정보·재무·투자지표·수급)는 아직 비공식 API 를 부른다. 공식 API 에는 재무·투자지표가 없으므로 종가베팅 분석이 그 값을 어디서 받을지부터 정해야 한다.
+- **`[INFRA-130]`으로 남은 호출부도 전환.** 단건·대량 시세(`fetch_stock_price`, `fetch_toss_bulk_prices`)와 `TossCollector`(종목 정보·가격 상세·투자자 동향)가 공식 API 를 쓴다. 토큰은 `engine/toss_openapi.py` 가 파일로 공유한다.
+- 공식 API 에 없는 것: 투자지표·재무·안정성·업종·종목별 거래대금. `TossCollector` 는 요청하지 않고 비워 두고, 종목 상세 화면은 Naver 값으로 채운다. 묶음 시세가 현재가만 주므로 거래대금이 필요한 Hybrid 동기화와 KRX 실패 시 Toss 대체 목록은 동작하지 않는 채로 남는다.
+- **집계 범위 차이**: Toss 의 거래량·투자자별 수량은 KRX+NXT 합계다. 12-02 대조에서 NXT 미지원 3종목은 거래량이 KRX 와 같았고 지원 2종목은 1.12배·1.53배였다. Toss 값으로 KRX 값을 검증하거나 대체할 때는 이 차이를 전제로 한다.
 - 알아 둘 차이: 공식 API 의 `lastPrice` 는 장 마감 뒤 시간외 체결을 반영한다. 12-02 17:17 대조에서 5종목 중 2종목이 Naver 값과 호가 한 단위 달랐다.
 
 ### 4단계 — 일별 시세 품질

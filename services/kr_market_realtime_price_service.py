@@ -155,29 +155,29 @@ def fetch_toss_bulk_prices(
         tickers,
         normalize_input=normalize_input,
     )
-    toss_codes = [f"A{ticker}" for ticker in normalized_tickers]
-    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
+    from engine import toss_openapi
+
+    wanted = set(normalized_tickers)
     session = requests.Session()
 
     try:
-        for idx in range(0, len(toss_codes), 50):
-            chunk = toss_codes[idx : idx + 50]
-            url = (
-                "https://wts-info-api.tossinvest.com/api/v3/stock-prices/details?"
-                f"productCodes={','.join(chunk)}"
-            )
-            response = session.get(url, headers=headers, timeout=5)
+        # [INFRA-130] 공식 Open API 는 한 번에 200종목까지 현재가를 준다
+        for idx in range(0, len(normalized_tickers), 200):
+            response = toss_openapi.request(
+                session, "/api/v1/prices", {"symbols": ",".join(normalized_tickers[idx : idx + 200])}, timeout=5)
+            if response is None:
+                break
             if response.status_code != 200:
                 continue
-            results = response.json().get("result", [])
-            for item in results:
-                code = item.get("code", "")
-                clean_code = code[1:] if code.startswith("A") else code
-                close = item.get("close")
-                if clean_code and close:
-                    prices[clean_code] = float(close)
+            for item in response.json().get("result", []):
+                try:
+                    symbol, price = item.get("symbol"), float(item.get("lastPrice"))
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if symbol in wanted and price > 0:
+                    prices[symbol] = price
     except Exception as e:
-        logger.debug(f"Toss Bulk API Failed: {e}")
+        logger.debug(f"Toss Bulk API Failed: {type(e).__name__}")
     finally:
         session.close()
 

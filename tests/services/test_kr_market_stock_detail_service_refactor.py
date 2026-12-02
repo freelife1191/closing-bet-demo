@@ -221,11 +221,12 @@ def test_fetch_stock_detail_payload_reuses_sqlite_snapshot_after_memory_clear(mo
     )
 
     calls = {"count": 0}
+    monkeypatch.setattr(stock_detail_service, "load_naver_stock_detail_payload", lambda _ticker: None)
 
     class _FakeTossCollector:
         def get_full_stock_detail(self, _ticker):
             calls["count"] += 1
-            return {"name": "테스트"}
+            return {"name": "테스트", "price": {"current": 70000}}
 
     fake_toss_module = types.ModuleType("engine.toss_collector")
     fake_toss_module.TossCollector = _FakeTossCollector
@@ -257,3 +258,52 @@ def test_fetch_stock_detail_payload_reuses_sqlite_snapshot_after_memory_clear(mo
 
     assert second_payload == first_payload
     assert calls["count"] == 1
+
+
+def test_official_toss_detail_is_completed_with_naver_fundamentals(monkeypatch, tmp_path):
+    """[INFRA-130] 공식 Toss API 에 없는 투자지표·재무·안정성은 Naver 값으로 채운다. Toss 의 거래량(KRX+NXT)과
+    추정 거래대금은 같은 날 KRX 값이 있으면 그것으로 바꾸고, 없으면 거래대금을 결측으로 둔다."""
+    import services.kr_market_stock_detail_service as stock_detail_service
+
+    toss = {"name": "삼성전자", "market": "KOSPI", "indicators": {}, "financials": {}, "stability": {},
+            "price": {"current": 200, "prev_close": 100, "volume": 9, "trading_value": 999, "market_cap": 600,
+                      "session_date": "2026-12-02"},
+            "investor_trend": {"foreign": 7, "institution": None, "foreign_days": 5, "institution_days": 0}}
+    naver = {"indicators": {"marketCap": 0, "per": 12.5, "pbr": 1.1}, "financials": {"revenue": 5},
+             "safety": {"debtRatio": 30, "currentRatio": 200}, "priceInfo": {"volume": 0, "trading_value": 0}}
+    (tmp_path / "daily_prices.csv").write_text(
+        "date,ticker,close,volume,trading_value\n2026-12-02,005930,200,7,1234\n2026-12-01,005930,100,5,500\n")
+    fake_toss_module = types.ModuleType("engine.toss_collector")
+    fake_toss_module.TossCollector = lambda: types.SimpleNamespace(get_full_stock_detail=lambda _ticker: toss)
+    monkeypatch.setitem(sys.modules, "engine.toss_collector", fake_toss_module)
+    monkeypatch.setattr(stock_detail_service, "_load_cached_stock_detail_payload", lambda **_kwargs: None)
+    monkeypatch.setattr(stock_detail_service, "_save_cached_stock_detail_payload", lambda **_kwargs: None)
+    monkeypatch.setattr(stock_detail_service, "get_investor_trend_5day_for_ticker", lambda **_kwargs: None)
+    logger = type("L", (), {"warning": lambda *_a, **_k: None, "debug": lambda *_a, **_k: None})()
+
+    monkeypatch.setattr(stock_detail_service, "load_naver_stock_detail_payload", lambda _ticker: naver)
+    payload = fetch_stock_detail_payload(ticker="5930", logger=logger, data_dir=str(tmp_path))
+    assert (payload["indicators"]["per"], payload["indicators"]["pbr"], payload["indicators"]["marketCap"]) == (12.5, 1.1, 600)
+    assert payload["financials"] == {"revenue": 5} and payload["safety"]["debtRatio"] == 30
+    assert (payload["priceInfo"]["volume"], payload["priceInfo"]["trading_value"]) == (7, 1234)
+    assert payload["priceInfo"]["current"] == 200
+    assert payload["investorTrend"]["foreign"] == 7 and payload["investorTrend"]["institution"] is None
+
+    # Naver 가 실패해도 Toss 의 시세와 수급으로 응답한다
+    def naver_down(_ticker):
+        raise ConnectionError("naver")
+
+    monkeypatch.setattr(stock_detail_service, "load_naver_stock_detail_payload", naver_down)
+    payload = fetch_stock_detail_payload(ticker="5930", logger=logger, data_dir=str(tmp_path))
+    assert (payload["priceInfo"]["volume"], payload["priceInfo"]["trading_value"]) == (7, 1234)
+    assert payload["indicators"]["per"] == 0
+
+    # 같은 날 KRX 값이 없으면 추정 거래대금을 값처럼 내보내지 않는다
+    toss["price"]["session_date"] = "2026-12-03"
+    payload = fetch_stock_detail_payload(ticker="5930", logger=logger, data_dir=str(tmp_path))
+    assert (payload["priceInfo"]["volume"], payload["priceInfo"]["trading_value"]) == (9, None)
+
+    # 가격을 받지 못한 Toss 결과는 쓰지 않고 Naver 로 넘긴다
+    toss["price"] = {}
+    monkeypatch.setattr(stock_detail_service, "load_naver_stock_detail_payload", lambda _ticker: {"name": "네이버"})
+    assert fetch_stock_detail_payload(ticker="5930", logger=logger, data_dir=str(tmp_path)) == {"name": "네이버"}
