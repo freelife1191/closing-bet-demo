@@ -15,8 +15,8 @@ import threading
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
+from collections.abc import Mapping
 from typing import Any, Dict
-from zoneinfo import ZoneInfo
 
 from numpy_json_encoder import NumpyEncoder
 from services.sqlite_utils import (
@@ -30,6 +30,7 @@ from services.sqlite_utils import (
     run_sqlite_with_retry,
     sqlite_db_path_exists,
 )
+from services.selection_input_quality import KST, selection_trade_date
 from services.sqlite_ready_gate import SqliteReadyGate
 from services.update_diagnostics import record_update_events
 
@@ -561,8 +562,13 @@ def start_update(
     update_status_file: str,
     shared_state,
     logger,
+    trade_date: str | None = None,
 ) -> bool:
-    """업데이트 시작. 이 워커에서 앞 실행이 아직 돌면 상태를 바꾸지 않고 False 를 돌려준다."""
+    """업데이트 시작. 이 워커에서 앞 실행이 아직 돌면 상태를 바꾸지 않고 False 를 돌려준다.
+
+    trade_date 는 이 실행이 대상으로 삼는 거래일이다. 뒤에 끝난 장 마감 자동 분석이 같은 날을 다시 만들었는지
+    판정하는 데 쓴다([INFRA-133]).
+    """
     with update_lock, _status_file_lock(update_status_file, logger):
         if getattr(shared_state, "LOCAL_PIPELINE_ACTIVE", False):
             # [INFRA-099] 중단된 앞 실행이 끝나기 전이다. 플래그가 워커에 하나뿐이라 받으면 둘이 함께 돈다.
@@ -576,6 +582,7 @@ def start_update(
         status["isRunning"] = True
         status["stopRequested"] = False
         status["startTime"] = datetime.now().isoformat()
+        status["tradeDate"] = trade_date
         # [INFRA-107] 기동 초기화가 소유 워커 생존을 판정한다. 마스터 pid 는 재부팅 뒤 pid 재사용을 거른다
         status["ownerPid"] = os.getpid()
         status["ownerPpid"] = os.getppid()
@@ -762,36 +769,51 @@ def public_closing_run(closing_run: Any) -> dict[str, Any] | None:
     return public
 
 
-def _closing_run_succeeded_after(status: Any, closing_run: Any) -> bool:
-    """수동 업데이트가 시작된 뒤에 장 마감 자동 분석이 성공으로 끝났는지. 시각을 읽지 못하면 거짓이다."""
+def _closing_run_rebuilt_since(status: Any, closing_run: Any) -> float | None:
+    """수동 업데이트가 시작된 뒤 같은 거래일의 장 마감 자동 분석이 성공으로 끝났으면 그 분석의 시작 시각(epoch).
+
+    아니거나 시각·거래일을 읽지 못하면 None 이다.
+    """
     if not isinstance(status, dict) or not isinstance(closing_run, dict):
-        return False
+        return None
     if status.get("isRunning") or closing_run.get("status") != "success":
-        return False
+        return None
     try:
-        started = datetime.fromisoformat(str(status.get("startTime")))
-        finished = datetime.fromisoformat(str(closing_run.get("finished_at")))
+        # 수동 실행 시각은 시간대 없이 서버 지역 시각(KST)으로 저장된다
+        manual_start, closing_start, closing_end = (
+            value if value.tzinfo else value.replace(tzinfo=KST)
+            for value in (datetime.fromisoformat(str(source.get(key))) for source, key in (
+                (status, "startTime"), (closing_run, "started_at"), (closing_run, "finished_at"))))
+        # shortcut: 대상 거래일을 저장하기 전의 기록과 넘기지 않는 호출자는 시작 시각의 실시간 기준일로 본다.
+        # 과거 날짜를 지정한 실행이면 틀린다. 데이터 상태 화면의 실행은 tradeDate 를 저장한다
+        trade_date = status.get("tradeDate") or selection_trade_date(None, now=manual_start)
     except ValueError:
-        return False
-    # 수동 실행 시각은 시간대 없이 서버 지역 시각(KST)으로 저장된다
-    kst = ZoneInfo("Asia/Seoul")
-    return finished.replace(tzinfo=finished.tzinfo or kst) > started.replace(tzinfo=started.tzinfo or kst)
+        return None
+    if closing_end <= manual_start or trade_date != closing_run.get("trade_date"):
+        return None
+    return closing_start.timestamp()
 
 
-def public_update_status(status: Any, closing_run: Any = None) -> dict[str, Any]:
+def public_update_status(
+    status: Any, closing_run: Any = None, modified_at: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
     """공개 상태 폴링 응답. 실행 상태와 단계별 사유·수급 집계만 담는다.
 
-    [INFRA-133] 수동 업데이트가 실패한 뒤 장 마감 자동 분석이 성공했으면, 자동 분석이 다시 만든 항목은 완료로
-    싣고 superseded_by 로 그 사실을 남긴다. 저장된 수동 실행 기록은 바꾸지 않는다.
+    [INFRA-133] 수동 업데이트가 실패한 뒤 같은 거래일의 장 마감 자동 분석이 성공했고 그 분석이 항목의 자료 파일을
+    실제로 다시 썼으면(modified_at: 항목 이름 → 파일 수정 시각), 그 항목을 완료로 싣고 superseded_by 로 그 사실을
+    남긴다. 자동 분석은 AI 분석이 실패하거나 재시도에서 수급만 다시 돌아도 성공으로 끝나므로 파일 수정 시각으로
+    확인한다. 저장된 수동 실행 기록은 바꾸지 않는다.
     """
     public = _pick(status, _PUBLIC_STATUS_KEYS)
     items = status.get("items") if isinstance(status, dict) else None
-    superseded = _closing_run_succeeded_after(status, closing_run)
+    rebuilt_since = _closing_run_rebuilt_since(status, closing_run)
     public["items"] = []
     for item in items if isinstance(items, list) else []:
         entry = _pick(item, _PUBLIC_ITEM_KEYS)
-        if superseded and entry.get("name") in _CLOSING_CHAIN_ITEMS and entry.get("status") in {"error", "cancelled"}:
-            entry = {"name": entry["name"], "status": "done", "superseded_by": "closing_run"}
+        name = entry.get("name")
+        if (rebuilt_since is not None and name in _CLOSING_CHAIN_ITEMS and entry.get("status") in {"error", "cancelled"}
+                and (modified_at or {}).get(name, 0.0) >= rebuilt_since):
+            entry = {"name": name, "status": "done", "superseded_by": "closing_run"}
         elif isinstance(item, dict) and isinstance(item.get("coverage"), dict):
             entry["coverage"] = _pick(item["coverage"], _PUBLIC_COVERAGE_KEYS)
         if entry:

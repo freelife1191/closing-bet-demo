@@ -24,6 +24,7 @@ from services.common_env_service import (
     update_env_file,
 )
 from services.scheduler_runtime_status_service import closing_entry_lock, get_scheduler_runtime_status
+from services.selection_input_quality import selection_trade_date
 
 
 _ACTIVITY_LOGGER = None
@@ -124,7 +125,11 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
                 scheduler_status = {}
                 scheduler_status_error = True
             # [INFRA-124] 허용한 필드만 새 객체로 복사한다. 워커 pid·서버 경로 같은 내부 값은 공개 응답에 싣지 않는다
-            status = public_update_status(loaded_status, scheduler_status.get("closing_run"))
+            status = public_update_status(
+                loaded_status, scheduler_status.get("closing_run"),
+                {entry["name"]: os.path.getmtime(entry["path"]) for entry in DATA_FILES_TO_CHECK
+                 if os.path.exists(entry["path"])},
+            )
             status["scheduler_status_error"] = scheduler_status_error
             status["closing_run"] = public_closing_run(scheduler_status.get("closing_run"))
             if scheduler_status.get("is_data_scheduling_running"):
@@ -149,7 +154,11 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
                 current_status = ctx.load_update_status(deep_copy=False)
             except TypeError:
                 current_status = ctx.load_update_status()
-            if current_status.get("isRunning", False) or ctx.start_update(items_list) is False:
+            try:
+                trade_date = selection_trade_date(target_date)
+            except (TypeError, ValueError):
+                trade_date = None  # 날짜 형식 오류는 실행이 단계에서 판정한다
+            if current_status.get("isRunning", False) or ctx.start_update(items_list, trade_date) is False:
                 return jsonify({"status": "error", "message": "Already running"}), 409
 
             thread = Thread(

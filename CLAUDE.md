@@ -362,10 +362,12 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
    포트폴리오 조회는 공유 SQLite 가격을 읽으며 외부 조회를 시작하지 않습니다.
    GET의 기존 계정 초기화·자산이력 기록은 유지하므로 완전한 DB 무쓰기 계약은 아닙니다.
    데이터 상태 화면의 항목별 결과는 수동 업데이트 기록(`data/update_status.json`)이고, 장 마감 자동 분석은 따로
-   기록됩니다(`scheduler_runtime_status.json` 의 `closing_run`). `[INFRA-133]`부터 수동 업데이트가 실패한 뒤 자동
-   분석이 성공으로 끝났으면 `/api/system/update-status` 응답이 자동 분석이 다시 만든 항목(Daily Prices,
-   Institutional Trend, VCP Signals, AI Analysis, AI Jongga V2)을 완료로 싣고 `superseded_by` 를 붙입니다. 저장된
-   수동 실행 기록은 바꾸지 않으며, Market Gate 는 자동 분석이 만들지 않으므로 그대로 둡니다.
+   기록됩니다(`scheduler_runtime_status.json` 의 `closing_run`). `[INFRA-133]`부터 수동 업데이트가 실패한 뒤 **같은
+   거래일의** 자동 분석이 성공으로 끝났고 그 분석이 항목의 자료 파일을 실제로 다시 썼으면(파일 수정 시각이 자동 분석
+   시작 뒤), `/api/system/update-status` 응답이 그 항목(Daily Prices, Institutional Trend, VCP Signals, AI Analysis,
+   AI Jongga V2 중)을 완료로 싣고 `superseded_by` 를 붙입니다. 자동 분석은 AI 분석이 실패하거나 재시도에서 수급만
+   다시 돌아도 성공으로 끝나므로 파일 수정 시각으로 확인합니다. 저장된 수동 실행 기록은 바꾸지 않으며, Market Gate 는
+   자동 분석이 만들지 않으므로 그대로 둡니다. 수동 실행의 대상 거래일은 시작할 때 `tradeDate` 로 저장합니다.
 5. **Scheduler**: `services/scheduler.py`가 업무 잡 두 개와 분당 가격 동기화 복구 잡 하나를 등록합니다. Market Gate 동기화는 `MARKET_GATE_UPDATE_INTERVAL_MINUTES`(코드 기본값 30분) 간격으로 돌고, 장 마감 분석은 `CLOSING_SCHEDULE_TIME`(기본 17:00 KST) 에 하루 한 번 돌며 종가베팅은 그 체인 안에서 이어집니다. 수집 단계 실패는 10~60분 뒤 한 번 다시 시도하고, 당일 KRX 조회가 비었는데 보조 공급자로도 못 채워(`supply_source_pending`) 실패했으면 그날 안에서 30분 간격으로 다시 시도합니다(`[INFRA-128]`). 관련 모듈: `scheduler_jobs.py`, `scheduler_loop.py`, `scheduler_runtime_status_service.py`
 6. **Tests**: pytest (Python), vitest (TypeScript)
 7. **루트 `AGENTS.md`**: codex 처럼 `AGENTS.md` 만 자동으로 읽는 도구의 진입점입니다.

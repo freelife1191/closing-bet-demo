@@ -467,3 +467,35 @@ def test_failed_supply_reason_and_coverage_reach_update_status_api(monkeypatch):
     assert items["Institutional Trend"]["reason"] == "supply_provider_errors"
     assert items["Institutional Trend"]["coverage"] == coverage
     assert items["VCP Signals"]["reason"] == "blocked_supply" and "coverage" not in items["VCP Signals"]
+
+
+def test_update_status_route_marks_items_the_closing_run_rebuilt(monkeypatch, tmp_path):
+    """[INFRA-133] 라우트가 장 마감 기록과 자료 파일의 수정 시각을 상태 응답에 연결한다. 연결이 빠지면 화면의
+    실패 이력이 자동 분석 성공 뒤에도 남는다."""
+    import datetime
+    import os
+
+    stored = {
+        "isRunning": False, "startTime": "2026-12-02T16:03:24.353702", "tradeDate": "2026-12-02",
+        "items": [{"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state"},
+                  {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"}],
+    }
+    closing = {"trade_date": "2026-12-02", "status": "success", "stage": "complete",
+               "started_at": "2026-12-02T18:45:09+09:00", "finished_at": "2026-12-02T18:51:23+09:00"}
+    files = []
+    for name, written in (("Institutional Trend", "2026-12-02T18:46:42+09:00"), ("VCP Signals", "2026-12-02T16:04:00+09:00")):
+        path = tmp_path / f"{name}.csv"
+        path.write_text("x", encoding="utf-8")
+        stamp = datetime.datetime.fromisoformat(written).timestamp()
+        os.utime(path, (stamp, stamp))
+        files.append({"name": name, "path": str(path)})
+    monkeypatch.setattr(common_update_routes, "DATA_FILES_TO_CHECK", files)
+    monkeypatch.setattr(common.route_context, "load_update_status", lambda deep_copy=True: stored)
+    monkeypatch.setattr(common_update_routes, "get_scheduler_runtime_status", lambda data_dir: {"closing_run": closing})
+
+    payload = _create_client().get("/api/system/update-status").get_json()
+
+    assert payload["items"] == [
+        {"name": "Institutional Trend", "status": "done", "superseded_by": "closing_run"},
+        {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+    ]

@@ -1073,48 +1073,100 @@ def test_mutation_proceeds_when_lock_file_unavailable(tmp_path: Path):
 
 def _failed_manual_status(**overrides):
     return {
-        "isRunning": False, "startTime": "2026-12-02T16:03:24.353702", "currentItem": None,
+        "isRunning": False, "startTime": "2026-12-02T16:03:24.353702", "tradeDate": "2026-12-02", "currentItem": None,
         "items": [
             {"name": "Daily Prices", "status": "done"},
             {"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state",
              "coverage": {"target_valid": 1635, "required": 1797}},
             {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
+            {"name": "AI Analysis", "status": "error", "reason": "blocked_vcp"},
             {"name": "AI Jongga V2", "status": "cancelled"},
             {"name": "Market Gate", "status": "error", "reason": "market_gate_failed"},
         ], **overrides,
     }
 
 
-def test_public_status_shows_items_done_once_a_later_closing_run_succeeded():
+_CLOSING = {"status": "success", "trade_date": "2026-12-02",
+            "started_at": "2026-12-02T18:45:09+09:00", "finished_at": "2026-12-02T18:51:23+09:00"}
+
+
+def _epoch(text):
+    import datetime
+    return datetime.datetime.fromisoformat(text).timestamp()
+
+
+# 18:45 에 시작한 자동 분석이 다시 쓴 파일들. AI 분석은 실패해 16:04 의 파일이 그대로다
+_MODIFIED = {
+    "Daily Prices": _epoch("2026-12-02T16:03:48+09:00"), "Institutional Trend": _epoch("2026-12-02T18:46:42+09:00"),
+    "VCP Signals": _epoch("2026-12-02T18:49:34+09:00"), "AI Analysis": _epoch("2026-12-02T16:04:00+09:00"),
+    "AI Jongga V2": _epoch("2026-12-02T18:51:18+09:00"), "Market Gate": _epoch("2026-12-02T18:50:00+09:00"),
+}
+
+
+def test_public_status_shows_items_done_once_a_later_closing_run_rebuilt_them():
     """[INFRA-133] 2026-12-02 재현. 16:03 수동 업데이트가 수급에서 실패한 뒤 18:51 장 마감 자동 분석이 성공했는데도
-    화면에는 실패 이력이 그대로 남았다. 자동 분석이 다시 만드는 항목은 완료로 보이고, 그 사실을 표시로 남긴다.
-    Market Gate 는 자동 분석이 만들지 않으므로 그대로다."""
+    화면에는 실패 이력이 그대로 남았다. 자동 분석이 파일을 다시 쓴 항목은 완료로 보이고, 그 사실을 표시로 남긴다.
+    자동 분석이 다시 쓰지 못한 항목(AI 분석 실패)과 자동 분석이 만들지 않는 Market Gate 는 그대로다."""
     from services.common_update_status_service import public_update_status
 
-    closing = {"status": "success", "finished_at": "2026-12-02T18:51:23.875942+09:00"}
-    items = public_update_status(_failed_manual_status(), closing)["items"]
+    items = public_update_status(_failed_manual_status(), _CLOSING, _MODIFIED)["items"]
 
     assert items == [
         {"name": "Daily Prices", "status": "done"},
         {"name": "Institutional Trend", "status": "done", "superseded_by": "closing_run"},
         {"name": "VCP Signals", "status": "done", "superseded_by": "closing_run"},
+        {"name": "AI Analysis", "status": "error", "reason": "blocked_vcp"},
         {"name": "AI Jongga V2", "status": "done", "superseded_by": "closing_run"},
         {"name": "Market Gate", "status": "error", "reason": "market_gate_failed"},
     ]
 
 
-@pytest.mark.parametrize("status_overrides, closing", [
-    ({}, None),                                                                        # 자동 분석 기록 없음
-    ({}, {"status": "failed", "finished_at": "2026-12-02T18:51:23+09:00"}),            # 자동 분석도 실패
-    ({}, {"status": "running", "started_at": "2026-12-02T18:45:09+09:00"}),            # 아직 진행 중
-    ({}, {"status": "success", "finished_at": "2026-12-02T15:00:00+09:00"}),           # 수동 실행보다 앞선 성공
-    ({}, {"status": "success", "finished_at": "not-a-time"}),                          # 시각을 읽지 못함
-    ({"isRunning": True}, {"status": "success", "finished_at": "2026-12-02T18:51:23+09:00"}),  # 수동 실행이 도는 중
-    ({"startTime": None}, {"status": "success", "finished_at": "2026-12-02T18:51:23+09:00"}),
+def test_public_status_reads_the_trade_date_of_older_records_from_their_start_time():
+    """대상 거래일을 저장하기 전의 기록(2026-12-02 의 실제 기록)은 시작 시각의 실시간 기준일로 본다.
+    16:00 전에 시작한 실행은 전 거래일이 대상이라 그날 자동 분석이 덮지 않는다."""
+    from services.common_update_status_service import public_update_status
+
+    after_close = _failed_manual_status(tradeDate=None)
+    assert public_update_status(after_close, _CLOSING, _MODIFIED)["items"][1]["status"] == "done"
+    before_close = _failed_manual_status(tradeDate=None, startTime="2026-12-02T15:10:00")
+    assert public_update_status(before_close, _CLOSING, _MODIFIED)["items"][1]["status"] == "error"
+
+
+@pytest.mark.parametrize("status_overrides, closing_overrides", [
+    ({}, None),                                                        # 자동 분석 기록 없음
+    ({}, {"status": "failed"}),                                        # 자동 분석도 실패
+    ({}, {"status": "running", "finished_at": None}),                  # 아직 진행 중
+    ({}, {"started_at": "2026-12-02T15:00:00+09:00", "finished_at": "2026-12-02T15:06:00+09:00"}),  # 수동 실행보다 앞
+    ({}, {"finished_at": "not-a-time"}),                               # 시각을 읽지 못함
+    ({}, {"trade_date": "2026-12-01"}),                                # 다른 거래일의 자동 분석
+    ({"tradeDate": "2026-11-28"}, {}),                                 # 과거 날짜를 지정한 수동 실행
+    ({"isRunning": True}, {}),                                         # 수동 실행이 도는 중
+    ({"startTime": None}, {}),
 ])
-def test_public_status_keeps_manual_failures_without_a_later_successful_closing_run(status_overrides, closing):
+def test_public_status_keeps_manual_failures_the_closing_run_did_not_rebuild(status_overrides, closing_overrides):
     from services.common_update_status_service import public_update_status
 
     status = _failed_manual_status(**status_overrides)
-    assert public_update_status(status, closing)["items"] == public_update_status(status)["items"]
+    closing = None if closing_overrides is None else {**_CLOSING, **closing_overrides}
+    assert public_update_status(status, closing, _MODIFIED)["items"] == public_update_status(status)["items"]
     assert public_update_status(status)["items"][1]["status"] == "error"
+
+
+def test_public_status_needs_the_file_to_be_written_by_the_closing_run():
+    """리뷰 지적: 재시도에서 수급만 다시 돌면 자동 분석은 성공으로 끝나지만 다른 파일은 다시 쓰지 않는다."""
+    from services.common_update_status_service import public_update_status
+
+    stale = {**_MODIFIED, "VCP Signals": _epoch("2026-12-02T17:05:00+09:00")}
+    items = public_update_status(_failed_manual_status(), _CLOSING, stale)["items"]
+    assert [item["status"] for item in items[1:3]] == ["done", "error"]
+    assert public_update_status(_failed_manual_status(), _CLOSING)["items"][1]["status"] == "error"  # 수정 시각 모름
+
+
+def test_start_update_records_the_trade_date(tmp_path: Path):
+    status_service.clear_update_status_cache()
+    path = tmp_path / "update_status.json"
+    assert status_service.start_update(
+        items_list=["Daily Prices"], update_lock=threading.Lock(), update_status_file=str(path),
+        shared_state=types.SimpleNamespace(), logger=_logger(), trade_date="2026-11-28",
+    )
+    assert json.loads(path.read_text(encoding="utf-8"))["tradeDate"] == "2026-11-28"
