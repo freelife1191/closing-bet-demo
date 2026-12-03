@@ -1123,13 +1123,16 @@ def test_public_status_shows_items_done_once_a_later_closing_run_rebuilt_them():
 
 def test_public_status_reads_the_trade_date_of_older_records_from_their_start_time():
     """대상 거래일을 저장하기 전의 기록(2026-12-02 의 실제 기록)은 시작 시각의 실시간 기준일로 본다.
-    16:00 전에 시작한 실행은 전 거래일이 대상이라 그날 자동 분석이 덮지 않는다."""
+    16:00 전에 시작한 실행은 전 거래일(12-01)이 대상이고, 그때의 최신 거래일이므로 12-02 자동 분석이 대신한다
+    ([INFRA-135]). 12-02 자동 분석보다 앞선 거래일 자동 분석은 대신하지 못한다."""
     from services.common_update_status_service import public_update_status
 
     after_close = _failed_manual_status(tradeDate=None)
     assert public_update_status(after_close, _CLOSING, _MODIFIED)["items"][1]["status"] == "done"
     before_close = _failed_manual_status(tradeDate=None, startTime="2026-12-02T15:10:00")
-    assert public_update_status(before_close, _CLOSING, _MODIFIED)["items"][1]["status"] == "error"
+    assert public_update_status(before_close, _CLOSING, _MODIFIED)["items"][1]["status"] == "done"
+    older = {**_CLOSING, "trade_date": "2026-11-30"}
+    assert public_update_status(before_close, older, _MODIFIED)["items"][1]["status"] == "error"
 
 
 @pytest.mark.parametrize("status_overrides, closing_overrides", [
@@ -1187,3 +1190,23 @@ def test_trade_date_is_recorded_for_the_owning_run_and_cleared_by_the_next_start
     assert record("2026-12-01", "another-run") == "2026-11-28"   # 다른 실행은 쓰지 못한다
     assert record("2026-12-01", None) == "2026-11-28"
     assert start()["tradeDate"] is None
+
+
+def test_public_status_retires_a_latest_run_failure_once_a_newer_day_closing_run_rebuilt_the_file():
+    """[INFRA-135] 2026-12-03 재현. 12-02 16:03 의 수동 실패가 12-03 장 마감 자동 분석이 성공한 뒤에도 남았다.
+    같은 거래일만 보았기 때문이다. 그때의 최신 거래일을 대상으로 한 수동 실행은, 뒤의 거래일 자동 분석이 파일을
+    다시 쓰면 지나간 실패다. 과거 날짜를 지정한 실행(11-28)은 그 날 자료를 아무도 다시 만들지 않으므로 남긴다."""
+    from services.common_update_status_service import public_update_status
+
+    closing = {"status": "success", "trade_date": "2026-12-03",
+               "started_at": "2026-12-03T16:10:00+09:00", "finished_at": "2026-12-03T16:18:00+09:00"}
+    modified = {name: _epoch("2026-12-03T16:11:00+09:00") for name in _MODIFIED}
+
+    latest = public_update_status(_failed_manual_status(), closing, modified)["items"]
+    assert [item["status"] for item in latest] == ["done", "done", "done", "done", "done", "error"]
+    assert public_update_status(_failed_manual_status(tradeDate=None), closing, modified)["items"][1]["status"] == "done"
+
+    past_target = _failed_manual_status(tradeDate="2026-11-28")
+    assert public_update_status(past_target, closing, modified)["items"][1]["status"] == "error"
+    older_closing = {**closing, "trade_date": "2026-12-01"}
+    assert public_update_status(_failed_manual_status(), older_closing, modified)["items"][1]["status"] == "error"

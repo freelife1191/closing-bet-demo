@@ -780,9 +780,11 @@ def public_closing_run(closing_run: Any) -> dict[str, Any] | None:
 
 
 def _closing_run_rebuilt_since(status: Any, closing_run: Any) -> float | None:
-    """수동 업데이트가 시작된 뒤 같은 거래일의 장 마감 자동 분석이 성공으로 끝났으면 그 분석의 시작 시각(epoch).
+    """수동 업데이트가 시작된 뒤 장 마감 자동 분석이 성공으로 끝났고 그 분석이 수동 실행의 대상을 대신하면 그 분석의
+    시작 시각(epoch). 아니거나 시각·거래일을 읽지 못하면 None 이다.
 
-    아니거나 시각·거래일을 읽지 못하면 None 이다.
+    대신하는 경우는 둘이다. 같은 거래일이거나, 수동 실행이 그때의 최신 거래일을 대상으로 했고 자동 분석이 그 뒤의
+    거래일을 만든 경우다([INFRA-135]). 과거 날짜를 지정한 실행은 같은 거래일일 때만 대신한다.
     """
     if not isinstance(status, dict) or not isinstance(closing_run, dict):
         return None
@@ -796,10 +798,14 @@ def _closing_run_rebuilt_since(status: Any, closing_run: Any) -> float | None:
                 (status, "startTime"), (closing_run, "started_at"), (closing_run, "finished_at"))))
         # shortcut: 대상 거래일을 저장하기 전의 기록(2026-12-02 까지)은 시작 시각의 실시간 기준일로 본다.
         # 과거 날짜를 지정한 실행이었다면 틀린다. 그 뒤의 실행은 run_background_update 가 tradeDate 를 저장한다
-        trade_date = status.get("tradeDate") or selection_trade_date(None, now=manual_start)
+        latest_at_start = selection_trade_date(None, now=manual_start)
+        trade_date = status.get("tradeDate") or latest_at_start
     except ValueError:
         return None
-    if closing_end <= manual_start or trade_date != closing_run.get("trade_date"):
+    closing_date = str(closing_run.get("trade_date") or "")
+    if closing_end <= manual_start or not (
+        closing_date == trade_date or (trade_date == latest_at_start and closing_date > trade_date)
+    ):
         return None
     return closing_start.timestamp()
 

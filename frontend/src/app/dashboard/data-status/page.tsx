@@ -246,6 +246,8 @@ export default function DataStatusPage() {
   const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState(false);
   const [updateItems, setUpdateItems] = useState<UpdateItem[]>([]);
+  // [INFRA-135] 실패 안내가 언제의 수동 실행인지 보여 준다. 시각이 없으면 오늘 실행의 실패로 읽혔다
+  const [updateStartTime, setUpdateStartTime] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<string>('');
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
   const pollInFlightRef = useRef(false);
@@ -330,6 +332,7 @@ export default function DataStatusPage() {
       } else {
         finishedItemsRef.current = 0;
         setUpdateItems(status.items ?? []);
+        setUpdateStartTime(status.startTime ?? null);
         setUpdateProgress('');
       }
 
@@ -850,7 +853,7 @@ export default function DataStatusPage() {
 
       {!updating && failedItems.length > 0 && (
         <p role="status" className="rounded-xl border border-red-500/25 bg-red-500/10 p-4 text-sm text-red-200">
-          최근 수동 업데이트 실패 항목 {failedItems.map(item => item.name).join(', ')}
+          최근 수동 업데이트{updateStartTime ? `(${updateStartTime.slice(0, 16).replace('T', ' ')})` : ''} 실패 항목 {failedItems.map(item => item.name).join(', ')}
         </p>
       )}
 

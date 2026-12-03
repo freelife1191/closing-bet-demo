@@ -40,7 +40,8 @@ it('자동 분석이 다시 만든 항목은 완료로 보이고 실패 안내�
   expect(await screen.findByText('수동 업데이트 실패 뒤 장 마감 자동 분석 이후로 갱신됐습니다.')).toBeInTheDocument();
   expect(screen.getAllByText('업데이트 완료')).toHaveLength(1);
   expect(screen.getAllByText('업데이트 실패')).toHaveLength(1);
-  const notice = screen.getByText(/최근 수동 업데이트 실패 항목/);
+  const notice = screen.getByText(/최근 수동 업데이트.*실패 항목/);
+  expect(notice.textContent).toContain('(2026-12-02 16:03)');  // [INFRA-135] 언제의 실행인지 보인다
   expect(notice.textContent).toContain('Market Gate');
   expect(notice.textContent).not.toContain('Institutional Trend');
 });

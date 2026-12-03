@@ -365,7 +365,10 @@ Next와 Flask는 같은 릴리스로 적용해야 합니다. 구형·신형 워�
    기록됩니다(`scheduler_runtime_status.json` 의 `closing_run`). `[INFRA-133]`부터 수동 업데이트가 실패한 뒤 **같은
    거래일의** 자동 분석이 성공으로 끝났고 그 분석이 항목의 자료 파일을 실제로 다시 썼으면(파일 수정 시각이 자동 분석
    시작 뒤), `/api/system/update-status` 응답이 그 항목(Daily Prices, Institutional Trend, VCP Signals, AI Analysis,
-   AI Jongga V2 중)을 완료로 싣고 `superseded_by` 를 붙입니다. 자동 분석은 AI 분석이 실패하거나 재시도에서 수급만
+   AI Jongga V2 중)을 완료로 싣고 `superseded_by` 를 붙입니다. `[INFRA-135]`부터 수동 실행이 그때의 최신 거래일을
+   대상으로 했다면 그 뒤 거래일의 자동 분석도 같은 조건(성공, 파일을 다시 씀)에서 그 실패를 대신합니다. 2026-12-03 에
+   12-02 16:03 의 수동 실패가 12-03 자동 분석 뒤에도 남았던 문제입니다. 과거 날짜를 지정한 실행은 같은 거래일만
+   대신합니다. 화면의 실패 안내에는 그 수동 실행의 시각을 붙입니다. 자동 분석은 AI 분석이 실패하거나 재시도에서 수급만
    다시 돌아도 성공으로 끝나므로 파일 수정 시각으로 확인합니다. 저장된 수동 실행 기록은 바꾸지 않으며, Market Gate 는
    자동 분석이 만들지 않으므로 그대로 둡니다. 수동 실행의 대상 거래일은 모든 수동 실행이 지나는
    `app/routes/common.py` 의 `run_background_update` 가 `tradeDate` 로 저장합니다(데이터 상태 화면,
