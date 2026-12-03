@@ -114,6 +114,22 @@ sqlite3 -readonly data/update_diagnostics.db \
 
 수급 실패 상태의 `coverage`에는 `kis_mode`, `kis_reason`, `kis_valid_rows`가 함께 실린다. 화면은 「KIS 보강: 비활성」과 Toss 중단 사유, 「당일 기준 충족, 5거래일 38종목 부족」을 나눠 표시한다. 스케줄러의 장 마감 체인과 VCP 단독 실행은 이 판정을 쓰지 않으며, 종전처럼 가격 수집이 실패하면 멈춘다.
 
+## 외부 접속 경로 (Cloudflare Tunnel)
+
+2026-12-03 부터 `close.highvalue.kr`(와 같은 호스트의 `n8n`·`code`)는 Cloudflare Tunnel 로 들어온다.
+브라우저 → Cloudflare → 터널(`cloudflared` 시스템 서비스, 설정 `/etc/cloudflared/config.yml`) → Caddy
+(`https://localhost:443`) → Next(3500)·Flask(5501) 순이다. Caddy 의 보안 헤더·압축·접근 로그는 그대로다.
+
+전환 이유: 공유기 포트 포워딩 경로에서 서버의 응답 패킷이 간헐적으로 사라져(Cloudflare 가 같은 연결 요청을 1초
+간격으로 최대 4회 재전송) 공개 주소 요청의 약 3분의 1이 2~30초 지연되거나 실패했고, 화면이 로딩에 멈췄다.
+서버 안에서는 모든 응답이 0.2초 안이었다. 터널은 서버가 바깥으로 연결을 열어 두므로 이 경로를 쓰지 않는다.
+전환 뒤 30회 측정에서 지연·실패 0건(최장 0.41초).
+
+- 접속이 느리거나 끊기면 먼저 `systemctl status cloudflared` 와 `sudo journalctl -u cloudflared` 를 본다.
+- Caddy 의 인증서 자동 갱신은 외부 검증 요청이 더는 Caddy 로 오지 않아 실패할 수 있다. 터널은 loopback 에서
+  인증서 검증을 하지 않으므로(`noTLSVerify`) 접속에는 영향이 없다.
+- 되돌리는 방법과 원래 원본 IP 는 운영 서버의 `~/.cloudflared/rollback-origin-ip.txt`(0600)에 있다.
+
 ## systemd 사용자 서비스로 운영하는 경우
 
 두 사용자 유닛이 사용하는 체크아웃에 최신 소스를 반영한 뒤 `./restart_prod.sh`를 실행합니다. 두 서비스를 중지하고 `scripts/sync_dependencies.sh`로 Python 가상환경과 Python·Node 의존성을 준비한 뒤 Next.js 운영 빌드를 생성합니다. 백엔드를 먼저 시작해 `/api/kr/market-gate` 응답을 확인한 뒤 프런트엔드를 시작합니다. 준비 확인에 쓰는 포트는 루트 `.env`의 `FLASK_PORT`, `FRONTEND_PORT`와 유닛 설정을 일치시켜야 합니다.
