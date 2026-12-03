@@ -159,7 +159,8 @@ def _normalize_scheduler_runtime_status(raw_status: Any) -> dict[str, Any]:
     if not isinstance(raw_status, dict):
         logger.error("스케줄러 실행 상태 파일 형식이 올바르지 않습니다.")
         raise ValueError("스케줄러 실행 상태 파일 형식 오류")
-    for key, expected_type in (("closing_run", dict), ("closing_blocked", dict), ("catchup_armed_date", str)):
+    for key, expected_type in (("closing_run", dict), ("last_successful_closing_run", dict),
+                               ("closing_blocked", dict), ("catchup_armed_date", str)):
         if key in raw_status and not isinstance(raw_status[key], expected_type):
             logger.error("스케줄러 실행 상태의 %s 형식이 올바르지 않습니다.", key)
             raise ValueError("스케줄러 실행 상태 파일 형식 오류")
@@ -171,6 +172,8 @@ def _normalize_scheduler_runtime_status(raw_status: Any) -> dict[str, Any]:
         base["updated_at"] = raw_status.get("updated_at")
         if isinstance(raw_status.get("closing_run"), dict):
             base["closing_run"] = dict(raw_status["closing_run"])
+        if isinstance(raw_status.get("last_successful_closing_run"), dict):
+            base["last_successful_closing_run"] = dict(raw_status["last_successful_closing_run"])
         if isinstance(raw_status.get("catchup_armed_date"), str):
             base["catchup_armed_date"] = raw_status["catchup_armed_date"]
         if isinstance(raw_status.get("closing_blocked"), dict):
@@ -206,6 +209,11 @@ def set_scheduler_runtime_status(
         if vcp_scheduling_running is not None:
             current["is_vcp_scheduling_running"] = bool(vcp_scheduling_running)
         if closing_run is not None:
+            # [INFRA-136] 다음 실행이 closing_run 을 덮어도 마지막 성공은 남긴다. 덮이기 전의 성공(이 변경 전에 끝난
+            # 실행 포함)과 지금 끝난 성공 모두 여기로 온다
+            for run in (current.get("closing_run"), closing_run):
+                if isinstance(run, dict) and run.get("status") == "success":
+                    current["last_successful_closing_run"] = dict(run)
             current["closing_run"] = dict(closing_run)
         if catchup_armed_date is not None:
             current["catchup_armed_date"] = catchup_armed_date
@@ -244,6 +252,8 @@ def reset_scheduler_runtime_status(*, data_dir: str = "data") -> dict[str, Any]:
             status["catchup_armed_date"] = raw["catchup_armed_date"]
         if isinstance(raw, dict) and isinstance(raw.get("closing_blocked"), dict):
             status["closing_blocked"] = dict(raw["closing_blocked"])
+        if isinstance(raw, dict) and isinstance(raw.get("last_successful_closing_run"), dict):
+            status["last_successful_closing_run"] = dict(raw["last_successful_closing_run"])
         if isinstance(raw, dict) and isinstance(raw.get("closing_run"), dict):
             status["closing_run"] = dict(raw["closing_run"])
             if status["closing_run"].get("status") == "running":

@@ -499,3 +499,29 @@ def test_update_status_route_marks_items_the_closing_run_rebuilt(monkeypatch, tm
         {"name": "Institutional Trend", "status": "done", "superseded_by": "closing_run"},
         {"name": "VCP Signals", "status": "error", "reason": "blocked_supply"},
     ]
+
+
+def test_update_status_route_uses_the_last_success_while_the_next_closing_run_runs(monkeypatch, tmp_path):
+    """[INFRA-136] 다음 날 자동 분석이 도는 동안에도 앞 성공이 대신한 수동 실패는 실패로 보이지 않는다."""
+    import datetime
+    import os
+
+    stored = {"isRunning": False, "startTime": "2026-12-02T16:03:24.353702", "tradeDate": "2026-12-02",
+              "items": [{"name": "Institutional Trend", "status": "error", "reason": "supply_provider_client_state"}]}
+    last_success = {"trade_date": "2026-12-02", "status": "success", "stage": "complete",
+                    "started_at": "2026-12-02T18:45:09+09:00", "finished_at": "2026-12-02T18:51:23+09:00"}
+    running = {"trade_date": "2026-12-03", "status": "running", "stage": "jongga",
+               "started_at": "2026-12-03T16:10:00+09:00"}
+    path = tmp_path / "supply.csv"
+    path.write_text("x", encoding="utf-8")
+    stamp = datetime.datetime.fromisoformat("2026-12-03T16:11:03+09:00").timestamp()
+    os.utime(path, (stamp, stamp))
+    monkeypatch.setattr(common_update_routes, "DATA_FILES_TO_CHECK", [{"name": "Institutional Trend", "path": str(path)}])
+    monkeypatch.setattr(common.route_context, "load_update_status", lambda deep_copy=True: stored)
+    monkeypatch.setattr(common_update_routes, "get_scheduler_runtime_status", lambda data_dir: {
+        "closing_run": running, "last_successful_closing_run": last_success, "is_data_scheduling_running": True})
+
+    payload = _create_client().get("/api/system/update-status").get_json()
+
+    assert payload["items"] == [{"name": "Institutional Trend", "status": "done", "superseded_by": "closing_run"}]
+    assert payload["closing_run"]["status"] == "running"   # 화면의 자동 분석 상태는 지금 실행을 보인다

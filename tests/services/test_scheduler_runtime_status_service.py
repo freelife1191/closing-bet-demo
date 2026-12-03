@@ -206,3 +206,27 @@ def test_reset_scheduler_runtime_status_rewrites_idle_status_even_if_owner_alive
     raw = json.loads(status_file.read_text(encoding="utf-8"))
     assert raw["updated_at"] != "old"
     assert "ownerPid" not in raw
+
+
+def test_last_successful_closing_run_survives_the_next_run_and_reset(tmp_path):
+    """[INFRA-136] 다음 자동 분석이 시작되면 closing_run 이 덮여 앞 성공 기록이 사라졌다. 그동안 데이터 상태 화면은
+    성공 기록이 없어 지난 수동 실패를 다시 보였다(2026-12-03 16:10~16:22). 마지막 성공을 따로 남긴다."""
+    directory = str(tmp_path)
+    success = {"trade_date": "2026-12-02", "status": "success", "stage": "complete",
+               "started_at": "2026-12-02T18:45:09+09:00", "finished_at": "2026-12-02T18:51:23+09:00"}
+    runtime_status_service.set_scheduler_runtime_status(data_dir=directory, closing_run=success)
+    running = {"trade_date": "2026-12-03", "status": "running", "stage": "prices"}
+    runtime_status_service.set_scheduler_runtime_status(data_dir=directory, closing_run=running)
+
+    status = runtime_status_service.get_scheduler_runtime_status(data_dir=directory)
+    assert status["closing_run"] == running and status["last_successful_closing_run"] == success
+
+    failed = {**running, "status": "failed", "failed_steps": ["supply"]}
+    runtime_status_service.set_scheduler_runtime_status(data_dir=directory, closing_run=failed)
+    runtime_status_service.reset_scheduler_runtime_status(data_dir=directory)
+    assert runtime_status_service.get_scheduler_runtime_status(
+        data_dir=directory)["last_successful_closing_run"] == success   # 실패와 재기동은 마지막 성공을 지우지 않는다
+
+    done = {**running, "status": "success", "stage": "complete"}
+    runtime_status_service.set_scheduler_runtime_status(data_dir=directory, closing_run=done)
+    assert runtime_status_service.get_scheduler_runtime_status(data_dir=directory)["last_successful_closing_run"] == done

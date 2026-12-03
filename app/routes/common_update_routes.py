@@ -124,8 +124,12 @@ def _register_update_control_routes(common_bp, ctx: CommonRouteContext) -> None:
                 scheduler_status = {}
                 scheduler_status_error = True
             # [INFRA-124] 허용한 필드만 새 객체로 복사한다. 워커 pid·서버 경로 같은 내부 값은 공개 응답에 싣지 않는다
+            closing = scheduler_status.get("closing_run") or {}
             status = public_update_status(
-                loaded_status, scheduler_status.get("closing_run"),
+                loaded_status,
+                # [INFRA-136] 지금 실행이 끝나지 않았거나 실패했으면 마지막 성공으로 판정한다
+                closing if closing.get("status") == "success"
+                else scheduler_status.get("last_successful_closing_run"),
                 {entry["name"]: os.path.getmtime(entry["path"]) for entry in DATA_FILES_TO_CHECK
                  if os.path.exists(entry["path"])},
             )
