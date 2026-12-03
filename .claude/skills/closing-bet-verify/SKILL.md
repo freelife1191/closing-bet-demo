@@ -55,12 +55,10 @@ exit 0 으로 앞선 실패를 덮지 않는다. mock 이 통과한 것은 live 
 `frontend/` 를 건드렸거나 기존 화면이 이번에 바꾼 API·인증·자료를 쓰면 두 관점을 모두 읽는다.
 어느 도구로 읽었는지가 아니라 두 관점을 다 확인했는지가 기준이다.
 
-브라우저 관점은 Claude Code 에서 gstack `browse`(`goto`, `wait --networkidle`, `snapshot -i`,
-`js`, `fill @eN`, `cookie name=value`, `console --clear`, `console --errors`, `network`, `screenshot`,
-`stop`), Codex 에서 agent-browser 다. 콘솔 오류를 판정하기 전에 `console --clear` 로 비우고
-`goto` 로 다시 연다. 비우지 않으면 HMR 중간 상태의 오류가 현재 코드의 오류처럼 보인다. 조작 전후 snapshot, 기대·실제 화면 값, 관련 요청의 URL·메서드·
+브라우저 관점은 Claude Code 와 Codex 모두 agent-browser 다(2026-12-03 gstack 제거). 콘솔 오류를 판정하기 전에
+콘솔을 비우고 그 화면을 다시 연다. 비우지 않으면 HMR 중간 상태의 오류가 현재 코드의 오류처럼 보인다. 조작 전후 snapshot, 기대·실제 화면 값, 관련 요청의 URL·메서드·
 상태, 스크린샷 경로, 콘솔 오류 판정을 남기고 스크린샷은 열어서 본다. `snapshot -i` 가 버튼의
-ref 를 못 찾으면 `js` 로 문구를 찾아 누른다. 챗봇 화면은 LLM 대역 없이는 아무 버튼도 누르지 않는다.
+ref 를 못 찾으면 `eval` 로 문구를 찾아 누른다. 챗봇 화면은 LLM 대역 없이는 아무 버튼도 누르지 않는다.
 
 프레임워크 관점은 격리 Next 에 아래를 보내 `data:` 줄을 읽는다. `get_errors` 는 브라우저가
 그 화면을 한 번 이상 열어야 값이 찬다.
