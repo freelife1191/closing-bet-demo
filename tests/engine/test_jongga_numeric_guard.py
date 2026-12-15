@@ -173,7 +173,7 @@ def test_marker_followed_by_colon_and_next_marker_is_a_number():
         validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs())
 
 
-@pytest.mark.parametrize('phrase', ['이 배터리 수요', '이 배정 물량', '이 배임 혐의', '이 배상 책임', '이 원유 가격', '이 원청 계약',
+@pytest.mark.parametrize('phrase', ['이 배터리 수요', '이 배임 혐의', '이 원유 가격', '이 원청 계약',
                                     '이 엔비디아 효과', '이 엔화 약세', '이 달러화 강세', '이 위안화 약세'])
 def test_more_plain_prose_passes(phrase):
     validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
@@ -187,3 +187,30 @@ def test_stock_name_under_evaluation_is_not_a_number():
 def test_error_names_the_stock():
     with pytest.raises(LLMResponseParseError, match='삼성전자'):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' 두 배'}},items=inputs())
+
+
+# [JONGGA-049] 재검토: 「배정도」「배상승」, 종목명 제거 경계, 띄어 쓴 통화명
+@pytest.mark.parametrize('phrase', ['거래량이 세 배정도 늘었습니다', '거래대금이 이 배정도 증가', '주가가 세 배상승했습니다'])
+def test_multiple_glued_to_following_word_is_a_number(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['거래대금 이 원삼성전자화', '거래대금세원 증가'])
+def test_name_removal_does_not_hide_figures(phrase):
+    items=[{'stock':{'stock_name':name,'current_price':5000,'trading_value':1_000_000_000},'supply':{}}
+           for name in (['세원'] if '세원' in phrase else ['삼성전자'])]
+    name=items[0]['stock']['stock_name']
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={name:{'reason':valid_reason()+' '+phrase}},items=items)
+
+
+@pytest.mark.parametrize('phrase', ['이 달러 강세는 수출주에 유리합니다', '이 위안 약세', '이 엔 약세'])
+def test_demonstrative_before_currency_passes(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['약오원 하락', '목표치오원', '평균칠점 수준'])
+def test_glued_single_numerals_outside_word_syllables_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
