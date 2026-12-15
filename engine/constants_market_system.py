@@ -85,6 +85,8 @@ class ScreeningConfig:
     SUPPLY_PROVISIONAL_INSTITUTION_RATIO: float = 0.87
     # 당일 수급이 아직 게시되지 않았거나 조회에 실패해 멈춘 장 마감 실행을 다시 시도하는 간격(분). 그날 자정까지만 반복한다
     SUPPLY_PENDING_RETRY_MINUTES: int = 30
+    # [JONGGA-048] 종가 AI 단계만 실패한 장 마감 실행을 종가베팅만 한 번 다시 돌리기까지의 대기(분)
+    JONGGA_RETRY_MINUTES: int = 30
     MARKETS: tuple = ("KOSPI", "KOSDAQ")
 
 

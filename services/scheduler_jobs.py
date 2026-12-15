@@ -179,7 +179,7 @@ def run_daily_closing_analysis(
                 set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "manual_running"})
                 logger.warning("[Scheduler] 수동 작업이 진행 중이어서 장 마감 실행을 보류합니다.")
                 return
-            if catchup and today_result_exists(now.date().isoformat()):
+            if catchup and today_result_exists(now.date().isoformat(), jongga_only=retry_steps == ["jongga"]):
                 set_scheduler_runtime_status(closing_blocked={"trade_date": now.date().isoformat(), "reason": "existing_result"})
                 logger.warning("[Scheduler] 당일 결과가 있어 보충 실행을 보류합니다.")
                 return
@@ -195,53 +195,61 @@ def run_daily_closing_analysis(
         shared_state.STOP_REQUESTED = False
     logger.info(">>> [Scheduler] 장 마감 정기 분석 시작")
     try:
-        record_stage("prices")
         init_data_functions = _load_init_data_functions()
+        vcp_ok = None
+        if retry_steps == ["jongga"]:
+            # [JONGGA-048] 수집과 VCP(AI) 는 첫 실행에서 끝났다. 같은 입력으로 종가베팅만 다시 돌린다
+            logger.info("[Scheduler] 종가베팅 단계만 다시 시도합니다.")
+            record_stage("quality")
+            input_quality = require_selection_inputs("data", now.date().isoformat())
+            closing_run["input_quality"] = input_quality.report_metadata()
+        else:
+            record_stage("prices")
 
-        prices_ok = True
-        if retry_steps != ["supply"]:
-            logger.info("[Scheduler] 일별 주가 데이터 수집...")
-            prices_ok = init_data_functions["create_daily_prices"]()
-        if prices_ok is False:
-            closing_run["failed_steps"].append("prices")
-            logger.error("[Scheduler] 일별 주가 데이터 수집 실패 감지")
+            prices_ok = True
+            if retry_steps != ["supply"]:
+                logger.info("[Scheduler] 일별 주가 데이터 수집...")
+                prices_ok = init_data_functions["create_daily_prices"]()
+            if prices_ok is False:
+                closing_run["failed_steps"].append("prices")
+                logger.error("[Scheduler] 일별 주가 데이터 수집 실패 감지")
 
-        record_stage("supply")
-        logger.info("[Scheduler] 기관/외인 수급 데이터 수집...")
-        with diagnostic_run(closing_run["started_at"]):
-            inst_ok = init_data_functions["create_institutional_trend"]()
-            supply_reason = supply_failure_reason()
-        if inst_ok is False:
-            closing_run["failed_steps"].append("supply")
-            # 미확정 대기인지 다른 실패인지에 따라 재시도 규칙이 달라진다(closing_input_retry_due)
-            closing_run["supply_reason"] = supply_reason
-            logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
+            record_stage("supply")
+            logger.info("[Scheduler] 기관/외인 수급 데이터 수집...")
+            with diagnostic_run(closing_run["started_at"]):
+                inst_ok = init_data_functions["create_institutional_trend"]()
+                supply_reason = supply_failure_reason()
+            if inst_ok is False:
+                closing_run["failed_steps"].append("supply")
+                # 미확정 대기인지 다른 실패인지에 따라 재시도 규칙이 달라진다(closing_input_retry_due)
+                closing_run["supply_reason"] = supply_reason
+                logger.error("[Scheduler] 기관/외인 수급 데이터 수집 실패 감지")
 
-        failed_inputs = [
-            name for name, result in (("일별 주가", prices_ok), ("기관/외인 수급", inst_ok))
-            if result is False
-        ]
-        if failed_inputs:
-            logger.error(
-                "[Scheduler] 장 마감 정기 분석 부분 실패: %s. 분석과 알림을 보류합니다.",
-                ", ".join(failed_inputs),
+            failed_inputs = [
+                name for name, result in (("일별 주가", prices_ok), ("기관/외인 수급", inst_ok))
+                if result is False
+            ]
+            if failed_inputs:
+                logger.error(
+                    "[Scheduler] 장 마감 정기 분석 부분 실패: %s. 분석과 알림을 보류합니다.",
+                    ", ".join(failed_inputs),
+                )
+                return
+
+            record_stage("quality")
+            input_quality = require_selection_inputs("data", now.date().isoformat())
+            closing_run["input_quality"] = input_quality.report_metadata()
+            record_stage("vcp")
+            set_scheduler_runtime_status(vcp_scheduling_running=True)
+            logger.info("[Scheduler] VCP 시그널 분석...")
+            vcp_ok = init_data_functions["create_signals_log"](
+                target_date=input_quality.trade_date, run_ai=True, eligible_tickers=input_quality.eligible_tickers,
+                input_quality=closing_run["input_quality"],
             )
-            return
-
-        record_stage("quality")
-        input_quality = require_selection_inputs("data", now.date().isoformat())
-        closing_run["input_quality"] = input_quality.report_metadata()
-        record_stage("vcp")
-        set_scheduler_runtime_status(vcp_scheduling_running=True)
-        logger.info("[Scheduler] VCP 시그널 분석...")
-        vcp_ok = init_data_functions["create_signals_log"](
-            target_date=input_quality.trade_date, run_ai=True, eligible_tickers=input_quality.eligible_tickers,
-            input_quality=closing_run["input_quality"],
-        )
-        if vcp_ok is False:
-            closing_run["failed_steps"].append("vcp")
-            logger.error("[Scheduler] VCP 시그널 분석 실패 감지")
-        set_scheduler_runtime_status(vcp_scheduling_running=False)
+            if vcp_ok is False:
+                closing_run["failed_steps"].append("vcp")
+                logger.error("[Scheduler] VCP 시그널 분석 실패 감지")
+            set_scheduler_runtime_status(vcp_scheduling_running=False)
 
         logger.info(">>> [Scheduler] Chaining: 데이터 수집·VCP 단계 처리 후 AI 종가베팅 분석 즉시 시작")
         record_stage("jongga")

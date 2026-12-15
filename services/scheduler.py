@@ -227,7 +227,7 @@ def _catch_up_closing(closing_time: str, *, now: datetime | None = None) -> None
         return
     if _manual_work_running():
         reason = "manual_running"
-    elif _today_result_exists(today):
+    elif _today_result_exists(today, jongga_only=retry_due and previous.get("failed_steps") == ["jongga"]):
         reason = "existing_result"
     else:
         reason = None

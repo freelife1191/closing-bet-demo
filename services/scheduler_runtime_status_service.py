@@ -64,6 +64,8 @@ def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
     [INFRA-128] KRX 당일 수급이 게시되지 않았거나 조회에 실패해(supply_source_pending) 멈췄으면 그날 안에서
     SUPPLY_PENDING_RETRY_MINUTES 간격으로 다시 시도한다. 그 재시도 뒤에 다른 사유로 실패하면 attempt 가 이미
     1 을 넘었으므로 더 시도하지 않는다. 자료를 받고도 실패한 실행을 저녁 내내 반복하지 않으려는 것이다.
+    [JONGGA-048] 종가 AI 단계만 실패했으면 JONGGA_RETRY_MINUTES 뒤 한 번만 종가베팅을 다시 돌린다. 실패 뒤 두 시간이
+    지났으면 돌리지 않는다. 늦은 재기동이 저녁 늦게 AI 분석과 알림을 시작하지 않게 한다.
     """
     steps = run.get("failed_steps")
     if (
@@ -71,7 +73,7 @@ def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
         or run.get("status") != "failed"
         or not isinstance(steps, list)
         or not steps
-        or any(step not in ("prices", "supply", "quality") for step in steps)
+        or (steps != ["jongga"] and any(step not in ("prices", "supply", "quality") for step in steps))
     ):
         return False
     try:
@@ -79,6 +81,9 @@ def closing_input_retry_due(run: dict[str, Any], now: datetime) -> bool:
         elapsed = now - finished
     except (ValueError, TypeError):
         return False
+    if steps == ["jongga"]:
+        return (run.get("attempt", 1) == 1
+                and timedelta(minutes=SCREENING.JONGGA_RETRY_MINUTES) <= elapsed <= timedelta(hours=2))
     if steps == ["supply"] and run.get("supply_reason") == "supply_source_pending":
         return elapsed >= timedelta(minutes=SCREENING.SUPPLY_PENDING_RETRY_MINUTES)
     return run.get("attempt", 1) == 1 and timedelta(minutes=10) <= elapsed <= timedelta(hours=1)
@@ -101,21 +106,22 @@ def manual_work_running(data_dir: str = "data") -> bool:
     return False
 
 
-def today_result_exists(today: str, data_dir: str = "data") -> bool:
+def today_result_exists(today: str, data_dir: str = "data", *, jongga_only: bool = False) -> bool:
+    """jongga_only 는 종가베팅만 다시 돌리는 재시도용이다. 이미 저장된 VCP 결과는 막는 이유가 아니다."""
     try:
         with result_publication_lock(data_dir):
-            return _today_result_exists(today, data_dir)
+            return _today_result_exists(today, data_dir, jongga_only)
     except (OSError, ValueError):
         # 이미 커밋됐는지 확인할 수 없으면 보충 분석과 알림을 다시 시작하지 않는다.
         logger.exception("저장된 결과를 확인할 수 없어 보충 실행을 보류합니다.")
         return True
 
 
-def _today_result_exists(today: str, data_dir: str) -> bool:
+def _today_result_exists(today: str, data_dir: str, jongga_only: bool = False) -> bool:
     daily_name = f"jongga_v2_results_{today.replace('-', '')}.json"
     if os.path.exists(os.path.join(data_dir, daily_name)):
         return True
-    for name in ("vcp_signals_latest.json", "jongga_v2_latest.json"):
+    for name in (("jongga_v2_latest.json",) if jongga_only else ("vcp_signals_latest.json", "jongga_v2_latest.json")):
         try:
             with open(os.path.join(data_dir, name), encoding="utf-8") as handle:
                 result = json.load(handle)
@@ -127,6 +133,8 @@ def _today_result_exists(today: str, data_dir: str) -> bool:
             continue
         except (OSError, ValueError):
             return True
+    if jongga_only:
+        return False
     try:
         with open(os.path.join(data_dir, "signals_log.csv"), encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)

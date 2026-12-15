@@ -134,7 +134,7 @@ def test_manual_retry_respects_arm_date_and_existing_result(monkeypatch, tmp_pat
     set_scheduler_runtime_status(catchup_armed_date='2026-12-01' if armed else '2026-11-30',
                                  closing_blocked={'trade_date': blocked_day, 'reason': 'manual_running'})
     monkeypatch.setattr(scheduler_module, '_manual_work_running', lambda: False)
-    monkeypatch.setattr(scheduler_module, '_today_result_exists', lambda _: has_result)
+    monkeypatch.setattr(scheduler_module, '_today_result_exists', lambda *_a, **_k: has_result)
     calls = []
     monkeypatch.setattr(scheduler_module, 'run_daily_closing_analysis', lambda **kwargs: calls.append(kwargs))
     scheduler_module._retry_manual_block(datetime(2026, 12, 1, 18, tzinfo=ZoneInfo('Asia/Seoul')), 0, 100)
@@ -662,3 +662,19 @@ def test_unchanged_catchup_block_does_not_rewrite_runtime_status(monkeypatch, tm
     scheduler_module._catch_up_closing("17:00", now=now)
     scheduler_module._catch_up_closing("17:00", now=now)
     assert writes == [{"closing_blocked": {"trade_date": day, "reason": "manual_running"}}]
+
+
+@pytest.mark.parametrize("elapsed,attempt,expected", [
+    (29, 1, False), (30, 1, True), (120, 1, True), (121, 1, False), (30, 2, False),
+])
+def test_jongga_only_failure_retry_window(elapsed, attempt, expected):
+    """[JONGGA-048] 종가 단계만 실패하면 30분~2시간 안에서 한 번만 다시 시도한다."""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from services.scheduler_runtime_status_service import closing_input_retry_due
+
+    finished = datetime(2026, 12, 1, 16, 14, tzinfo=ZoneInfo("Asia/Seoul"))
+    run = {"trade_date": "2026-12-01", "status": "failed", "failed_steps": ["jongga"], "attempt": attempt,
+           "finished_at": finished.isoformat()}
+    assert closing_input_retry_due(run, finished + timedelta(minutes=elapsed)) is expected
+    assert closing_input_retry_due({**run, "failed_steps": ["vcp", "jongga"]}, finished + timedelta(minutes=30)) is False
