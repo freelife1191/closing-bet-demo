@@ -254,7 +254,8 @@ class LLMAnalyzer:
                 items=items,
                 market_status=market_status,
             )
-            max_attempts = 1 if self.provider in {'claude', 'codex'} else 2
+            # Claude 는 유료 API 라 자동 재시도 0회다(tasks/ai-provider-integration-plan-2026-12-01.md). Codex 는 구독이라 한 번 고쳐 쓴다
+            max_attempts = 1 if self.provider == 'claude' else 2
             for attempt in range(1, max_attempts + 1):
                 response_content = await self._execute_llm_call(
                     prompt=prompt,
@@ -271,11 +272,11 @@ class LLMAnalyzer:
                     )
                     self._log_jongga_action_distribution(results)
                     return results
-                except LLMResponseParseError:
-                    logger.warning("종가 응답 검증 실패 (시도 %s/%s)", attempt, max_attempts)
+                except LLMResponseParseError as error:
+                    logger.warning("종가 응답 검증 실패 (시도 %s/%s): %s", attempt, max_attempts, error)
                     if attempt == max_attempts:
                         raise
-                    prompt += "\n재작성: 모든 종목을 빠짐없이 반환하고 reason에는 ①~⑤ 외 숫자·금액·가격·배수·퍼센트 표현을 쓰지 마세요. 제품명 숫자도 생략하세요."
+                    prompt += f"\n재작성 사유: {error}\n재작성: 모든 종목을 빠짐없이 반환하고 reason에는 ①~⑤ 외 숫자·금액·가격·배수·퍼센트 표현을 쓰지 마세요. 제품명 숫자도 생략하세요."
         except LLMResponseParseError as error:
             logger.error("종가 응답 검증 실패: %s", error)
             raise

@@ -118,10 +118,25 @@ __all__ = [
 ]
 
 
+# 단위 뒤 부정 전방탐색은 「추세 점검」「이 배경」「일원화」 같은 단어를 수량으로 보지 않게 한다
 _KOREAN_QUANTITY = re.compile(
-    r"(?:[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
-    r"\s*[십백천만억조]*\s*(?:원|달러|유로|엔|위안|퍼센트|배|점)"
+    r"(?P<num>[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
+    r"\s*[십백천만억조]*\s*(?:원(?![화인자전래칙가리천산활료격금])|달러|유로|엔(?![진터])|위안|퍼센트"
+    r"|배(?![경치당열분제려출송])|점(?![차검진유포심등령]))"
 )
+# 홀로 쓰인 「이」「일」은 지시어(이 점)·명사(일원)로 쓰인다. 모델이 수치를 쓰면 대개 아라비아 숫자라 위에서 걸린다
+_AMBIGUOUS_NUMERALS = {"이", "일"}
+
+
+def _unverified_number(prose: str) -> Optional[str]:
+    """설명에 섞인 수치 표현의 첫 조각. 없으면 None."""
+    for char in prose:
+        if char.isnumeric() or char in "%％₩￦":
+            return char
+    for match in _KOREAN_QUANTITY.finditer(prose):
+        if match.group("num") not in _AMBIGUOUS_NUMERALS:
+            return match.group(0)
+    return None
 
 
 def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict]) -> Dict[str, Dict]:
@@ -141,12 +156,11 @@ def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict]) -> D
         if ([part[0] for part in sections] != list("①②③④⑤")
                 or len(reason) < 350 or any(len(part[2].strip()) < 60 for part in sections)):
             raise LLMResponseParseError("", "종가 설명의 필수 섹션/내용이 불완전함")
-        prose = re.sub(
-            r"[①②③④⑤](?=\s*(?:뉴스|거래|수급|리스크|위험|매매|전략)[^:：\n]{0,24}[:：])", "", reason,
-        )
-        if (any(char.isnumeric() for char in prose) or any(char in prose for char in "%％₩￦")
-                or _KOREAN_QUANTITY.search(prose)):
-            raise LLMResponseParseError("", "정성 설명에 검증되지 않은 수치가 포함됨")
+        # 위 섹션 판정과 같은 기준으로 제목 앞 마커만 지운다. 제목 없이 쓴 ③ 등은 수치로 남는다
+        prose = re.sub(r"[①②③④⑤](?=\s*[^:：\n①②③④⑤]{1,24}[:：])", "", reason)
+        fragment = _unverified_number(prose)
+        if fragment:
+            raise LLMResponseParseError("", f"정성 설명에 검증되지 않은 수치가 포함됨: '{fragment}'")
         item = expected[name]
         _, _, price, _, trading = extract_stock_info(item["stock"])
         facts = (

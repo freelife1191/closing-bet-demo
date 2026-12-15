@@ -91,3 +91,46 @@ def test_missing_client_stops_actual_screener_before_save(monkeypatch):
     monkeypatch.setattr(module,'save_result_to_json',save)
     with pytest.raises(LLMResponseParseError):asyncio.run(module.run_screener(target_date='2026-09-21'))
     save.assert_not_called()
+
+
+# [JONGGA-045] 2026-12-07·12-15 정기 실행이 수치 없는 평범한 문장 때문에 중단됐다
+@pytest.mark.parametrize('phrase', ['이 점을 고려하면 신중해야 합니다', '이 배경에는 정책 기대가 있습니다', '매수세 점차 강화',
+                                    '추세 점검이 필요합니다', '수급 개선의 이점이 있습니다', '공급망 일원화 흐름', '업계의 일원으로서 입지'])
+def test_plain_korean_prose_is_not_a_number(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+def test_section_marker_before_any_header_is_not_a_number():
+    reason=valid_reason().replace('③ 수급 동향','③ 외국인/기관 수급').replace('④ 리스크 요인','④ 주요 위험')
+    validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs())
+
+
+def test_codex_rewrites_once_with_the_failure_reason(monkeypatch):
+    import asyncio,json
+    from engine.llm_analyzer import LLMAnalyzer
+    a=LLMAnalyzer.__new__(LLMAnalyzer)
+    a.provider='codex';a._client=object();a._retry_strategy=None
+    a._client_init_attempted=True;a._api_key_source='test';a._last_loaded_key='test';a._missing_key_warned=False
+    responses=iter([valid_reason()+' 4분기 실적',valid_reason()])
+    calls=[]
+    async def fake_execute(prompt,timeout):
+        calls.append(prompt)
+        return json.dumps([{'name':'삼성전자','reason':next(responses),'action':'HOLD','score':1,'confidence':70}])
+    monkeypatch.setattr(a,'_execute_llm_call',fake_execute)
+    result=asyncio.run(a.analyze_news_batch_jongga(inputs()))
+    assert len(calls)==2 and "'4'" in calls[1] and '[원자료 수치]' in result['삼성전자']['reason']
+
+
+def test_claude_still_gets_a_single_attempt(monkeypatch):
+    import asyncio,json
+    from engine.llm_analyzer import LLMAnalyzer
+    a=LLMAnalyzer.__new__(LLMAnalyzer)
+    a.provider='claude';a._client=object();a._retry_strategy=None
+    a._client_init_attempted=True;a._api_key_source='test';a._last_loaded_key='test';a._missing_key_warned=False
+    calls=[]
+    async def bad(prompt,timeout):
+        calls.append(prompt)
+        return json.dumps([{'name':'삼성전자','reason':'손절 300000원'}])
+    monkeypatch.setattr(a,'_execute_llm_call',bad)
+    with pytest.raises(LLMResponseParseError):asyncio.run(a.analyze_news_batch_jongga(inputs()))
+    assert len(calls)==1
