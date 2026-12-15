@@ -126,7 +126,10 @@ _KOREAN_QUANTITY = re.compile(
 _GLUED_WORD_NUMERALS = set("이사구일한수")
 # 이 말에 붙은 숫자는 단어가 아니라 수량이다(약이원, 평균구점, 목표치일원)
 _QUANTITY_PREFIXES = ("약", "평균", "목표치", "목표", "최대", "최소", "최고", "최저", "주당", "대략", "불과", "무려", "고작",
-                      "총", "단가", "종가", "시가", "고가", "저가", "현재가", "목표가", "손절가")
+                      "총", "단가", "종가", "시가", "고가", "저가", "현재가", "목표가", "손절가", "평가", "대비", "기준가",
+                      "주가", "매력도")
+# 점수 문맥에서도 단어인 -점 단어
+_CLEAR_POINT_WORDS = ("시사점", "차이점", "유사점", "특이점", "상이점", "제한점", "상한점", "하한점")
 # 붙여 쓰면 단어인 조합(이점·오점·만점·일원·사원…). 점(點) 조합은 점수 문맥이면 점수다
 _WORD_FORMS = {("이", "점"), ("일", "원"), ("사", "원"), ("영", "원"), ("공", "원"), ("구", "원"), ("수", "원"),
                ("만", "점"), ("오", "점")}
@@ -138,7 +141,8 @@ _UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계유청�
 _UNIT_QUANTITY_TAILS = {"배": ("정도", "상승", "상향", "상당"), "점": ("차이",), "원": ("가량",)}
 # 띄어 쓴 「이 점」 뒤에 이 말이 오면 점수다(이 점 상향)
 _POINT_QUANTITY_WORDS = ("상향", "하향", "상승", "하락", "차이", "차로", "높", "낮", "추가", "증가", "감소", "이상", "이하",
-                         "미만", "수준", "정도", "가량", "내외", "만점")
+                         "미만", "수준", "정도", "가량", "내외", "만점", "올랐", "오르", "오른", "내려", "내렸", "떨어",
+                         "받았", "받은", "받을", "받고", "뒤지", "뒤진")
 # 이 말 뒤의 점(點)은 단어가 아니라 점수다(점수는 이점, 총점은 오점). 신용점수는 점수 평가가 아니다
 _SCORE_CONTEXT = re.compile(r"(?:(?<!신용)점수|총점|득점|배점|평점)[^.。!?\n]{0,12}$")
 # 지시어 「이 달러」 뒤에 오는 말. 「이 달러 수준」은 금액이다
@@ -152,9 +156,11 @@ def _is_word(prose: str, match: re.Match) -> bool:
         return False
     head = prose[:match.start()]
     rest = prose[match.end():]
+    glued_word = re.search(r"[가-힣]+$", head)
+    if glued_word and not gap and (glued_word.group(0)[-1] + num + unit) in _CLEAR_POINT_WORDS:
+        return True
     if unit == "점" and _SCORE_CONTEXT.search(head):
         return False
-    glued_word = re.search(r"[가-힣]+$", head)
     if glued_word and not gap and unit in ("원", "점") and num in _GLUED_WORD_NUMERALS:
         return not glued_word.group(0).endswith(_QUANTITY_PREFIXES)  # 차이점·연구원은 단어, 약이원은 수량
     if not glued_word and (num, unit) in _WORD_FORMS and not gap:

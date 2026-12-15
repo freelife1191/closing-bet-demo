@@ -249,3 +249,16 @@ def test_fourth_review_prose_passes(phrase):
 def test_fourth_review_figures_are_numbers(phrase):
     with pytest.raises(LLMResponseParseError):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-051] 5차 검토 마무리
+@pytest.mark.parametrize('phrase', ['평가 결과 이 점 올랐습니다', '평가에서 이 점 받았습니다', '평가구점 수준', '투자매력도사점',
+                                    '전일대비일원 하락', '주가이원 차이', '기준가이원'])
+def test_fifth_review_figures_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['총점 관리 측면의 시사점', '점수보다 중요한 차이점은 수급입니다', '이 점 받아들여야 합니다'])
+def test_fifth_review_prose_passes(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
