@@ -134,3 +134,11 @@ def test_claude_still_gets_a_single_attempt(monkeypatch):
     monkeypatch.setattr(a,'_execute_llm_call',bad)
     with pytest.raises(LLMResponseParseError):asyncio.run(a.analyze_news_batch_jongga(inputs()))
     assert len(calls)==1
+
+
+# [JONGGA-046] 「이」「일」은 지시어·명사로 쓰이는 조합(이 점, 이점, 붙여 쓴 일원)만 예외다. 나머지 단위와는 수량이다
+@pytest.mark.parametrize('phrase', ['수익률은 이 퍼센트 수준', '손절은 일 원 아래', '일 달러 선', '외인 매수가 이 배',
+                                    '이 원 차이', '일 점 차이', '이점 오 점'])
+def test_standalone_i_and_il_with_other_units_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())

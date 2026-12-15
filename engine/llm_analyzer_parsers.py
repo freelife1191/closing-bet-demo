@@ -121,11 +121,11 @@ __all__ = [
 # 단위 뒤 부정 전방탐색은 「추세 점검」「이 배경」「일원화」 같은 단어를 수량으로 보지 않게 한다
 _KOREAN_QUANTITY = re.compile(
     r"(?P<num>[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
-    r"\s*[십백천만억조]*\s*(?:원(?![화인자전래칙가리천산활료격금])|달러|유로|엔(?![진터])|위안|퍼센트"
+    r"(?P<gap>\s*[십백천만억조]*\s*)(?P<unit>원(?![화인자전래칙가리천산활료격금])|달러|유로|엔(?![진터])|위안|퍼센트"
     r"|배(?![경치당열분제려출송])|점(?![차검진유포심등령]))"
 )
-# 홀로 쓰인 「이」「일」은 지시어(이 점)·명사(일원)로 쓰인다. 모델이 수치를 쓰면 대개 아라비아 숫자라 위에서 걸린다
-_AMBIGUOUS_NUMERALS = {"이", "일"}
+# 수량이 아니라 단어인 조합: 「이 점」「이점」(지시어·장점), 붙여 쓴 「일원」(구성원). 그 밖의 「이」「일」+단위는 수량이다
+_WORD_NOT_QUANTITY = {("이", "점", True), ("이", "점", False), ("일", "원", False)}
 
 
 def _unverified_number(prose: str) -> Optional[str]:
@@ -134,7 +134,8 @@ def _unverified_number(prose: str) -> Optional[str]:
         if char.isnumeric() or char in "%％₩￦":
             return char
     for match in _KOREAN_QUANTITY.finditer(prose):
-        if match.group("num") not in _AMBIGUOUS_NUMERALS:
+        gap = match.group("gap")
+        if gap.strip() or (match.group("num"), match.group("unit"), bool(gap)) not in _WORD_NOT_QUANTITY:
             return match.group(0)
     return None
 
