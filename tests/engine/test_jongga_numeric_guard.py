@@ -234,3 +234,18 @@ def test_remaining_limits_are_numbers(phrase):
                                     '실적의 오점', '오점을 남겼습니다', '이점이 있습니다', '경쟁 우위의 이점.'])
 def test_remaining_limits_prose_passes(phrase):
     validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-050] 4차 검토: 붙은 숫자는 앞말이 수량을 알릴 때만 수량, 흔한 -점 단어 통과
+@pytest.mark.parametrize('phrase', ['공통점과 차이점을 살펴봅니다', '경쟁사와의 유사점', '특이점은 없습니다', '감사원 감사 결과가 변수입니다',
+                                    '원가 이점 확대가 기대됩니다', '규모의 경제 이점 부각', '이 점 참고하시기 바랍니다',
+                                    '이 점 유념해야 합니다', '신용점수 개선의 이점이 있습니다', '이 원달러 환율', '이 엔저 흐름',
+                                    '실적에 오점 없이'])
+def test_fourth_review_prose_passes(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['일 점차이 접전', '삼 원가량 하락', '평점은 이점', '이 점 차이', '이 점 수준'])
+def test_fourth_review_figures_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())

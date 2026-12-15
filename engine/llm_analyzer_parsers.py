@@ -122,21 +122,25 @@ _KOREAN_QUANTITY = re.compile(
     r"(?P<num>[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
     r"(?P<gap>\s*[십백천만억조]*\s*)(?P<unit>원|달러|유로|엔|위안|퍼센트|배|점)"
 )
-# 숫자 글자가 앞 글자에 붙어 이루는 단어. 목록 밖에서 붙어 있는 숫자는 수량이다(약이원, 평균구점)
-_GLUED_WORDS = {"연구원", "회사원", "시사점", "제한점", "상한점", "하한점"}
-# 붙여 쓰면 단어인 조합(이점·일원·사원·만점·오점…). 점(點) 조합은 아래 조사·점수 문맥 규칙을 함께 본다
+# 앞 단어에 붙어 -원·-점 단어를 이루는 숫자 글자(연구원·회사원·차이점·유사점·제한점·동일점)
+_GLUED_WORD_NUMERALS = set("이사구일한수")
+# 이 말에 붙은 숫자는 단어가 아니라 수량이다(약이원, 평균구점, 목표치일원)
+_QUANTITY_PREFIXES = ("약", "평균", "목표치", "목표", "최대", "최소", "최고", "최저", "주당", "대략", "불과", "무려", "고작",
+                      "총", "단가", "종가", "시가", "고가", "저가", "현재가", "목표가", "손절가")
+# 붙여 쓰면 단어인 조합(이점·오점·만점·일원·사원…). 점(點) 조합은 점수 문맥이면 점수다
 _WORD_FORMS = {("이", "점"), ("일", "원"), ("사", "원"), ("영", "원"), ("공", "원"), ("구", "원"), ("수", "원"),
                ("만", "점"), ("오", "점")}
 # 단어로도 쓰이는 숫자 글자가 단위 뒤 글자와 이어 단어가 되는 경우(이 배경·일원화·증가세 점차·삼원계·이 배정)
 _WORD_NUMERALS = {"이", "일", "세", "삼"}
-_UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계유청", "엔": "진터비화", "배": "경치당열분제려출송터임정상",
+_UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계유청달", "엔": "진터비화저", "배": "경치당열분제려출송터임정상",
                     "점": "차검진유포심등령", "달러": "화", "위안": "화"}
-# 단위 뒤에 이어져도 수량인 말(세 배정도, 세 배상승)
-_UNIT_QUANTITY_TAILS = {"배": ("정도", "상승", "상향", "상당")}
-# 점(點) 단어 뒤에 와야 하는 조사. 「이 점 상향」처럼 조사 없이 이어지면 점수다
-_POINT_JOSA = tuple("을를이가은는에도과와만으의")
-# 이 말 뒤의 점(點)은 단어가 아니라 점수다(점수는 이점, 총점은 오점)
-_SCORE_CONTEXT = re.compile(r"(?:점수|총점|득점|배점)[^.。!?\n]{0,12}$")
+# 단위 뒤에 이어져도 수량인 말(세 배정도, 세 배상승, 일 점차이, 삼 원가량)
+_UNIT_QUANTITY_TAILS = {"배": ("정도", "상승", "상향", "상당"), "점": ("차이",), "원": ("가량",)}
+# 띄어 쓴 「이 점」 뒤에 이 말이 오면 점수다(이 점 상향)
+_POINT_QUANTITY_WORDS = ("상향", "하향", "상승", "하락", "차이", "차로", "높", "낮", "추가", "증가", "감소", "이상", "이하",
+                         "미만", "수준", "정도", "가량", "내외", "만점")
+# 이 말 뒤의 점(點)은 단어가 아니라 점수다(점수는 이점, 총점은 오점). 신용점수는 점수 평가가 아니다
+_SCORE_CONTEXT = re.compile(r"(?:(?<!신용)점수|총점|득점|배점|평점)[^.。!?\n]{0,12}$")
 # 지시어 「이 달러」 뒤에 오는 말. 「이 달러 수준」은 금액이다
 _CURRENCY_TOPICS = ("강세", "약세", "환율", "가치", "흐름")
 
@@ -146,18 +150,17 @@ def _is_word(prose: str, match: re.Match) -> bool:
     num, gap, unit = match.group("num"), match.group("gap"), match.group("unit")
     if len(num) != 1 or gap.strip():
         return False
-    before = prose[match.start() - 1] if match.start() else ""
+    head = prose[:match.start()]
     rest = prose[match.end():]
-    if not gap and before + num + unit in _GLUED_WORDS:
-        return True
-    if unit == "점" and _SCORE_CONTEXT.search(prose[:match.start()]):
+    if unit == "점" and _SCORE_CONTEXT.search(head):
         return False
-    standalone = not "가" <= before <= "힣"  # 앞 단어에 붙은 숫자는 목록 밖이면 수량이다(약이원, 약구원)
-    if standalone and (num, unit) in _WORD_FORMS and not gap:
-        # 이점·오점은 조사나 문장 끝이 뒤따라야 단어다
-        return unit != "점" or not rest or rest.startswith(_POINT_JOSA) or not "가" <= rest[0] <= "힣" and rest[0] != " "
-    if standalone and num == "이" and gap and (
-            (unit == "점" and rest.startswith(_POINT_JOSA))  # 지시어: 이 점을, 이 점에서
+    glued_word = re.search(r"[가-힣]+$", head)
+    if glued_word and not gap and unit in ("원", "점") and num in _GLUED_WORD_NUMERALS:
+        return not glued_word.group(0).endswith(_QUANTITY_PREFIXES)  # 차이점·연구원은 단어, 약이원은 수량
+    if not glued_word and (num, unit) in _WORD_FORMS and not gap:
+        return True
+    if not glued_word and num == "이" and gap and (
+            (unit == "점" and not rest.lstrip().startswith(_POINT_QUANTITY_WORDS))  # 지시어: 이 점을, 이 점 참고
             or (unit in ("달러", "위안", "엔") and rest.lstrip().startswith(_CURRENCY_TOPICS))):  # 이 달러 강세
         return True
     # 단위 뒤 글자로 단어가 되는 경우는 붙어 있어도 단어다(매수세 점차, 추세 점검)
