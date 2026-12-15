@@ -147,7 +147,7 @@ def test_standalone_i_and_il_with_other_units_are_numbers(phrase):
 # [JONGGA-047] 단어 안의 한 글자(연구원·시사점)와 정해 둔 단어는 수량이 아니다. 확실한 숫자 뒤 단어는 수량이다
 @pytest.mark.parametrize('phrase', ['주요 시사점을 살펴봅니다', '증권사 연구원 의견', '평범한 회사원', '분석의 제한점',
                                     '증가세 점차 확대', '삼원계 배터리 수요', '영원한 호재는 없습니다', '신입 사원 채용',
-                                    '실적의 오점', '구원투수 역할', '수원 공장 증설'])
+                                    '구원투수 역할', '수원 공장 증설'])
 def test_words_containing_numeral_syllables_pass(phrase):
     validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
 
@@ -156,3 +156,34 @@ def test_words_containing_numeral_syllables_pass(phrase):
 def test_clear_numerals_before_word_like_units_are_numbers(phrase):
     with pytest.raises(LLMResponseParseError):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-049] 독립 검토: 앞 단어에 붙여 쓴 수치, 콜론 뒤 마커, 남은 오판
+@pytest.mark.parametrize('phrase', ['거래대금세배 증가', '거래대금열배 증가', '전일보다삼배 늘었습니다', '약오배 수준', '약십배 수준',
+                                    '최대백배', '주당천원 배당', '약만원 하락', '약칠퍼센트 상승', '목표치오퍼센트', '점수는 오점',
+                                    '점수는오점', '외국인 매수 ③배:'])
+def test_glued_figures_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+def test_marker_followed_by_colon_and_next_marker_is_a_number():
+    reason=valid_reason().replace('③ 수급 동향','거래량 ②배:③ 수급 동향')
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['이 배터리 수요', '이 배정 물량', '이 배임 혐의', '이 배상 책임', '이 원유 가격', '이 원청 계약',
+                                    '이 엔비디아 효과', '이 엔화 약세', '이 달러화 강세', '이 위안화 약세'])
+def test_more_plain_prose_passes(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+def test_stock_name_under_evaluation_is_not_a_number():
+    items=[{'stock':{'stock_name':'삼원강재','current_price':5000,'trading_value':1_000_000_000},'supply':{}}]
+    validate_jongga_results(results={'삼원강재':{'reason':valid_reason()+' 삼원강재의 수주'}},items=items)
+
+
+def test_error_names_the_stock():
+    with pytest.raises(LLMResponseParseError, match='삼성전자'):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' 두 배'}},items=inputs())

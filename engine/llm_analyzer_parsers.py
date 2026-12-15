@@ -126,13 +126,16 @@ _KOREAN_QUANTITY = re.compile(
 _JOSA = set("은는이가을를의에도과와로만서")
 # 숫자로만 쓰이는 고유어. 앞 글자에 붙어 있어도 수량이다(거래대금두배)
 _NATIVE_ONLY = {"두", "네"}
-# 붙여 쓰면 단어인 조합(이점·일원·사원·오점·만점…). 띄어 쓴 「이 점」은 지시어다
+# 붙여 쓰면 단어인 조합(이점·일원·사원·만점…). 띄어 쓴 「이 점」은 지시어다. 「오점」은 「점수는오점」과 구별할 수 없어 넣지 않는다
 _WORD_FORMS = {("이", "점"), ("일", "원"), ("사", "원"), ("영", "원"), ("공", "원"), ("구", "원"), ("수", "원"),
-               ("오", "점"), ("만", "점")}
+               ("만", "점")}
+# 단어 안의 한 글자로 볼 수 있는 단위. 배·퍼센트 등은 앞 단어에 붙어도 수량이다(거래대금세배, 약칠퍼센트)
+_WORD_INTERNAL_UNITS = {"원", "점"}
+_MAGNITUDES = set("십백천만억조")
 # 단어로도 쓰이는 숫자 글자가 단위 뒤 글자와 이어 단어가 되는 경우(이 배경·일원화·증가세 점차·삼원계)
 _WORD_NUMERALS = {"이", "일", "세", "삼"}
-_UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계", "엔": "진터", "배": "경치당열분제려출송",
-                    "점": "차검진유포심등령"}
+_UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계유청", "엔": "진터비화", "배": "경치당열분제려출송터정임상",
+                    "점": "차검진유포심등령", "달러": "화", "위안": "화"}
 
 
 def _is_word(prose: str, match: re.Match) -> bool:
@@ -142,7 +145,8 @@ def _is_word(prose: str, match: re.Match) -> bool:
         return False
     before = prose[match.start() - 1] if match.start() else ""
     after = prose[match.end()] if match.end() < len(prose) else ""
-    if "가" <= before <= "힣" and before not in _JOSA and num not in _NATIVE_ONLY:
+    if ("가" <= before <= "힣" and before not in _JOSA and num not in _NATIVE_ONLY
+            and unit in _WORD_INTERNAL_UNITS and num not in _MAGNITUDES):
         return True  # 단어 안의 한 글자: 연구원, 시사점, 매수세 점차, 제한점
     if (num, unit) in _WORD_FORMS and (not gap or (num, unit) == ("이", "점")):
         return True
@@ -178,10 +182,12 @@ def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict]) -> D
                 or len(reason) < 350 or any(len(part[2].strip()) < 60 for part in sections)):
             raise LLMResponseParseError("", "종가 설명의 필수 섹션/내용이 불완전함")
         # 위 섹션 판정과 같은 기준으로 제목 앞 마커만 지운다. 제목 없이 쓴 ③ 등은 수치로 남는다
-        prose = re.sub(r"[①②③④⑤](?=\s*[^:：\n①②③④⑤]{1,24}[:：])", "", reason)
-        fragment = _unverified_number(prose)
+        # 콜론 뒤 본문까지 요구한다. 「③배:」 바로 뒤가 다음 마커나 끝이면 마커가 아니라 수치다
+        prose = re.sub(r"[①②③④⑤](?=\s*[^:：\n①②③④⑤]{1,24}[:：][^①②③④⑤])", "", reason)
+        # 평가 중인 종목명(삼원강재·세원정공)은 수치가 아니다
+        fragment = _unverified_number(prose.replace(name, ""))
         if fragment:
-            raise LLMResponseParseError("", f"정성 설명에 검증되지 않은 수치가 포함됨: '{fragment}'")
+            raise LLMResponseParseError("", f"정성 설명에 검증되지 않은 수치가 포함됨: '{fragment}' ({name})")
         item = expected[name]
         _, _, price, _, trading = extract_stock_info(item["stock"])
         facts = (
