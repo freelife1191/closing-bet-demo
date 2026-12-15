@@ -214,3 +214,9 @@ def test_demonstrative_before_currency_passes(phrase):
 def test_glued_single_numerals_outside_word_syllables_are_numbers(phrase):
     with pytest.raises(LLMResponseParseError):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['약이원 하락', '약일점 차이', '평균구점 수준', '총점사점', '약구원 차이', '목표치일원'])
+def test_glued_numerals_outside_listed_words_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())

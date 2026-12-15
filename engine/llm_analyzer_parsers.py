@@ -122,15 +122,11 @@ _KOREAN_QUANTITY = re.compile(
     r"(?P<num>[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
     r"(?P<gap>\s*[십백천만억조]*\s*)(?P<unit>원|달러|유로|엔|위안|퍼센트|배|점)"
 )
-# 숫자 글자 뒤에 붙으면 조사가 되는 글자. 이 글자 뒤의 숫자(수급은두배)는 단어의 일부로 보지 않는다
-_JOSA = set("은는이가을를의에도과와로만서")
-# 앞 글자에 붙어 단어를 이루는 숫자 글자(연구원·회사원·시사점·제한점·동일원·수원). 그 밖의 글자는 붙어 있어도 수량이다(약오원)
-_WORD_INTERNAL_NUMERALS = set("구사한일이수")
+# 숫자 글자가 앞 글자에 붙어 이루는 단어. 목록 밖에서 붙어 있는 숫자는 수량이다(약이원, 평균구점)
+_GLUED_WORDS = {"연구원", "회사원", "시사점", "제한점", "상한점", "하한점"}
 # 붙여 쓰면 단어인 조합(이점·일원·사원·만점…). 띄어 쓴 「이 점」은 지시어다. 「오점」은 「점수는오점」과 구별할 수 없어 넣지 않는다
 _WORD_FORMS = {("이", "점"), ("일", "원"), ("사", "원"), ("영", "원"), ("공", "원"), ("구", "원"), ("수", "원"),
                ("만", "점")}
-# 단어 안의 한 글자로 볼 수 있는 단위. 배·퍼센트 등은 앞 단어에 붙어도 수량이다(거래대금세배, 약칠퍼센트)
-_WORD_INTERNAL_UNITS = {"원", "점"}
 # 단어로도 쓰이는 숫자 글자가 단위 뒤 글자와 이어 단어가 되는 경우(이 배경·일원화·증가세 점차·삼원계)
 _WORD_NUMERALS = {"이", "일", "세", "삼"}
 _UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계유청", "엔": "진터비화", "배": "경치당열분제려출송터임",
@@ -144,13 +140,14 @@ def _is_word(prose: str, match: re.Match) -> bool:
         return False
     before = prose[match.start() - 1] if match.start() else ""
     after = prose[match.end()] if match.end() < len(prose) else ""
-    if ("가" <= before <= "힣" and before not in _JOSA and num in _WORD_INTERNAL_NUMERALS
-            and unit in _WORD_INTERNAL_UNITS):
-        return True  # 단어 안의 한 글자: 연구원, 시사점, 매수세 점차, 제한점
-    if (num, unit) in _WORD_FORMS and (not gap or (num, unit) == ("이", "점")):
+    if not gap and before + num + unit in _GLUED_WORDS:
         return True
-    if num == "이" and gap and unit in ("점", "달러", "위안", "엔"):
+    standalone = not "가" <= before <= "힣"  # 앞 단어에 붙은 숫자는 목록 밖이면 수량이다(약이원, 약구원)
+    if standalone and (num, unit) in _WORD_FORMS and (not gap or (num, unit) == ("이", "점")):
+        return True
+    if standalone and num == "이" and gap and unit in ("점", "달러", "위안", "엔"):
         return True  # 지시어: 이 점, 이 달러 강세
+    # 단위 뒤 글자로 단어가 되는 경우는 붙어 있어도 단어다(매수세 점차, 추세 점검)
     return num in _WORD_NUMERALS and after in _UNIT_WORD_TAILS.get(unit, "") and after != ""
 
 
