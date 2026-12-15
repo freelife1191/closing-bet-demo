@@ -304,3 +304,23 @@ def test_analyzer_redacts_on_the_last_attempt(monkeypatch, provider, calls_expec
     monkeypatch.setattr(a,'_execute_llm_call',fake_execute)
     result=asyncio.run(a.analyze_news_batch_jongga(inputs()))
     assert len(calls)==calls_expected and '두 배' not in result['삼성전자']['reason']
+
+
+# [JONGGA-052] 검토: 섹션 사이에 남는 글, 머리말, 줄바꿈, 제목의 종목명
+def test_redact_fails_when_text_falls_between_sections():
+    reason=valid_reason().replace('③ 수급 동향','거래량이 ③배로 늘어난 흐름은 이어집니다. ③ 수급 동향')
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs(),redact=True)
+
+
+def test_redact_drops_preamble_and_keeps_line_breaks():
+    reason='종합 평가 두 배 상승 기대.\n'+valid_reason().replace(' ②','\n②')+' 외인 매수가 두 배 늘었습니다.'
+    text=validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs(),redact=True)['삼성전자']['reason']
+    assert '두 배' not in text and text.startswith('① 뉴스/재료 분석:') and '\n② ' in text
+
+
+def test_redact_ignores_the_stock_name_in_a_header():
+    items=[{'stock':{'stock_name':'세원정공','current_price':5000,'trading_value':1_000_000_000},'supply':{}}]
+    reason=valid_reason().replace('① 뉴스/재료 분석','① 세원정공 뉴스')+' 외인 매수가 두 배 늘었습니다.'
+    text=validate_jongga_results(results={'세원정공':{'reason':reason}},items=items,redact=True)['세원정공']['reason']
+    assert '세원정공 뉴스' in text and '두 배' not in text

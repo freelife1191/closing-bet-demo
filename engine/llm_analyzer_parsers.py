@@ -200,23 +200,34 @@ def _check_sections(reason: str) -> List[tuple]:
     return sections
 
 
-def _redact_numbers(name: str, sections: List[tuple]) -> str:
-    """[JONGGA-052] 수치가 든 문장을 뺀 설명. 제목에 수치가 있거나 빼고 나서 섹션이 짧아지면 실패한다."""
+def _redact_numbers(name: str, reason: str) -> str:
+    """[JONGGA-052] 수치가 든 문장을 뺀 설명. 섹션 사이에 남는 글이 있거나, 제목에 수치가 있거나, 빼고 나서
+    섹션이 짧아지면 실패한다. 첫 섹션 앞의 머리말은 뺀다."""
+    def without_name(text: str) -> str:
+        return re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", text)
+
+    matches = list(_SECTION.finditer(reason))
+    if any(reason[a.end():b.start()].strip() for a, b in zip(matches, matches[1:])) or reason[matches[-1].end():].strip():
+        # 본문 중간의 마커(거래량이 ③배로)가 섹션을 끊었다. 남은 글을 어디에 붙일지 알 수 없다
+        raise LLMResponseParseError("", f"종가 설명을 문장 단위로 정리할 수 없음 ({name})")
+    preamble = reason[:matches[0].start()].strip()
     parts, removed = [], []
-    for marker, header, body in sections:
-        if _unverified_number(header):
+    for match in matches:
+        marker, header, body = match.groups()
+        if _unverified_number(without_name(header)):
             raise LLMResponseParseError("", f"종가 설명의 섹션 제목에 수치가 포함됨 ({name})")
         kept = []
         for sentence in _SENTENCE_END.split(body.strip()):
-            fragment = _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", sentence))
+            fragment = _unverified_number(without_name(sentence))
             (removed if fragment else kept).append(fragment or sentence)
         parts.append(f"{marker} {header.strip()}: {' '.join(kept)}")
-    redacted = " ".join(parts)
+    redacted = "\n".join(parts)
     _check_sections(redacted)
     # 남긴 문장을 이어 붙여 새 조합이 생기지 않았는지 한 번 더 본다
-    if _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", re.sub(r"[①②③④⑤]", "", redacted))):
+    if _unverified_number(without_name(re.sub(r"[①②③④⑤]", "", redacted))):
         raise LLMResponseParseError("", f"종가 설명의 수치를 문장 단위로 뺄 수 없음 ({name})")
-    logger.warning("종가 설명에서 수치가 든 문장 %d개를 뺐습니다 (%s): %s", len(removed), name, removed)
+    logger.warning("종가 설명에서 수치 표현이 든 문장 %d개와 머리말 %d자를 뺐습니다 (%s): %s",
+                   len(removed), len(preamble), name, removed)
     return redacted
 
 
@@ -236,7 +247,7 @@ def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict], reda
         reason = result.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise LLMResponseParseError("", "종가 분석 근거 없음")
-        sections = _check_sections(reason)
+        _check_sections(reason)
         # 위 섹션 판정과 같은 기준으로 제목 앞 마커만 지운다. 제목 없이 쓴 ③ 등은 수치로 남는다
         # 콜론 뒤 본문까지 요구한다. 「③배:」 바로 뒤가 다음 마커나 끝이면 마커가 아니라 수치다
         prose = re.sub(r"[①②③④⑤](?=\s*[^:：\n①②③④⑤]{1,24}[:：][^①②③④⑤])", "", reason)
@@ -244,7 +255,7 @@ def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict], reda
         # 앞에 붙은 글자가 없는 독립된 종목명만 지우고, 양옆이 이어져 새 단어가 되지 않게 공백으로 바꾼다
         fragment = _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", prose))
         if fragment and redact:
-            reason = _redact_numbers(name, sections)
+            reason = _redact_numbers(name, reason)
         elif fragment:
             raise LLMResponseParseError("", f"정성 설명에 검증되지 않은 수치가 포함됨: '{fragment}' ({name})")
         item = expected[name]
