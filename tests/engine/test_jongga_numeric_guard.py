@@ -262,3 +262,45 @@ def test_fifth_review_figures_are_numbers(phrase):
 @pytest.mark.parametrize('phrase', ['총점 관리 측면의 시사점', '점수보다 중요한 차이점은 수급입니다', '이 점 받아들여야 합니다'])
 def test_fifth_review_prose_passes(phrase):
     validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-052] 마지막 시도에서는 수치가 든 문장만 빼고 저장한다
+def test_redact_removes_only_sentences_with_numbers():
+    reason=valid_reason()+' 외인 매수가 두 배 늘었습니다. 수급 흐름은 이어집니다.'
+    result=validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs(),redact=True)
+    text=result['삼성전자']['reason']
+    assert '두 배' not in text and '수급 흐름은 이어집니다.' in text and '[원자료 수치]' in text
+    assert all(marker in text for marker in '①②③④⑤')
+
+
+def test_redact_fails_when_a_section_becomes_too_short():
+    reason=valid_reason().replace('③ 수급 동향: 원자재','③ 수급 동향: 외인 매수가 두 배 늘었고 원자재').replace('검토합니다. 단기','검토합니다 단기')
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs(),redact=True)
+
+
+def test_redact_fails_when_a_header_has_a_number():
+    reason=valid_reason().replace('③ 수급 동향','③ 수급 두 배')
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':reason}},items=inputs(),redact=True)
+
+
+def test_without_redact_a_number_still_fails():
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' 두 배 늘었습니다.'}},items=inputs())
+
+
+@pytest.mark.parametrize('provider,calls_expected', [('codex', 2), ('claude', 1)])
+def test_analyzer_redacts_on_the_last_attempt(monkeypatch, provider, calls_expected):
+    import asyncio,json
+    from engine.llm_analyzer import LLMAnalyzer
+    a=LLMAnalyzer.__new__(LLMAnalyzer)
+    a.provider=provider;a._client=object();a._retry_strategy=None
+    a._client_init_attempted=True;a._api_key_source='test';a._last_loaded_key='test';a._missing_key_warned=False
+    calls=[]
+    async def fake_execute(prompt,timeout):
+        calls.append(prompt)
+        return json.dumps([{'name':'삼성전자','reason':valid_reason()+' 외인 매수가 두 배 늘었습니다.','action':'HOLD','score':1,'confidence':70}])
+    monkeypatch.setattr(a,'_execute_llm_call',fake_execute)
+    result=asyncio.run(a.analyze_news_batch_jongga(inputs()))
+    assert len(calls)==calls_expected and '두 배' not in result['삼성전자']['reason']

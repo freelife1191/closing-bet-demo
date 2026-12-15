@@ -269,6 +269,7 @@ class LLMAnalyzer:
                     model_name = self._retry_strategy.get_model_name() if self._retry_strategy else "unknown"
                     results = validate_jongga_results(
                         results=build_result_map_impl(results_list=results_list, model_name=model_name), items=items,
+                        redact=attempt == max_attempts,
                     )
                     self._log_jongga_action_distribution(results)
                     return results

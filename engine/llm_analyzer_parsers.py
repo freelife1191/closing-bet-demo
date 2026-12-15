@@ -7,11 +7,14 @@ LLM Analyzer 응답 파서 모듈.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Dict, List, Optional
 
 from engine.pandas_utils_safe import safe_confidence
 from engine.exceptions import LLMResponseParseError
+
+logger = logging.getLogger(__name__)
 
 
 _JSON_OBJECT_PATTERN = re.compile(r"\{.*\}", re.DOTALL)
@@ -185,8 +188,43 @@ def _unverified_number(prose: str) -> Optional[str]:
     return None
 
 
-def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict]) -> Dict[str, Dict]:
-    """모델 정성 설명을 검사한 뒤 코드가 계산한 원자료 수치만 붙인다."""
+_SECTION = re.compile(r"([①②③④⑤])\s*([^:：\n]{1,24})[:：]([^①②③④⑤]+)")
+_SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
+
+
+def _check_sections(reason: str) -> List[tuple]:
+    sections = _SECTION.findall(reason)
+    if ([part[0] for part in sections] != list("①②③④⑤")
+            or len(reason) < 350 or any(len(part[2].strip()) < 60 for part in sections)):
+        raise LLMResponseParseError("", "종가 설명의 필수 섹션/내용이 불완전함")
+    return sections
+
+
+def _redact_numbers(name: str, sections: List[tuple]) -> str:
+    """[JONGGA-052] 수치가 든 문장을 뺀 설명. 제목에 수치가 있거나 빼고 나서 섹션이 짧아지면 실패한다."""
+    parts, removed = [], []
+    for marker, header, body in sections:
+        if _unverified_number(header):
+            raise LLMResponseParseError("", f"종가 설명의 섹션 제목에 수치가 포함됨 ({name})")
+        kept = []
+        for sentence in _SENTENCE_END.split(body.strip()):
+            fragment = _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", sentence))
+            (removed if fragment else kept).append(fragment or sentence)
+        parts.append(f"{marker} {header.strip()}: {' '.join(kept)}")
+    redacted = " ".join(parts)
+    _check_sections(redacted)
+    # 남긴 문장을 이어 붙여 새 조합이 생기지 않았는지 한 번 더 본다
+    if _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", re.sub(r"[①②③④⑤]", "", redacted))):
+        raise LLMResponseParseError("", f"종가 설명의 수치를 문장 단위로 뺄 수 없음 ({name})")
+    logger.warning("종가 설명에서 수치가 든 문장 %d개를 뺐습니다 (%s): %s", len(removed), name, removed)
+    return redacted
+
+
+def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict], redact: bool = False) -> Dict[str, Dict]:
+    """모델 정성 설명을 검사한 뒤 코드가 계산한 원자료 수치만 붙인다.
+
+    redact 는 마지막 시도용이다. 수치가 든 문장만 빼고 저장해, 애매한 표현 하나로 그날 분석이 멈추지 않게 한다.
+    """
     from engine.llm_analyzer_formatters import (
         extract_stock_info, _format_trading_value_eok, _resolve_jongga_supply_text,
     )
@@ -198,17 +236,16 @@ def validate_jongga_results(*, results: Dict[str, Dict], items: List[Dict]) -> D
         reason = result.get("reason")
         if not isinstance(reason, str) or not reason.strip():
             raise LLMResponseParseError("", "종가 분석 근거 없음")
-        sections = re.findall(r"([①②③④⑤])\s*([^:：\n]{1,24})[:：]([^①②③④⑤]+)", reason)
-        if ([part[0] for part in sections] != list("①②③④⑤")
-                or len(reason) < 350 or any(len(part[2].strip()) < 60 for part in sections)):
-            raise LLMResponseParseError("", "종가 설명의 필수 섹션/내용이 불완전함")
+        sections = _check_sections(reason)
         # 위 섹션 판정과 같은 기준으로 제목 앞 마커만 지운다. 제목 없이 쓴 ③ 등은 수치로 남는다
         # 콜론 뒤 본문까지 요구한다. 「③배:」 바로 뒤가 다음 마커나 끝이면 마커가 아니라 수치다
         prose = re.sub(r"[①②③④⑤](?=\s*[^:：\n①②③④⑤]{1,24}[:：][^①②③④⑤])", "", reason)
         # 평가 중인 종목명(삼원강재·세원정공)은 수치가 아니다
         # 앞에 붙은 글자가 없는 독립된 종목명만 지우고, 양옆이 이어져 새 단어가 되지 않게 공백으로 바꾼다
         fragment = _unverified_number(re.sub(rf"(?<![가-힣]){re.escape(name)}", " ", prose))
-        if fragment:
+        if fragment and redact:
+            reason = _redact_numbers(name, sections)
+        elif fragment:
             raise LLMResponseParseError("", f"정성 설명에 검증되지 않은 수치가 포함됨: '{fragment}' ({name})")
         item = expected[name]
         _, _, price, _, trading = extract_stock_info(item["stock"])
