@@ -129,6 +129,11 @@ sqlite3 -readonly data/update_diagnostics.db \
 - Caddy 의 인증서 자동 갱신은 외부 검증 요청이 더는 Caddy 로 오지 않아 실패할 수 있다. 터널은 loopback 에서
   인증서 검증을 하지 않으므로(`noTLSVerify`) 접속에는 영향이 없다.
 - 되돌리는 방법과 원래 원본 IP 는 운영 서버의 `~/.cloudflared/rollback-origin-ip.txt`(0600)에 있다.
+- `cloudflared` 의 apt 저장소(`/etc/apt/sources.list.d/cloudflared.list.disabled`)는 OS 업그레이드 때 꺼져
+  `apt upgrade` 로 올라가지 않는다. GitHub 릴리스의 `cloudflared-linux-amd64.deb` 를 받아 릴리스에 적힌 SHA256 을
+  대조한 뒤 `sudo dpkg -i` 하고 `sudo systemctl restart cloudflared` 한다. 2026-12-15 에 2026.3.0 → 2026.12.0
+  으로 올렸고 이전 바이너리는 `/usr/local/lib/cloudflared-2026.3.0.bak` 에 있다.
+- 2026-12-15 기준 `n8n.highvalue.kr` 의 DNS 기록은 없다. 설정 파일의 n8n 항목은 남아 있지만 요청이 오지 않는다.
 
 ## systemd 사용자 서비스로 운영하는 경우
 
