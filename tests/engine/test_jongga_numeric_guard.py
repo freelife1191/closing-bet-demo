@@ -220,3 +220,17 @@ def test_glued_single_numerals_outside_word_syllables_are_numbers(phrase):
 def test_glued_numerals_outside_listed_words_are_numbers(phrase):
     with pytest.raises(LLMResponseParseError):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-050] 남은 한계: 지시어는 뒤에 오는 말로, 점수 문맥은 앞의 말로 가린다
+@pytest.mark.parametrize('phrase', ['이 점 상향', '평가 점수는 이점', '점수가 이 점에 그쳤습니다', '이 달러 수준', '이 위안 차이',
+                                    '총점은 오점이다', '세 배상향', '두 배정'])
+def test_remaining_limits_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['이 점에서 긍정적입니다', '이 점이 중요합니다', '이 점도 고려합니다', '이 배정 물량', '이 배상 책임',
+                                    '실적의 오점', '오점을 남겼습니다', '이점이 있습니다', '경쟁 우위의 이점.'])
+def test_remaining_limits_prose_passes(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
