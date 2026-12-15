@@ -142,3 +142,17 @@ def test_claude_still_gets_a_single_attempt(monkeypatch):
 def test_standalone_i_and_il_with_other_units_are_numbers(phrase):
     with pytest.raises(LLMResponseParseError):
         validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+# [JONGGA-047] 단어 안의 한 글자(연구원·시사점)와 정해 둔 단어는 수량이 아니다. 확실한 숫자 뒤 단어는 수량이다
+@pytest.mark.parametrize('phrase', ['주요 시사점을 살펴봅니다', '증권사 연구원 의견', '평범한 회사원', '분석의 제한점',
+                                    '증가세 점차 확대', '삼원계 배터리 수요', '영원한 호재는 없습니다', '신입 사원 채용',
+                                    '실적의 오점', '구원투수 역할', '수원 공장 증설'])
+def test_words_containing_numeral_syllables_pass(phrase):
+    validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())
+
+
+@pytest.mark.parametrize('phrase', ['두 배당', '삼십 원가', '두 배경', '거래대금두배', '네 점차'])
+def test_clear_numerals_before_word_like_units_are_numbers(phrase):
+    with pytest.raises(LLMResponseParseError):
+        validate_jongga_results(results={'삼성전자':{'reason':valid_reason()+' '+phrase}},items=inputs())

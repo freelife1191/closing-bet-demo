@@ -118,14 +118,35 @@ __all__ = [
 ]
 
 
-# 단위 뒤 부정 전방탐색은 「추세 점검」「이 배경」「일원화」 같은 단어를 수량으로 보지 않게 한다
 _KOREAN_QUANTITY = re.compile(
     r"(?P<num>[영공일이삼사오육칠팔구십백천만억조수]+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|몇)"
-    r"(?P<gap>\s*[십백천만억조]*\s*)(?P<unit>원(?![화인자전래칙가리천산활료격금])|달러|유로|엔(?![진터])|위안|퍼센트"
-    r"|배(?![경치당열분제려출송])|점(?![차검진유포심등령]))"
+    r"(?P<gap>\s*[십백천만억조]*\s*)(?P<unit>원|달러|유로|엔|위안|퍼센트|배|점)"
 )
-# 수량이 아니라 단어인 조합: 「이 점」「이점」(지시어·장점), 붙여 쓴 「일원」(구성원). 그 밖의 「이」「일」+단위는 수량이다
-_WORD_NOT_QUANTITY = {("이", "점", True), ("이", "점", False), ("일", "원", False)}
+# 숫자 글자 뒤에 붙으면 조사가 되는 글자. 이 글자 뒤의 숫자(수급은두배)는 단어의 일부로 보지 않는다
+_JOSA = set("은는이가을를의에도과와로만서")
+# 숫자로만 쓰이는 고유어. 앞 글자에 붙어 있어도 수량이다(거래대금두배)
+_NATIVE_ONLY = {"두", "네"}
+# 붙여 쓰면 단어인 조합(이점·일원·사원·오점·만점…). 띄어 쓴 「이 점」은 지시어다
+_WORD_FORMS = {("이", "점"), ("일", "원"), ("사", "원"), ("영", "원"), ("공", "원"), ("구", "원"), ("수", "원"),
+               ("오", "점"), ("만", "점")}
+# 단어로도 쓰이는 숫자 글자가 단위 뒤 글자와 이어 단어가 되는 경우(이 배경·일원화·증가세 점차·삼원계)
+_WORD_NUMERALS = {"이", "일", "세", "삼"}
+_UNIT_WORD_TAILS = {"원": "화인자전래칙가리천산활료격금계", "엔": "진터", "배": "경치당열분제려출송",
+                    "점": "차검진유포심등령"}
+
+
+def _is_word(prose: str, match: re.Match) -> bool:
+    """수량 모양이지만 단어인 경우. 자릿수(십·백…)가 붙었거나 두 글자 이상인 수는 항상 수량이다."""
+    num, gap, unit = match.group("num"), match.group("gap"), match.group("unit")
+    if len(num) != 1 or gap.strip():
+        return False
+    before = prose[match.start() - 1] if match.start() else ""
+    after = prose[match.end()] if match.end() < len(prose) else ""
+    if "가" <= before <= "힣" and before not in _JOSA and num not in _NATIVE_ONLY:
+        return True  # 단어 안의 한 글자: 연구원, 시사점, 매수세 점차, 제한점
+    if (num, unit) in _WORD_FORMS and (not gap or (num, unit) == ("이", "점")):
+        return True
+    return num in _WORD_NUMERALS and after in _UNIT_WORD_TAILS.get(unit, "") and after != ""
 
 
 def _unverified_number(prose: str) -> Optional[str]:
@@ -134,8 +155,7 @@ def _unverified_number(prose: str) -> Optional[str]:
         if char.isnumeric() or char in "%％₩￦":
             return char
     for match in _KOREAN_QUANTITY.finditer(prose):
-        gap = match.group("gap")
-        if gap.strip() or (match.group("num"), match.group("unit"), bool(gap)) not in _WORD_NOT_QUANTITY:
+        if not _is_word(prose, match):
             return match.group(0)
     return None
 
